@@ -461,17 +461,19 @@ function parseTypedMessage<T extends { readonly type: string }>(
  * throwing. The return shape is deliberately `null` (not `undefined`)
  * so callers can pattern-match against the discriminated union of
  * parsed JSON values without ever seeing `undefined`.
+ *
+ * An empty `catch` falls through as `undefined`. Both callers already fold
+ * `null` and `undefined` to `null`, so that BlockStatement mutant is
+ * equivalent. The directive has to lead the catch block: a comment inside
+ * the `try` is not a leading comment of the node Stryker mutates, and the
+ * previous placement left the mutant alive.
  */
 function safeJsonParse(raw: string): unknown {
   try {
     return JSON.parse(raw);
-    // Returning `null` vs `undefined` in the catch block is observationally
-    // equivalent — every call site is `parseTypedMessage`, which guards
-    // both values with `=== null` and `typeof !== 'object'` so both fold
-    // to the same `null` result. The surviving Stryker mutant (catch →
-    // empty block) is a genuine equivalent mutant, not a test gap.
-    // Stryker disable next-line BlockStatement
-  } catch {
+  } catch
+  // Stryker disable next-line BlockStatement: empty catch returns undefined, which both callers already reject
+  {
     return null;
   }
 }

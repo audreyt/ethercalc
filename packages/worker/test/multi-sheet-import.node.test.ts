@@ -270,23 +270,39 @@ describe('buildMultiSheetImport', () => {
   it('enforces the text limit across the whole workbook', () => {
     // One string shared by every cell, as SheetJS hands out xlsx shared
     // strings. Either sheet alone fits; the workbook does not.
-    const text = 'x'.repeat(1024 * 1024);
+    // The ceiling is injected: walking a real 25 MiB payload through the
+    // instrumented encoder does not finish inside Stryker's 5s dry-run timeout.
+    const text = 'x'.repeat(8);
     const cells = Object.fromEntries(
-      Array.from({ length: 13 }, (_, index) => [`A${index + 1}`, { t: 's', v: text }]),
+      Array.from({ length: 2 }, (_, index) => [`A${index + 1}`, { t: 's', v: text }]),
     );
+    const textLimit = 20;
     const readFn = vi.fn(() => ({
       SheetNames: ['A', 'B'],
       Sheets: { A: cells, B: cells },
     })) as unknown as typeof XLSX.read;
-    expect(() => buildMultiSheetImport(new Uint8Array(), 'big', readFn))
-      .toThrow(ImportArchiveTooLargeError);
-    expect(() => prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readFn))
+    const over = (): void => {
+      buildMultiSheetImport(new Uint8Array(), 'big', readFn, 1, textLimit);
+    };
+    expect(over).toThrow(ImportArchiveTooLargeError);
+    try {
+      over();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ImportArchiveTooLargeError);
+      // Two sheets × two cells × 8 characters. The limit on the error is the
+      // ceiling that was actually enforced.
+      expect((err as ImportArchiveTooLargeError).byteCount).toBe(32);
+      expect((err as ImportArchiveTooLargeError).limit).toBe(textLimit);
+    }
+    expect(() => prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readFn, textLimit))
       .toThrow(ImportArchiveTooLargeError);
     const readOne = vi.fn(() => ({
       SheetNames: ['A'],
       Sheets: { A: cells },
     })) as unknown as typeof XLSX.read;
-    expect(prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readOne).count).toBe(1);
+    expect(
+      prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readOne, textLimit).count,
+    ).toBe(1);
   });
 
   it('enforces the merged-cell limit across the whole workbook', () => {

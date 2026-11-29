@@ -213,6 +213,7 @@ function workbookSheetsToSaves(
 function enforceWorkbookSheetBudgets(
   wb: XLSX.WorkBook,
   names: readonly string[],
+  textLimit: number,
 ): void {
   let totalCells = 0;
   let totalMergedCells = 0;
@@ -227,7 +228,7 @@ function enforceWorkbookSheetBudgets(
   }
   enforceImportLimit(totalCells);
   enforceImportLimit(totalMergedCells);
-  enforceImportTextLimit(totalText);
+  enforceImportTextLimit(totalText, textLimit);
   if (totalArea > MAX_WORKBOOK_GRID_POSITIONS) {
     throw new ImportDimensionsTooLargeError(totalArea, 1);
   }
@@ -316,6 +317,7 @@ export function buildMultiSheetImport(
   room: string,
   readFn: typeof XLSX.read = XLSX.read,
   firstIndex = 1,
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): MultiSheetImport {
   if (!Number.isSafeInteger(firstIndex) || firstIndex < 1) {
     throw new RangeError('firstIndex must be a positive safe integer');
@@ -332,7 +334,7 @@ export function buildMultiSheetImport(
   }
 
   const present = names.filter((name) => Boolean(wb.Sheets[name]));
-  enforceWorkbookSheetBudgets(wb, present);
+  enforceWorkbookSheetBudgets(wb, present, textLimit);
 
   const saves = workbookSheetsToSaves(wb, present, room, firstIndex);
   const subSheets: Array<{ subroom: string; save: string }> = [];
@@ -392,6 +394,7 @@ export function prepareAppendImportPlan(
   format: string,
   titleHint?: string,
   readFn: typeof XLSX.read = XLSX.read,
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): AppendImportPlan {
   const fmt = format.toLowerCase();
 
@@ -431,7 +434,7 @@ export function prepareAppendImportPlan(
     throw new ImportTooManySheetsError(present.length);
   }
 
-  enforceWorkbookSheetBudgets(wb, present);
+  enforceWorkbookSheetBudgets(wb, present, textLimit);
 
   return {
     count: present.length,

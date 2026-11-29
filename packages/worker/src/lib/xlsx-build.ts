@@ -95,6 +95,14 @@ export interface SocialCalcSheetView {
   readonly valueformats?: readonly string[];
   readonly cellformats?: readonly string[];
   readonly attribs?: Readonly<Record<string, unknown>>;
+  /**
+   * Overrides {@link MAX_WORKBOOK_TEXT_CHARS} for this export only.
+   * Production sheets omit it. A test can set a small ceiling so the
+   * written-text guard is reachable without a multi-megabyte payload —
+   * Stryker instruments the per-character counter and the real ceiling
+   * does not finish inside the dry-run timeout.
+   */
+  readonly maxTextChars?: number;
 }
 
 /** Parse "A1" / "AA12" into zero-based `{r, c}`. Returns null on invalid input. */
@@ -302,6 +310,20 @@ export function sheetViewToWorksheet(view: SocialCalcSheetView): Record<string, 
  */
 export const MAX_WORKBOOK_TEXT_CHARS = 32 * 1024 * 1024;
 
+/**
+ * Live export ceiling. Production keeps this at {@link MAX_WORKBOOK_TEXT_CHARS}.
+ * Tests narrow it so a multi-sheet export can cross the writer budget without
+ * scanning a million tabs: that walk is what times out Stryker's dry run.
+ */
+let workbookTextLimit = MAX_WORKBOOK_TEXT_CHARS;
+
+/** Narrow or restore the export text ceiling. Returns the previous value. */
+export function setWorkbookTextLimit(limit: number): number {
+  const previous = workbookTextLimit;
+  workbookTextLimit = limit;
+  return previous;
+}
+
 /** Thrown instead of writing a workbook over {@link MAX_WORKBOOK_TEXT_CHARS}. */
 export class WorkbookTooLargeError extends Error {
   constructor() {
@@ -399,13 +421,13 @@ function assertOdsMergeWork(book: any, format: BinaryFormat): void {
  * Enforce export text & merge bounds, suppress SheetJS ODS format console
  * diagnostics, and serialize `book` into `format`.
  */
-function writeWorkbook(book: any, format: BinaryFormat): Uint8Array {
+function writeWorkbook(book: any, format: BinaryFormat, maxTextChars: number): Uint8Array {
   let chars = 0;
   for (const name of book.SheetNames as string[]) {
     for (const [ref, cell] of Object.entries(book.Sheets[name] as Record<string, any>)) {
       if (ref.startsWith('!')) continue;
       chars += writtenCellChars(cell, format);
-      if (chars > MAX_WORKBOOK_TEXT_CHARS) throw new WorkbookTooLargeError();
+      if (chars > maxTextChars) throw new WorkbookTooLargeError();
     }
   }
   assertOdsMergeWork(book, format);
@@ -435,13 +457,14 @@ export function sheetViewToBinaryWorkbook(
   const ws = sheetViewToWorksheet(view);
   const book = newExportWorkbook();
   (XLSX as any).utils.book_append_sheet(book, ws, sheetName);
-  return writeWorkbook(book, format);
+  return writeWorkbook(book, format, view.maxTextChars ?? workbookTextLimit);
 }
 
 /** Multi-sheet high-fidelity exporter. Parallels `buildMultiSheetWorkbook`. */
 export function buildMultiSheetWorkbookFromSheets(
   sheets: ReadonlyArray<{ readonly name: string; readonly view: SocialCalcSheetView }>,
   format: BinaryFormat,
+  maxTextChars: number = workbookTextLimit,
 ): Uint8Array {
   const book = newExportWorkbook();
   const used: string[] = [];
@@ -455,14 +478,18 @@ export function buildMultiSheetWorkbookFromSheets(
     used.push(name);
     (XLSX as any).utils.book_append_sheet(book, ws, name);
   }
-  return writeWorkbook(book, format);
+  return writeWorkbook(book, format, maxTextChars);
 }
 
 /**
  * Convert a CSV string (typically from `socialcalc.exportCSV()`) to a binary
  * workbook in the requested format. Returns a freshly-allocated Uint8Array.
  */
-export function csvToBinaryWorkbook(csv: string, format: BinaryFormat): Uint8Array {
+export function csvToBinaryWorkbook(
+  csv: string,
+  format: BinaryFormat,
+  maxTextChars: number = workbookTextLimit,
+): Uint8Array {
   const grid = parseCSV(csv);
   // SheetJS requires at least one row/cell to infer dimensions; an empty
   // export produces a minimal 1x1 blank sheet so the output is a valid file
@@ -472,7 +499,7 @@ export function csvToBinaryWorkbook(csv: string, format: BinaryFormat): Uint8Arr
   const sheet = (XLSX as any).utils.aoa_to_sheet(aoa);
   const book = newExportWorkbook();
   (XLSX as any).utils.book_append_sheet(book, sheet, 'Sheet1');
-  return writeWorkbook(book, format);
+  return writeWorkbook(book, format, maxTextChars);
 }
 
 /**
@@ -589,6 +616,7 @@ export function sanitizeSheetName(
 export function buildMultiSheetWorkbook(
   sheets: ReadonlyArray<{ readonly name: string; readonly csv: string }>,
   format: BinaryFormat,
+  maxTextChars: number = workbookTextLimit,
 ): Uint8Array {
   const book = newExportWorkbook();
   const used: string[] = [];
@@ -608,7 +636,7 @@ export function buildMultiSheetWorkbook(
     used.push(name);
     (XLSX as any).utils.book_append_sheet(book, ws, name);
   }
-  return writeWorkbook(book, format);
+  return writeWorkbook(book, format, maxTextChars);
 }
 
 /**
