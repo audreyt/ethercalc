@@ -59,6 +59,11 @@ describe('multi-sheet trust policy', () => {
     expect(isWorkbookChildLink('/book.1', 'book')).toBe(true);
     expect(isWorkbookChildLink('/caf%C3%A9.12', 'café')).toBe(true);
     expect(isWorkbookChildLink('/book.2', '')).toBe(false);
+    // `/.1` is a safe link. With an empty workbook the prefix is `.`, so
+    // skipping the guard accepts it as a child. An unsafe link must be
+    // rejected before a second decode (which throws on `/%`).
+    expect(isWorkbookChildLink('/.1', '')).toBe(false);
+    expect(isWorkbookChildLink('/%', 'book')).toBe(false);
     expect(isWorkbookChildLink('//outside.test', 'book')).toBe(false);
     expect(isWorkbookChildLink('/other.1', 'book')).toBe(false);
     expect(isWorkbookChildLink('/book.0', 'book')).toBe(false);

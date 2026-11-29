@@ -5,6 +5,7 @@ import { buildApp } from "../src/index.ts";
 import type { Env } from "../src/env.ts";
 import { computeAuth } from "../src/lib/auth.ts";
 import { SESSION_REVERIFY_TTL_MS } from "../src/lib/session-middleware.ts";
+import { MAX_WORKBOOK_TEXT_CHARS, setWorkbookTextLimit } from "../src/lib/xlsx-build.ts";
 
 /**
  * Phase A route-security tests for the DO dispatch surfaces outside
@@ -279,8 +280,18 @@ describe("exports — verdict propagation + identity threading", () => {
   });
 
   it("budgets text by what the writer makes of it, not by what the children store", async () => {
-    const child = { cells: { A1: { datavalue: "\t".repeat(1_000_000), valuetype: "t" } } };
-    const exportWorkbook = async (sheets: number, format: string) => {
+    // FODS writes each tab as `<text:tab/>` (11). Three sheets of two tabs
+    // are 66 characters and four are 88, against a ceiling of 70. A million
+    // tabs per sheet is the same comparison and scans long enough to miss
+    // Stryker's dry-run timeout.
+    const ceiling = 70;
+    setWorkbookTextLimit(ceiling);
+    const tabs = { cells: { A1: { datavalue: "\t\t", valuetype: "t" } } };
+    const exportWorkbook = async (
+      child: { cells: { A1: { datavalue: string; valuetype: string } } },
+      sheets: number,
+      format: string,
+    ) => {
       const { env } = makeFakeRoomNamespace((call) => {
         if (call.url.includes("/_do/csv.json")) {
           return Response.json([
@@ -293,12 +304,18 @@ describe("exports — verdict propagation + identity threading", () => {
       return buildApp().fetch(new Request(`https://t.test/_/=book/${format}`), env as never);
     };
 
-    expect((await exportWorkbook(3, "fods")).status).toBe(200);
-    const over = await exportWorkbook(4, "fods");
-    expect(over.status).toBe(413);
-    expect(await over.text()).toBe("multi-sheet export exceeds resource limits");
+    try {
+      expect((await exportWorkbook(tabs, 3, "fods")).status).toBe(200);
+      const over = await exportWorkbook(tabs, 4, "fods");
+      expect(over.status).toBe(413);
+      expect(await over.text()).toBe("multi-sheet export exceeds resource limits");
+    } finally {
+      setWorkbookTextLimit(MAX_WORKBOOK_TEXT_CHARS);
+    }
 
-    const failed = await exportWorkbook(1, "xlsx");
+    // xlsx keeps the tab and instead rejects a cell past 32,767 characters.
+    const long = { cells: { A1: { datavalue: "x".repeat(32_768), valuetype: "t" } } };
+    const failed = await exportWorkbook(long, 1, "xlsx");
     expect(failed.status).toBe(500);
   });
 

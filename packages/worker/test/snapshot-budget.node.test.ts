@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   MAX_SNAPSHOT_BYTES_IN_FLIGHT,
+  setSnapshotBytesInFlightLimit,
   SNAPSHOT_HOLD_MS,
   withSnapshotBody,
 } from '../src/lib/snapshot-budget.ts';
@@ -12,7 +13,13 @@ import {
  * holds before it ends.
  */
 
-const MIB = 1024 * 1024;
+/**
+ * Stand-in for the 32 MiB production ceiling. The boundary arithmetic is the
+ * same one the mebibyte bodies used to exercise (20 + 13 crosses, 20 + 12
+ * fits); the instrumented reader and the per-code-unit chunker cannot spend
+ * the dry-run timeout on tens of mebibytes.
+ */
+const BUDGET = 32;
 
 /** A request whose body arrives one part per read. */
 function requestOf(...parts: Uint8Array[]): {
@@ -45,9 +52,9 @@ function requestOf(...parts: Uint8Array[]): {
   return { request, state };
 }
 
-/** `count` parts of 1 MiB each, all the same zero-filled buffer. */
-function mebibytes(count: number): Uint8Array[] {
-  return new Array<Uint8Array>(count).fill(new Uint8Array(MIB));
+/** `count` one-byte parts, all the same buffer. */
+function bytes(count: number): Uint8Array[] {
+  return new Array<Uint8Array>(count).fill(Uint8Array.of(0x61));
 }
 
 const ok = async (): Promise<Response> => new Response('OK', { status: 201 });
@@ -76,11 +83,24 @@ async function holdBytes(parts: Uint8Array[]): Promise<{
   return { response, release };
 }
 
+beforeEach(() => {
+  setSnapshotBytesInFlightLimit(BUDGET);
+});
+
 afterEach(() => {
   vi.useRealTimers();
+  setSnapshotBytesInFlightLimit(MAX_SNAPSHOT_BYTES_IN_FLIGHT);
 });
 
 describe('withSnapshotBody', () => {
+  it('publishes the production ceiling and honors a narrower one', () => {
+    expect(MAX_SNAPSHOT_BYTES_IN_FLIGHT).toBe(32 * 1024 * 1024);
+    // beforeEach already narrowed the live ceiling. Restoring returns that
+    // stand-in, and putting the stand-in back returns the production value.
+    expect(setSnapshotBytesInFlightLimit(MAX_SNAPSHOT_BYTES_IN_FLIGHT)).toBe(BUDGET);
+    expect(setSnapshotBytesInFlightLimit(BUDGET)).toBe(MAX_SNAPSHOT_BYTES_IN_FLIGHT);
+  });
+
   it('passes the body to the store as Request.text() would decode it', async () => {
     const text = '\uFEFFsheet:c:1:r:1\ncell:A1:t:héllo \u{1F600}\n';
     const bytes = new TextEncoder().encode(text);
@@ -115,8 +135,8 @@ describe('withSnapshotBody', () => {
   });
 
   it('refuses the body that would take the bytes in flight past the budget', async () => {
-    const first = await holdBytes(mebibytes(20));
-    const second = requestOf(...mebibytes(20));
+    const first = await holdBytes(bytes(20));
+    const second = requestOf(...bytes(20));
     const store = vi.fn(ok);
     const refused = await withSnapshotBody(second.request, store);
     expect(refused.status).toBe(503);
@@ -127,18 +147,18 @@ describe('withSnapshotBody', () => {
     // Refused at the read that crossed the budget; the rest is never read.
     expect(second.state).toEqual({ reads: 13, cancelled: true });
 
-    // The refused body no longer counts: 12 MiB more still fit beside the first.
-    const beside = await withSnapshotBody(requestOf(...mebibytes(12)).request, ok);
+    // The refused body no longer counts: 12 bytes more still fit beside the first.
+    const beside = await withSnapshotBody(requestOf(...bytes(12)).request, ok);
     expect(beside.status).toBe(201);
 
     first.release();
     expect((await first.response).status).toBe(201);
-    const retried = await withSnapshotBody(requestOf(...mebibytes(20)).request, ok);
+    const retried = await withSnapshotBody(requestOf(...bytes(20)).request, ok);
     expect(retried.status).toBe(201);
   });
 
   it('admits bodies up to the budget exactly', async () => {
-    const first = await holdBytes([new Uint8Array(MAX_SNAPSHOT_BYTES_IN_FLIGHT - 2)]);
+    const first = await holdBytes([new Uint8Array(BUDGET - 2)]);
     const second = await holdBytes([Uint8Array.of(0x61, 0x62)]);
     const third = await withSnapshotBody(requestOf(Uint8Array.of(0x63)).request, ok);
     expect(third.status).toBe(503);
@@ -153,23 +173,23 @@ describe('withSnapshotBody', () => {
   it('never refuses the only body in flight, whatever its size', async () => {
     const store = vi.fn(async (body: string) => new Response(String(body.length), { status: 201 }));
     const res = await withSnapshotBody(
-      requestOf(...mebibytes(MAX_SNAPSHOT_BYTES_IN_FLIGHT / MIB + 1)).request,
+      requestOf(...bytes(BUDGET + 1)).request,
       store,
     );
     expect(res.status).toBe(201);
-    expect(await res.text()).toBe(String(MAX_SNAPSHOT_BYTES_IN_FLIGHT + MIB));
+    expect(await res.text()).toBe(String(BUDGET + 1));
   });
 
   it('releases its bytes when the store fails', async () => {
     await expect(
-      withSnapshotBody(requestOf(...mebibytes(20)).request, async () => {
+      withSnapshotBody(requestOf(...bytes(20)).request, async () => {
         throw new Error('storage failed');
       }),
     ).rejects.toThrow('storage failed');
-    const first = await holdBytes(mebibytes(20));
+    const first = await holdBytes(bytes(20));
     first.release();
     expect((await first.response).status).toBe(201);
-    const res = await withSnapshotBody(requestOf(...mebibytes(20)).request, ok);
+    const res = await withSnapshotBody(requestOf(...bytes(20)).request, ok);
     expect(res.status).toBe(201);
   });
 
@@ -180,7 +200,7 @@ describe('withSnapshotBody', () => {
         pull(controller) {
           reads += 1;
           if (reads > 20) controller.error(new Error('sender went away'));
-          else controller.enqueue(new Uint8Array(MIB));
+          else controller.enqueue(Uint8Array.of(0x61));
         },
       },
       { highWaterMark: 0 },
@@ -194,8 +214,8 @@ describe('withSnapshotBody', () => {
     ).rejects.toThrow('sender went away');
     expect(store).not.toHaveBeenCalled();
     // Nothing is left held: a second body would otherwise be refused below.
-    const first = await holdBytes(mebibytes(20));
-    const beside = await withSnapshotBody(requestOf(...mebibytes(12)).request, ok);
+    const first = await holdBytes(bytes(20));
+    const beside = await withSnapshotBody(requestOf(...bytes(12)).request, ok);
     expect(beside.status).toBe(201);
     first.release();
     await first.response;
@@ -205,18 +225,18 @@ describe('withSnapshotBody', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000_000);
     // A reset object drops its requests mid-await: this store never settles.
-    await holdBytes(mebibytes(20));
+    await holdBytes(bytes(20));
 
     vi.setSystemTime(1_000_000 + SNAPSHOT_HOLD_MS - 1);
-    const held = await withSnapshotBody(requestOf(...mebibytes(20)).request, ok);
+    const held = await withSnapshotBody(requestOf(...bytes(20)).request, ok);
     expect(held.status).toBe(503);
 
     vi.setSystemTime(1_000_000 + SNAPSHOT_HOLD_MS);
-    const later = await holdBytes(mebibytes(20));
+    const later = await holdBytes(bytes(20));
     // The stale hold is gone for good, not merely skipped once.
-    const beside = await withSnapshotBody(requestOf(...mebibytes(12)).request, ok);
+    const beside = await withSnapshotBody(requestOf(...bytes(12)).request, ok);
     expect(beside.status).toBe(201);
-    const refused = await withSnapshotBody(requestOf(...mebibytes(20)).request, ok);
+    const refused = await withSnapshotBody(requestOf(...bytes(20)).request, ok);
     expect(refused.status).toBe(503);
     later.release();
     await later.response;

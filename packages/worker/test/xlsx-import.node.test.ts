@@ -570,7 +570,10 @@ describe('xlsxToSave — roundtrip', () => {
       .toThrow(ImportArchiveTooLargeError);
 
     // bookSST stores the string once; every cell is a reference to it.
-    const text = 'x'.repeat(30_000);
+    // The text ceiling is injected so the per-cell scan stays inside Stryker's
+    // 5s dry-run timeout; the archive checks below still use the real byte cap.
+    const text = 'x'.repeat(20);
+    const textLimit = 50;
     const sharing = (cells: number) => {
       const book = XLSX.utils.book_new() as WorkBook;
       XLSX.utils.book_append_sheet(
@@ -584,12 +587,12 @@ describe('xlsxToSave — roundtrip', () => {
         }) as ArrayBufferLike,
       );
     };
-    const bytes = sharing(900);
+    const bytes = sharing(3);
     expect(() => enforceImportArchiveLimit(bytes)).not.toThrow();
     expect(() => enforceActualImportArchiveLimit(bytes)).not.toThrow();
-    expect(() => xlsxToSave(bytes)).toThrow(ImportArchiveTooLargeError);
-    expect(() => xlsxToLoadClipboardCommands(bytes)).toThrow(ImportArchiveTooLargeError);
-    expect(xlsxToSave(sharing(2))).toContain(`cell:A2:t:${text}`);
+    expect(() => xlsxToSave(bytes, textLimit)).toThrow(ImportArchiveTooLargeError);
+    expect(() => xlsxToLoadClipboardCommands(bytes, textLimit)).toThrow(ImportArchiveTooLargeError);
+    expect(xlsxToSave(sharing(2), textLimit)).toContain(`cell:A2:t:${text}`);
   });
 
   it('countWorksheetMergedCells sums merge areas without deduplicating', () => {
@@ -1192,10 +1195,15 @@ describe('csvToLoadClipboardCommand', () => {
     expect(csvToLoadClipboardCommand('\n')).toBeNull();
   });
 
-  it('rejects a CSV whose escaped loadclipboard command exceeds 25 MiB', () => {
-    const colons = ':'.repeat(700_000);
-    const bigCsv = Array.from({ length: 15 }, () => colons).join(',') + '\n';
-    expect(() => csvToLoadClipboardCommand(bigCsv)).toThrow(ImportArchiveTooLargeError);
+  it('rejects a CSV whose escaped loadclipboard command exceeds the text limit', () => {
+    // A 15-by-700,000 colon CSV is the same check against the 25 MiB ceiling.
+    // SocialCalc encodes it, and that exceeds the instrumented dry-run timeout.
+    const command = csvToLoadClipboardCommand('a:b\n', Number.MAX_SAFE_INTEGER);
+    expect(command).not.toBeNull();
+    expect(() => csvToLoadClipboardCommand('a:b\n', command!.length - 1)).toThrow(
+      ImportArchiveTooLargeError,
+    );
+    expect(csvToLoadClipboardCommand('a:b\n', command!.length)).toBe(command);
   });
 });
 
@@ -1243,10 +1251,13 @@ describe('textRowsToSave / textRowsToLoadClipboardCommand', () => {
     expect(textRowsToLoadClipboardCommand([])).toBeNull();
   });
 
-  it('rejects rows whose escaped loadclipboard command exceeds 25 MiB', () => {
-    const colons = ':'.repeat(700_000);
-    expect(() => textRowsToLoadClipboardCommand([Array.from({ length: 15 }, () => colons)]))
-      .toThrow(ImportArchiveTooLargeError);
+  it('rejects rows whose escaped loadclipboard command exceeds the text limit', () => {
+    const command = textRowsToLoadClipboardCommand([['a:b']], Number.MAX_SAFE_INTEGER);
+    expect(command).not.toBeNull();
+    expect(() => textRowsToLoadClipboardCommand([['a:b']], command!.length - 1)).toThrow(
+      ImportArchiveTooLargeError,
+    );
+    expect(textRowsToLoadClipboardCommand([['a:b']], command!.length)).toBe(command);
   });
 });
 

@@ -3,6 +3,8 @@ import { describe, it, expect } from 'vite-plus/test';
 import {
   CLIENT_MESSAGE_TYPES,
   MAX_COMMAND_UTF8_BYTES,
+  MAX_CROSS_SHEET_REFS,
+  MAX_CROSS_SHEET_TOTAL_CHARS,
   MAX_WS_AUTH_CHARS,
   MAX_WS_CELL_CHARS,
   MAX_WS_CHAT_CHARS,
@@ -51,6 +53,15 @@ describe('CLIENT_MESSAGE_TYPES / SERVER_MESSAGE_TYPES', () => {
         'stopHuddle',
       ].sort(),
     );
+  });
+});
+
+describe('cross-sheet recalc budget', () => {
+  it('publishes the shared name and text ceilings', () => {
+    expect(MAX_CROSS_SHEET_REFS).toBe(16);
+    // Pin the expanded value. `4 * 1024 / 1024` and `4 / 1024 * 1024` both
+    // collapse to 4, and nothing else in this package reads the constant.
+    expect(MAX_CROSS_SHEET_TOTAL_CHARS).toBe(4 * 1024 * 1024);
   });
 });
 

@@ -903,9 +903,12 @@ export function countWorksheetText(ws: Record<string, unknown>): number {
   return chars;
 }
 
-export function enforceImportTextLimit(textLength: number): void {
-  if (textLength > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES) {
-    throw new ImportArchiveTooLargeError(textLength);
+export function enforceImportTextLimit(
+  textLength: number,
+  limit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+): void {
+  if (textLength > limit) {
+    throw new ImportArchiveTooLargeError(textLength, limit);
   }
 }
 
@@ -1191,7 +1194,8 @@ function replayWorksheetCells(
 
 function replayWorkbook(
   bytes: Uint8Array,
-  importSheetRef?: SheetRefImport,
+  importSheetRef: SheetRefImport | undefined,
+  textLimit: number,
 ): { ss: any; sheet: any } {
   const SC = newSocialCalcNamespace() as any;
   const ss = new SC.SpreadsheetControl();
@@ -1211,15 +1215,18 @@ function replayWorkbook(
   enforceImportLimit(countWorksheetCells(ws));
   enforceSocialCalcColumnLimit(ws);
   enforceImportLimit(countWorksheetMergedCells(ws));
-  enforceImportTextLimit(countWorksheetText(ws));
+  enforceImportTextLimit(countWorksheetText(ws), textLimit);
 
   replayWorksheetCells(SC, sheet, ws, importSheetRef);
 
   return { ss, sheet };
 }
 
-export function xlsxToSave(bytes: Uint8Array): string {
-  const { ss } = replayWorkbook(bytes, importSheetRefAsValue);
+export function xlsxToSave(
+  bytes: Uint8Array,
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+): string {
+  const { ss } = replayWorkbook(bytes, importSheetRefAsValue, textLimit);
   return ss.CreateSpreadsheetSave();
 }
 
@@ -1238,22 +1245,29 @@ export function worksheetToSave(
 export function workbookToLoadClipboardCommand(
   bytes: Uint8Array,
   importSheetRef?: SheetRefImport,
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string | null {
-  return sheetToLoadClipboardCommand(replayWorkbook(bytes, importSheetRef).sheet);
+  return sheetToLoadClipboardCommand(
+    replayWorkbook(bytes, importSheetRef, textLimit).sheet,
+    textLimit,
+  );
 }
 
 /**
  * Convert CSV text into a single `loadclipboard <encoded-clipboard-save>`
  * command with SocialCalc's own CSV converter.
  */
-export function csvToLoadClipboardCommand(csv: string): string | null {
+export function csvToLoadClipboardCommand(
+  csv: string,
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+): string | null {
   const SC = loadSocialCalc() as any;
   const clipboardSave: string = SC.ConvertOtherFormatToSave(csv, 'csv');
   if (clipboardSave === '') return null;
   const encoded: string = SC.encodeForSave(clipboardSave);
   const command = `loadclipboard ${encoded}`;
-  if (command.length > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES) {
-    throw new ImportArchiveTooLargeError(command.length);
+  if (command.length > textLimit) {
+    throw new ImportArchiveTooLargeError(command.length, textLimit);
   }
   return command;
 }
@@ -1277,11 +1291,12 @@ export function textRowsToSave(rows: readonly (readonly string[])[]): string {
  */
 export function textRowsToLoadClipboardCommand(
   rows: readonly (readonly string[])[],
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string | null {
-  return sheetToLoadClipboardCommand(replayTextRows(rows).sheet);
+  return sheetToLoadClipboardCommand(replayTextRows(rows).sheet, textLimit);
 }
 
-function sheetToLoadClipboardCommand(sheet: any): string | null {
+function sheetToLoadClipboardCommand(sheet: any, textLimit: number): string | null {
   const SC = loadSocialCalc() as any;
 
   if (Object.keys(sheet.cells as Record<string, unknown>).length === 0) {
@@ -1294,14 +1309,17 @@ function sheetToLoadClipboardCommand(sheet: any): string | null {
   const clipboardSave: string = sheet.CreateSheetSave(range);
   const encoded: string = SC.encodeForSave(clipboardSave);
   const command = `loadclipboard ${encoded}`;
-  if (command.length > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES) {
-    throw new ImportArchiveTooLargeError(command.length);
+  if (command.length > textLimit) {
+    throw new ImportArchiveTooLargeError(command.length, textLimit);
   }
   return command;
 }
 
-export function xlsxToLoadClipboardCommands(bytes: Uint8Array): string[] {
-  const command = workbookToLoadClipboardCommand(bytes, importSheetRefAsValue);
+export function xlsxToLoadClipboardCommands(
+  bytes: Uint8Array,
+  textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+): string[] {
+  const command = workbookToLoadClipboardCommand(bytes, importSheetRefAsValue, textLimit);
   return command === null ? [] : [command, 'paste A1 all'];
 }
 

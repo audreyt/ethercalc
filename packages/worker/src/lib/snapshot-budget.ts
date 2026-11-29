@@ -20,6 +20,21 @@
 export const MAX_SNAPSHOT_BYTES_IN_FLIGHT = 32 * 1024 * 1024;
 
 /**
+ * Live ceiling. Production keeps this at {@link MAX_SNAPSHOT_BYTES_IN_FLIGHT}.
+ * Tests narrow it so a budget can be filled, and a held save stored, without
+ * a 32 MiB body: storing walks every code unit, and that walk of a full-size
+ * save exceeds Stryker's instrumented dry-run timeout.
+ */
+let snapshotBytesInFlightLimit = MAX_SNAPSHOT_BYTES_IN_FLIGHT;
+
+/** Narrow or restore the isolate ceiling. Returns the previous value. */
+export function setSnapshotBytesInFlightLimit(limit: number): number {
+  const previous = snapshotBytesInFlightLimit;
+  snapshotBytesInFlightLimit = limit;
+  return previous;
+}
+
+/**
  * How long one body can count against the budget. When the runtime resets
  * an object (a `blockConcurrencyWhile` callback threw, say), its pending
  * requests are dropped without running their `finally` blocks, while this
@@ -54,8 +69,8 @@ function busyResponse(): Response {
 
 /**
  * Read `source`'s body as text (decoded as `Request.text()` does) and
- * pass it to `store`, counting its bytes against the budget until `store`
- * settles. A body that would take the total past the budget is refused
+ * pass it to `store`, counting its bytes against the live ceiling until
+ * `store` settles. A body that would take the total past that ceiling is refused
  * with a retryable 503 and its stream cancelled. The only body in flight
  * is never refused, so the budget bounds how many saves are held, not how
  * large one may be.
@@ -76,7 +91,7 @@ export async function withSnapshotBody(
         if (done) break;
         hold.bytes += value.byteLength;
         const others = otherBytesInFlight(hold, Date.now());
-        if (others > 0 && others + hold.bytes > MAX_SNAPSHOT_BYTES_IN_FLIGHT) {
+        if (others > 0 && others + hold.bytes > snapshotBytesInFlightLimit) {
           await reader.cancel();
           return busyResponse();
         }

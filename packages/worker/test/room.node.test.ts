@@ -11,7 +11,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import type { Env } from '../src/env.ts';
 import { computeAuth } from '../src/lib/auth.ts';
 import { AUDIT_HISTORY_KEEP, CHAT_HISTORY_KEEP } from '../src/lib/seq-store.ts';
-import { MAX_SNAPSHOT_BYTES_IN_FLIGHT, withSnapshotBody } from '../src/lib/snapshot-budget.ts';
+import {
+  MAX_SNAPSHOT_BYTES_IN_FLIGHT,
+  setSnapshotBytesInFlightLimit,
+  withSnapshotBody,
+} from '../src/lib/snapshot-budget.ts';
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_CHUNK_BYTES } from '../src/lib/snapshot-storage.ts';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { RoomDO } from '../src/room.ts';
@@ -491,6 +495,8 @@ const mockSaveDimensions = vi.fn<() => { rows: number; columns: number }>(
   () => ({ rows: 1, columns: 1 }),
 );
 const mockExportCells = vi.fn<() => Record<string, unknown>>(() => ({ A1: 1 }));
+/** When set, `exportSheetData` asks the exporter to use this text ceiling. */
+let mockSheetMaxTextChars: number | undefined;
 const mockExportCell = vi.fn<(coord: string) => unknown>((coord) =>
   coord === 'A1' ? { v: 1 } : null,
 );
@@ -527,6 +533,7 @@ vi.mock('@ethercalc/socialcalc-headless', () => ({
         valueformats: [],
         cellformats: [],
         attribs: {},
+        maxTextChars: mockSheetMaxTextChars,
       }),
       findCrossSheetRefs: () => mockFindRefs(),
       resetSiblingSheets: () => mockResetSibling(),
@@ -594,6 +601,7 @@ describe('RoomDO (unit, direct construction)', () => {
     mockExec.mockClear();
     mockSave.mockClear();
     mockExportCells.mockClear();
+    mockSheetMaxTextChars = undefined;
     mockExportCell.mockClear();
     mockExportCSV.mockClear();
     mockCreateSheetHTML.mockClear();
@@ -2058,19 +2066,28 @@ describe('RoomDO (unit, direct construction)', () => {
   });
 
   it('GET /_do/fods returns 413 when the written text would exceed the size limit', async () => {
-    const cell = { valuetype: 't', datatype: 't', datavalue: '\t'.repeat(3200) };
-    const cells = Object.fromEntries(
-      Array.from({ length: 1024 }, (_, row) => [`A${row + 1}`, cell]),
-    );
-    mockExportCells.mockReturnValueOnce(cells);
-    const res = await room.fetch(new Request('https://do/_do/fods'));
-    expect(res.status).toBe(413);
-    expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
-    expect(await res.text()).toBe('fods export exceeds resource limits');
+    // Tabs stay one character in xlsx and become `<text:tab/>` (11) in fods.
+    // Two tabs are 22 written fods characters and 2 xlsx characters. A ceiling
+    // of 20 crosses the fods limit without the multi-megabyte sheet the
+    // production ceiling (32 MiB) would need — that sheet does not finish
+    // inside Stryker's 5s dry-run timeout once the counter is instrumented.
+    mockSheetMaxTextChars = 20;
+    const cells = {
+      A1: { valuetype: 't', datatype: 't', datavalue: '\t\t' },
+    };
+    try {
+      mockExportCells.mockReturnValueOnce(cells);
+      const res = await room.fetch(new Request('https://do/_do/fods'));
+      expect(res.status).toBe(413);
+      expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+      expect(await res.text()).toBe('fods export exceeds resource limits');
 
-    // The XLSX writer leaves a tab as it is, so the same sheet still exports.
-    mockExportCells.mockReturnValueOnce(cells);
-    expect((await room.fetch(new Request('https://do/_do/xlsx'))).status).toBe(200);
+      // The XLSX writer leaves a tab as it is, so the same sheet still exports.
+      mockExportCells.mockReturnValueOnce(cells);
+      expect((await room.fetch(new Request('https://do/_do/xlsx'))).status).toBe(200);
+    } finally {
+      mockSheetMaxTextChars = undefined;
+    }
   });
 
   it('GET /_do/xlsx lets a writer failure that is not the size limit through', async () => {
@@ -11460,6 +11477,19 @@ describe('RoomDO — attachment-derived decisions', () => {
 });
 
 describe('RoomDO — save bodies in flight across the isolate', () => {
+  // A full-size hold is 32 MiB. The test that stores one then walks every
+  // code unit of that save, which exceeds Stryker's instrumented dry-run
+  // timeout. The ceiling is the same comparison either way.
+  const BUDGET = 8;
+
+  beforeEach(() => {
+    setSnapshotBytesInFlightLimit(BUDGET);
+  });
+
+  afterEach(() => {
+    setSnapshotBytesInFlightLimit(MAX_SNAPSHOT_BYTES_IN_FLIGHT);
+  });
+
   async function fillSnapshotBudget(): Promise<() => Promise<void>> {
     let finish!: () => void;
     const storing = new Promise<Response>((resolve) => {
@@ -11472,7 +11502,7 @@ describe('RoomDO — save bodies in flight across the isolate', () => {
     const other = withSnapshotBody(
       new Request('https://do/_do/snapshot', {
         method: 'PUT',
-        body: new Uint8Array(MAX_SNAPSHOT_BYTES_IN_FLIGHT),
+        body: new Uint8Array(BUDGET),
       }),
       () => {
         held();
@@ -11557,7 +11587,7 @@ describe('RoomDO — save bodies in flight across the isolate', () => {
     const first = room.fetch(
       new Request('https://do/_do/snapshot', {
         method: 'PUT',
-        body: new Uint8Array(MAX_SNAPSHOT_BYTES_IN_FLIGHT).fill(0x20),
+        body: ' '.repeat(BUDGET),
       }),
     );
     await reached;

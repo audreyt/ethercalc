@@ -17,7 +17,11 @@ import type { Env } from '../src/env.ts';
 import { buildApp } from '../src/index.ts';
 import { computeAuth } from '../src/lib/auth.ts';
 import { resetLiveRooms } from '../src/lib/live-rooms.ts';
-import { MAX_SNAPSHOT_BYTES_IN_FLIGHT, withSnapshotBody } from '../src/lib/snapshot-budget.ts';
+import {
+  MAX_SNAPSHOT_BYTES_IN_FLIGHT,
+  setSnapshotBytesInFlightLimit,
+  withSnapshotBody,
+} from '../src/lib/snapshot-budget.ts';
 import { RoomDO } from '../src/room.ts';
 
 interface Call {
@@ -1699,6 +1703,11 @@ describe('GET /_/:room forwards Content-Length', () => {
   });
 
   it('returns 503 on POST /_/:room loadclipboard when snapshot budget is full', async () => {
+    // Filling the production ceiling means reading a 32 MiB body through the
+    // instrumented saver. A few bytes against a narrowed ceiling is the same
+    // refusal.
+    const budget = 8;
+    setSnapshotBytesInFlightLimit(budget);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -1710,7 +1719,7 @@ describe('GET /_/:room forwards Content-Length', () => {
     const blocker = withSnapshotBody(
       new Request('https://do/_do/snapshot', {
         method: 'PUT',
-        body: new Uint8Array(MAX_SNAPSHOT_BYTES_IN_FLIGHT),
+        body: new Uint8Array(budget),
       }),
       async () => {
         held();
@@ -1739,6 +1748,7 @@ describe('GET /_/:room forwards Content-Length', () => {
     } finally {
       release();
       await blocker;
+      setSnapshotBytesInFlightLimit(MAX_SNAPSHOT_BYTES_IN_FLIGHT);
     }
   });
 });

@@ -969,6 +969,22 @@ describe('workbook text budget', () => {
     'é中😀',
   ];
 
+  it('honors a per-view text ceiling below the production limit', () => {
+    const tabs = '\t\t';
+    const view = {
+      cells: { A1: { valuetype: 't', datatype: 't', datavalue: tabs } },
+      maxTextChars: 20,
+    };
+    // FODS writes each tab as `<text:tab/>` (11); xlsx leaves the character.
+    expect(writtenTextChars(tabs, true)).toBe(22);
+    expect(writtenTextChars(tabs)).toBe(2);
+    expect(() => sheetViewToBinaryWorkbook(view, 'fods')).toThrow(WorkbookTooLargeError);
+    expect(sheetViewToBinaryWorkbook(view, 'xlsx').byteLength).toBeGreaterThan(0);
+    expect(
+      sheetViewToBinaryWorkbook({ cells: view.cells }, 'fods').byteLength,
+    ).toBeGreaterThan(0);
+  });
+
   it('counts a cell and its comment as the FODS writer writes them', () => {
     for (const text of samples) {
       const fods = new TextDecoder().decode(sheetViewToBinaryWorkbook(textView(text), 'fods'));
@@ -1002,46 +1018,56 @@ describe('workbook text budget', () => {
     expect(fods).toContain(
       'table:formula="of:=[.B1]+[.$C$2]&amp;&quot;&lt;&quot;+SUM([.D1:.E9])"',
     );
-    const tabs = { valuetype: 't', datatype: 't', datavalue: '\t'.repeat(4096) };
-    const filled = (count: number) => {
-      const cells: Record<string, unknown> = { ...view.cells };
-      for (let row = 2; row <= count + 1; row++) cells[`A${row}`] = tabs;
-      return { cells };
-    };
+    // 744 rows of 4096 tabs leave 32,768 characters under the production
+    // ceiling. Pin that arithmetic here; the boundary itself is exercised
+    // against a small injected ceiling so the dry run does not scan 32 MiB.
     const room = MAX_WORKBOOK_TEXT_CHARS - 744 * 4096 * 11;
     expect(room).toBe(32_768);
+    // Formula cell is 51 written fods chars (39 escaped + 4 refs × 3).
+    // Two tabs are 22. Pad of 10 lands exactly on the ceiling (`>` not `>=`).
+    const formulaChars = 51;
+    const tabChars = 22;
+    const padChars = 10;
+    const ceiling = formulaChars + tabChars + padChars;
     const pad = (chars: number) => ({
       valuetype: 't',
       datatype: 't',
       datavalue: 'a'.repeat(chars),
     });
-    const atLimit = filled(744);
-    atLimit.cells['B1'] = pad(room - 51);
-    expect(sheetViewToBinaryWorkbook(atLimit, 'fods').byteLength).toBeGreaterThan(
-      MAX_WORKBOOK_TEXT_CHARS,
+    const sheet = (chars: number) => ({
+      cells: {
+        ...view.cells,
+        A2: { valuetype: 't', datatype: 't', datavalue: '\t\t' },
+        B1: pad(chars),
+      },
+      maxTextChars: ceiling,
+    });
+    expect(sheetViewToBinaryWorkbook(sheet(padChars), 'fods').byteLength).toBeGreaterThan(
+      ceiling,
     );
-    const over = filled(744);
-    over.cells['B1'] = pad(room - 50);
+    const over = sheet(padChars + 1);
     expect(() => sheetViewToBinaryWorkbook(over, 'fods')).toThrow(WorkbookTooLargeError);
     expect(sheetViewToBinaryWorkbook(over, 'xlsx').byteLength).toBeGreaterThan(0);
   });
 
   it('refuses a workbook whose written text is over the limit, in every exporter', () => {
-    const value = '\t'.repeat(3200);
-    const cells: Record<string, unknown> = {};
-    for (let row = 1; row <= 1024; row++) {
-      cells[`A${row}`] = { valuetype: 't', datatype: 't', datavalue: value };
-    }
-    const view = { cells };
+    // Two tabs are 22 written fods/ods characters and 2 xlsx characters.
+    // A ceiling of 20 is enough to tell the writers apart without a 32 MiB sheet.
+    const ceiling = 20;
+    const tabs = { valuetype: 't', datatype: 't', datavalue: '\t\t' };
+    const view = { cells: { A1: tabs, A2: tabs }, maxTextChars: ceiling };
     for (const format of ['ods', 'fods'] as const) {
       expect(() => sheetViewToBinaryWorkbook(view, format)).toThrow(WorkbookTooLargeError);
     }
-    expect(readBack(sheetViewToBinaryWorkbook(view, 'xlsx'))).toHaveLength(1024);
+    expect(readBack(sheetViewToBinaryWorkbook(view, 'xlsx'))).toHaveLength(2);
 
-    const half = { cells: Object.fromEntries(Object.entries(cells).slice(0, 512)) };
+    // One sheet of two tabs is 22 written characters; two sheets are 44.
+    const multiCeiling = 30;
+    const half = { cells: { A1: tabs } };
     expect(
-      buildMultiSheetWorkbookFromSheets([{ name: 'a', view: half }], 'fods').byteLength,
-    ).toBeGreaterThan(512 * 3200 * 11);
+      buildMultiSheetWorkbookFromSheets([{ name: 'a', view: half }], 'fods', multiCeiling)
+        .byteLength,
+    ).toBeGreaterThan(22);
     expect(() =>
       buildMultiSheetWorkbookFromSheets(
         [
@@ -1049,21 +1075,24 @@ describe('workbook text budget', () => {
           { name: 'b', view: half },
         ],
         'fods',
+        multiCeiling,
       ),
     ).toThrow(new WorkbookTooLargeError());
 
-    const controls = '\u0001'.repeat(32_767);
-    const controlCells: Record<string, unknown> = {};
-    for (let row = 1; row <= 147; row++) {
-      controlCells[`A${row}`] = { valuetype: 't', datatype: 't', datavalue: controls };
-    }
-    expect(() => sheetViewToBinaryWorkbook({ cells: controlCells }, 'xlsx')).toThrow(
-      WorkbookTooLargeError,
-    );
+    // A C0 control is written as `_x0001_` (7 chars) by every exporter.
+    expect(() =>
+      sheetViewToBinaryWorkbook(
+        {
+          cells: { A1: { valuetype: 't', datatype: 't', datavalue: '\u0001\u0001\u0001' } },
+          maxTextChars: ceiling,
+        },
+        'xlsx',
+      ),
+    ).toThrow(WorkbookTooLargeError);
 
-    const csv = `${Array.from({ length: 1024 }, () => `"${value}"`).join('\n')}\n`;
-    expect(() => csvToBinaryWorkbook(csv, 'fods')).toThrow(WorkbookTooLargeError);
-    expect(() => buildMultiSheetWorkbook([{ name: 'a', csv }], 'ods')).toThrow(
+    const csv = '"\t\t"\n';
+    expect(() => csvToBinaryWorkbook(csv, 'fods', ceiling)).toThrow(WorkbookTooLargeError);
+    expect(() => buildMultiSheetWorkbook([{ name: 'a', csv }], 'ods', ceiling)).toThrow(
       WorkbookTooLargeError,
     );
   });
