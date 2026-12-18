@@ -136,7 +136,7 @@ describe('buildAssetPlan', () => {
       'browserconfig.xml',
       'manifest.json',
     ]);
-    expect(REQUIRED_LOCALES).toEqual(['en', 'de', 'es-ES', 'fr', 'ru-RU', 'zh-CN', 'zh-TW']);
+    expect(REQUIRED_LOCALES).toEqual(['en', 'de', 'es-ES', 'fr', 'ru-RU', 'sv', 'zh-CN', 'zh-TW']);
     expect(plan.requiredFiles).toContain('/repo/index.html');
     expect(plan.requiredFiles).toContain('/repo/packages/client/dist/player.js');
     expect(plan.requiredDirectories).toContain('/repo/packages/client-multi/dist');

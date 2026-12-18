@@ -18,7 +18,7 @@ export const REQUIRED_ICON_FILES = [
   'manifest.json',
 ] as const;
 
-export const REQUIRED_LOCALES = ['en', 'de', 'es-ES', 'fr', 'ru-RU', 'zh-CN', 'zh-TW'] as const;
+export const REQUIRED_LOCALES = ['en', 'de', 'es-ES', 'fr', 'ru-RU', 'sv', 'zh-CN', 'zh-TW'] as const;
 
 const ROOT_HTML_FILES = ['index.html', 'start.html', 'panels.html'] as const;
 
