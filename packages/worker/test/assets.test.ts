@@ -18,7 +18,7 @@ import { encodeRoom } from "../src/lib/room-name.ts";
  *   - `/`, `/_start`, `/favicon.ico` (+ 9 icon siblings)
  *   - `/manifest.appcache` — DevMode dynamic stub AND prod pass-through
  *   - `/manifest.json`, `/browserconfig.xml`
- *   - `/l10n/<lang>.json` — all 7 locales
+ *   - `/l10n/<lang>.json` — all 8 locales
  *   - `/static/socialcalc.js`, `/static/player.js`
  *   - `/static/form<part>.js` — colon-route
  *   - `/:template/appeditor` — panels.html
@@ -118,6 +118,7 @@ function buildFullStub(): {
     ["/l10n/es-ES.json", { body: '{"lang":"es"}', contentType: "application/json" }],
     ["/l10n/fr.json", { body: '{"lang":"fr"}', contentType: "application/json" }],
     ["/l10n/ru-RU.json", { body: '{"lang":"ru"}', contentType: "application/json" }],
+    ["/l10n/sv.json", { body: '{"lang":"sv"}', contentType: "application/json" }],
     ["/l10n/zh-CN.json", { body: '{"lang":"zh-CN"}', contentType: "application/json" }],
     ["/l10n/zh-TW.json", { body: '{"lang":"zh-TW"}', contentType: "application/json" }],
   ]);
@@ -325,8 +326,8 @@ describe("GET /manifest.appcache", () => {
 });
 
 describe("GET /l10n/<lang>.json", () => {
-  // Keep in sync with the 7 locales under assets/l10n/ (§7 item 24).
-  const locales = ["en", "de", "es-ES", "fr", "ru-RU", "zh-CN", "zh-TW"];
+  // Keep in sync with the 8 locales under assets/l10n/ (§7 item 24).
+  const locales = ["en", "de", "es-ES", "fr", "ru-RU", "sv", "zh-CN", "zh-TW"];
   for (const lang of locales) {
     it(`serves /l10n/${lang}.json`, async () => {
       const stub = buildFullStub();
