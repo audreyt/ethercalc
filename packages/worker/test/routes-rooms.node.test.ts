@@ -16,6 +16,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 import type { Env } from '../src/env.ts';
 import { buildApp } from '../src/index.ts';
 import { computeAuth } from '../src/lib/auth.ts';
+import { MAX_SOCIALCALC_COL } from '../src/lib/command-limits.ts';
 import { resetLiveRooms } from '../src/lib/live-rooms.ts';
 import {
   MAX_SNAPSHOT_BYTES_IN_FLIGHT,
@@ -675,7 +676,7 @@ describe('route glue — env.ROOM dispatch shapes', () => {
     const { env, calls } = makeFakeRoomNamespace(
       () => new Response('', { status: 201 }),
     );
-    const body = 'x\n'.repeat(200_001);
+    const body = `${'x,'.repeat(MAX_SOCIALCALC_COL)}x`;
     const app = buildApp();
     for (const [url, method] of [
       ['https://t.test/_', 'POST'],

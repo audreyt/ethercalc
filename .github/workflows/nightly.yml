@@ -44,7 +44,9 @@ jobs:
   mutation:
     name: mutation (${{ matrix.package }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Matches ci.yml#mutation-gate: worker mutates ~10.8k mutants and needs
+    # headroom above 30m on ubuntu-latest so it always finishes and reports a score.
+    timeout-minutes: 45
     permissions:
       contents: read
       issues: write
@@ -80,8 +82,11 @@ jobs:
         id: stryker
         run: vp run --filter "./packages/${{ matrix.package }}" --fail-if-no-match mutation
         env:
-          # Stryker respects CI for non-interactive output.
+          # Stryker respects CI for non-interactive output. Clear GITHUB_ACTIONS so
+          # Vitest does not enable GithubActionsReporter and overflow $GITHUB_STEP_SUMMARY
+          # (>1024 KiB) across hundreds of Stryker runner cycles.
           CI: 'true'
+          GITHUB_ACTIONS: ''
         continue-on-error: true
 
       - name: Upload HTML + JSON reports

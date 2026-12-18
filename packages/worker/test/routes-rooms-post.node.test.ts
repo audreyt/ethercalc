@@ -687,7 +687,7 @@ describe('POST /_/:room — command execution', () => {
       new Request('https://t.test/_/r', {
         method: 'POST',
         headers: { 'content-type': 'text/csv' },
-        body: 'x\n'.repeat(200_001),
+        body: 'x'.repeat(1024 * 1024 + 1),
       }),
       env as never,
     );

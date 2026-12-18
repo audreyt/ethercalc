@@ -127,7 +127,8 @@ function sheetReferenceRewriter(
   sheetNames: readonly string[],
   room: string,
   firstIndex: number,
-  priorGrowth = 0,
+  priorGrowth: number,
+  byteLimit: number,
 ): (body: string) => string {
   if (sheetNames.length === 0) return (body) => body;
   const targets = new Map(
@@ -153,8 +154,8 @@ function sheetReferenceRewriter(
         continue;
       }
       growth += target.length - (bang + 1 - start);
-      if (growth > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES) {
-        throw new ImportArchiveTooLargeError(body.length + growth);
+      if (growth > byteLimit) {
+        throw new ImportArchiveTooLargeError(body.length + growth, byteLimit);
       }
       pieces.push(body.slice(bang + 1, copied), target);
       copied = start;
@@ -174,8 +175,9 @@ export function rewriteSheetReferences(
   room: string,
   firstIndex: number,
   priorGrowth = 0,
+  byteLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string {
-  return sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth)(body);
+  return sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit)(body);
 }
 
 function workbookSheetsToSaves(
@@ -183,9 +185,10 @@ function workbookSheetsToSaves(
   sheetNames: readonly string[],
   room: string,
   firstIndex: number,
+  byteLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string[] {
   const childRooms = new Set(sheetNames.map((_, offset) => `${room}.${firstIndex + offset}`));
-  const toChildRooms = sheetReferenceRewriter(sheetNames, room, firstIndex);
+  const toChildRooms = sheetReferenceRewriter(sheetNames, room, firstIndex, 0, byteLimit);
   const importSheetRef = (formula: string): string | null => {
     const rewritten = toChildRooms(formula);
     const inside = sheetReferences(rewritten).every(
@@ -201,8 +204,8 @@ function workbookSheetsToSaves(
       sheetNames.map((name) => {
         const save = worksheetToSave(wb.Sheets[name]!, importSheetRef, sc);
         totalSaveBytes += save.length;
-        if (totalSaveBytes > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES) {
-          throw new ImportArchiveTooLargeError(totalSaveBytes);
+        if (totalSaveBytes > byteLimit) {
+          throw new ImportArchiveTooLargeError(totalSaveBytes, byteLimit);
         }
         return save;
       }),
@@ -248,47 +251,82 @@ function enforceImportUploadBytes(bytes: Uint8Array): void {
   }
 }
 
-export function enforceTextImportLimits(bytes: Uint8Array, format: 'csv' | 'tsv' | 'txt'): void {
+export interface TextImportLimits {
+  readonly maxFieldBytes: number;
+  readonly maxRows: number;
+  readonly maxCols: number;
+  readonly maxCells: number;
+}
+
+export const DEFAULT_TEXT_IMPORT_LIMITS: TextImportLimits = {
+  maxFieldBytes: 1024 * 1024,
+  maxRows: MAX_SOCIALCALC_ROW,
+  maxCols: MAX_SOCIALCALC_COL,
+  maxCells: MAX_SHEET_CELLS,
+};
+
+export function enforceTextImportLimits(
+  bytes: Uint8Array,
+  format: 'csv' | 'tsv' | 'txt',
+  limits: TextImportLimits = DEFAULT_TEXT_IMPORT_LIMITS,
+): void {
+  // Latin-1 maps each byte 1:1 to a code unit so regex offsets stay byte counts,
+  // avoiding a per-byte JS loop over megabyte fields.
+  const text = new TextDecoder('latin1').decode(bytes);
+  const special = format === 'tsv' ? /[",\t\r\n]/g : /[",\r\n]/g;
   let rows = 0;
   let columns = 1;
   let widest = 0;
   let fieldBytes = 0;
   let quoted = false;
-  const checkField = (): void => {
-    if (fieldBytes > 1024 * 1024) {
-      throw new ImportArchiveTooLargeError(fieldBytes, 1024 * 1024);
+  let pos = 0;
+  const addFieldBytes = (count: number): void => {
+    fieldBytes += count;
+    if (fieldBytes > limits.maxFieldBytes) {
+      throw new ImportArchiveTooLargeError(fieldBytes, limits.maxFieldBytes);
     }
-    fieldBytes = 0;
   };
   const checkRow = (): void => {
-    checkField();
+    fieldBytes = 0;
     rows++;
     widest = Math.max(widest, columns);
     if (
-      rows > MAX_SOCIALCALC_ROW || widest > MAX_SOCIALCALC_COL ||
-      rows * widest > MAX_SHEET_CELLS
+      rows > limits.maxRows ||
+      widest > limits.maxCols ||
+      rows * widest > limits.maxCells
     ) {
       throw new ImportDimensionsTooLargeError(rows, widest);
     }
     columns = 1;
   };
-  for (let i = 0; i < bytes.length; i++) {
-    const byte = bytes[i];
-    if (byte === 0x22) {
-      if (quoted && bytes[i + 1] === 0x22) i++;
-      else quoted = !quoted;
-      fieldBytes++;
-    } else if (!quoted && (byte === 0x2c || (format === 'tsv' && byte === 0x09))) {
-      checkField();
+  let match: RegExpExecArray | null;
+  while ((match = special.exec(text)) !== null) {
+    const at = match.index;
+    const ch = match[0]!;
+    addFieldBytes(at - pos);
+    pos = at + 1;
+    if (ch === '"') {
+      if (quoted && text.charCodeAt(pos) === 0x22) {
+        pos++;
+        special.lastIndex = pos;
+      } else {
+        quoted = !quoted;
+      }
+      addFieldBytes(1);
+    } else if (!quoted && (ch === ',' || ch === '\t')) {
+      fieldBytes = 0;
       columns++;
-    } else if (!quoted && (byte === 0x0a || byte === 0x0d)) {
+    } else if (!quoted && (ch === '\n' || ch === '\r')) {
       checkRow();
-      if (byte === 0x0d && bytes[i + 1] === 0x0a) i++;
+      if (ch === '\r' && text.charCodeAt(pos) === 0x0a) {
+        pos++;
+        special.lastIndex = pos;
+      }
     } else {
-      fieldBytes++;
-      if (fieldBytes > 1024 * 1024) checkField();
+      addFieldBytes(1);
     }
   }
+  addFieldBytes(text.length - pos);
   // A line ending inside an unterminated quote is field content, not the end
   // of the final record, so that record still has to be counted.
   if (
@@ -412,7 +450,7 @@ export function prepareAppendImportPlan(
       materializeSaves(room: string, firstIndex: number): readonly string[] {
         if (fmt === 'socialcalc') {
           const body = new TextDecoder('utf-8').decode(bytes);
-          return [rewriteSheetReferences(body, referenceNames, room, firstIndex)];
+          return [rewriteSheetReferences(body, referenceNames, room, firstIndex, 0, textLimit)];
         }
         const text = new TextDecoder('utf-8').decode(bytes);
         const csvText = fmt === 'tsv' ? text.replace(/\t/g, ',') : text;
@@ -441,7 +479,7 @@ export function prepareAppendImportPlan(
     referenceNames: present,
     preferredTitles: present.map((name) => name),
     materializeSaves(room: string, firstIndex: number): readonly string[] {
-      return workbookSheetsToSaves(wb, present, room, firstIndex);
+      return workbookSheetsToSaves(wb, present, room, firstIndex, textLimit);
     },
   };
 }
