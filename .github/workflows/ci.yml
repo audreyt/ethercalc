@@ -297,6 +297,11 @@ jobs:
         if: steps.changed.outputs.packages != ''
         env:
           CHANGED_PACKAGES: ${{ steps.changed.outputs.packages }}
+          # Stryker respects CI for non-interactive output. Clear GITHUB_ACTIONS so
+          # Vitest does not enable GithubActionsReporter and overflow $GITHUB_STEP_SUMMARY
+          # (>1024 KiB) across hundreds of Stryker runner cycles.
+          CI: 'true'
+          GITHUB_ACTIONS: ''
         run: |
           while IFS= read -r pkg; do
             [ -n "$pkg" ] || continue

@@ -6,7 +6,7 @@ vi.mock('@ethercalc/socialcalc-headless', () => ({
 }));
 
 import { classifyRequestBody, requestedRoom } from '../src/handlers/rooms.ts';
-import { MAX_SHEET_CELLS } from '../src/lib/command-limits.ts';
+import { MAX_SOCIALCALC_COL } from '../src/lib/command-limits.ts';
 import { ImportDimensionsTooLargeError } from '../src/lib/xlsx-import.ts';
 
 function enc(s: string): Uint8Array {
@@ -74,7 +74,7 @@ describe('classifyRequestBody', () => {
   });
 
   it('bounds CSV before invoking the conversion for either accepted encoding', () => {
-    const oversized = enc('x\n'.repeat(MAX_SHEET_CELLS + 1));
+    const oversized = enc(`${'x,'.repeat(MAX_SOCIALCALC_COL)}x`);
     expect(() => classifyRequestBody('text/csv', oversized))
       .toThrow(ImportDimensionsTooLargeError);
     expect(() => classifyRequestBody('text/x-ethercalc-csv-double-encoded', oversized))

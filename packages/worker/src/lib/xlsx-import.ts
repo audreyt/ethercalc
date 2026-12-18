@@ -584,12 +584,8 @@ function sheetJsMemberName(name: string): string {
 }
 
 function encodedTextLength(text: string): number {
-  let n = text.length;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code === 0x5c || code === 0x3a || code === 0x0a) n += 2;
-  }
-  return n;
+  const escaped = text.match(/[\\:\n]/g);
+  return text.length + (escaped ? escaped.length * 2 : 0);
 }
 
 /**

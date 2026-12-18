@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 import {
   buildMultiSheetImport,
   buildMultiSheetAppendImport,
+  DEFAULT_TEXT_IMPORT_LIMITS,
   parseAddSheetRequest,
   prepareAppendImportPlan,
   enforceTextImportLimits,
@@ -23,7 +24,11 @@ import {
 } from '../src/lib/xlsx-import.ts';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { createSpreadsheet } from '@ethercalc/socialcalc-headless';
-import { MAX_SOCIALCALC_COL } from '../src/lib/command-limits.ts';
+import {
+  MAX_SHEET_CELLS,
+  MAX_SOCIALCALC_COL,
+  MAX_SOCIALCALC_ROW,
+} from '../src/lib/command-limits.ts';
 
 function workbookBytes(sheets: Array<{ name: string; aoa: (string | number | boolean)[][] }>): Uint8Array {
   const wb = XLSX.utils.book_new();
@@ -862,46 +867,82 @@ describe('prepareAppendImportPlan', () => {
   });
 
   it('refuses a socialcalc append whose rewritten references outgrow the import limit', () => {
-    const room = 'r'.repeat(2000);
+    const byteLimit = 500;
+    const room = 'r'.repeat(60);
     const body = new TextEncoder().encode(
-      `version:1.5\ncell:A1:t:${'a!'.repeat(20_000)}\nsheet:c:1:r:1\n`,
+      `version:1.5\ncell:A1:t:${'a!'.repeat(10)}\nsheet:c:1:r:1\n`,
     );
-    expect(() =>
-      prepareAppendImportPlan(body, 'socialcalc', 'a').materializeSaves(room, 1),
-    ).toThrow(ImportArchiveTooLargeError);
+    const over = (): readonly string[] =>
+      prepareAppendImportPlan(body, 'socialcalc', 'a', undefined, byteLimit).materializeSaves(room, 1);
+    expect(over).toThrow(ImportArchiveTooLargeError);
+    try {
+      over();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ImportArchiveTooLargeError);
+      expect((err as ImportArchiveTooLargeError).limit).toBe(byteLimit);
+    }
     // The same bytes under a title they do not mention are stored as uploaded.
-    expect(prepareAppendImportPlan(body, 'socialcalc', 'b').materializeSaves(room, 1)[0]).toHaveLength(
-      body.length,
-    );
+    expect(
+      prepareAppendImportPlan(body, 'socialcalc', 'b', undefined, byteLimit).materializeSaves(room, 1)[0],
+    ).toHaveLength(body.length);
   });
 
   it('shares the rewrite allowance and total save budget between the sheets of one workbook', () => {
-    const room = 'r'.repeat(2000);
-    // Each sheet adds about 16 MiB on its own; only both together pass 25 MiB.
-    const formula = Array.from({ length: 8_000 }, () => 'a!A1').join('+');
+    // Inject a small byte ceiling so the rewrite-growth and total-save guards
+    // exercise the exact same comparisons without walking 25 MiB through
+    // Stryker's instrumented loops.
+    const byteLimit = 2_500;
+    const room = 'r'.repeat(100);
+    // Each sheet adds ~1,339 bytes on its own; only both together pass byteLimit.
+    const formula = Array.from({ length: 13 }, () => 'a!A1').join('+');
     const sheet = (): Record<string, unknown> => ({ '!ref': 'A1', A1: { t: 'n', v: 1, f: formula } });
     const plan = (names: string[]) =>
-      prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, (() => ({
-        SheetNames: names,
-        Sheets: Object.fromEntries(names.map((name) => [name, sheet()])),
-      })) as unknown as typeof XLSX.read);
+      prepareAppendImportPlan(
+        new Uint8Array(),
+        'xlsx',
+        undefined,
+        (() => ({
+          SheetNames: names,
+          Sheets: Object.fromEntries(names.map((name) => [name, sheet()])),
+        })) as unknown as typeof XLSX.read,
+        byteLimit,
+      );
     const single = plan(['a']).materializeSaves(room, 1);
-    expect(single[0]!.length).toBeGreaterThan(8_000 * 2000);
-    expect(() => plan(['a', 'b']).materializeSaves(room, 1)).toThrow(ImportArchiveTooLargeError);
+    expect(single[0]!.length).toBeGreaterThan(13 * 100);
+    const overRewrite = (): readonly string[] => plan(['a', 'b']).materializeSaves(room, 1);
+    expect(overRewrite).toThrow(ImportArchiveTooLargeError);
+    try {
+      overRewrite();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ImportArchiveTooLargeError);
+      expect((err as ImportArchiveTooLargeError).limit).toBe(byteLimit);
+    }
 
-    // Total materialized save bytes across sheets also obeys MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES
-    // even when reference growth alone stayed under 25 MiB.
-    const literalSheet: Record<string, unknown> = { '!ref': 'A1:A14' };
-    for (let i = 1; i <= 14; i++) literalSheet[`A${i}`] = { t: 's', v: 'x'.repeat(1_000_000) };
-    const mediumFormula = Array.from({ length: 7_000 }, () => 'a!A1').join('+');
+    // Total materialized save bytes across sheets also obeys byteLimit
+    // even when reference growth alone stayed under byteLimit.
+    const literalSheet: Record<string, unknown> = {
+      '!ref': 'A1:A2',
+      A1: { t: 's', v: 'x'.repeat(700) },
+      A2: { t: 's', v: 'x'.repeat(700) },
+    };
+    const mediumFormula = Array.from({ length: 7 }, () => 'a!A1').join('+');
     const readCombined = (() => ({
       SheetNames: ['a', 'b'],
       Sheets: { a: literalSheet, b: { '!ref': 'A1', A1: { t: 'n', v: 1, f: mediumFormula } } },
     })) as unknown as typeof XLSX.read;
-    expect(() =>
-      prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readCombined).materializeSaves(room, 1),
-    ).toThrow(ImportArchiveTooLargeError);
-  }, 30_000);
+    const overTotal = (): readonly string[] =>
+      prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readCombined, byteLimit).materializeSaves(
+        room,
+        1,
+      );
+    expect(overTotal).toThrow(ImportArchiveTooLargeError);
+    try {
+      overTotal();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ImportArchiveTooLargeError);
+      expect((err as ImportArchiveTooLargeError).limit).toBe(byteLimit);
+    }
+  });
 
   it('recalculates the sheets of one plan on one formula budget', () => {
     const plan = (count: number) =>
@@ -1121,6 +1162,18 @@ describe('multi-sheet-import mutation pins', () => {
 describe('text import limits', () => {
   const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
   const maxFieldBytes = 1024 * 1024;
+  // Small injected ceilings keep row/rectangle boundary checks off 200K-line
+  // instrumented loops while pinning the exact production defaults separately.
+  const smallLimits = { maxFieldBytes: 32, maxRows: 100, maxCols: 20, maxCells: 20 };
+
+  it('publishes the production default limits', () => {
+    expect(DEFAULT_TEXT_IMPORT_LIMITS).toEqual({
+      maxFieldBytes: 1_048_576,
+      maxRows: MAX_SOCIALCALC_ROW,
+      maxCols: MAX_SOCIALCALC_COL,
+      maxCells: MAX_SHEET_CELLS,
+    });
+  });
 
   it('keeps quoted separators in one field and counts escaped quotes once', () => {
     expect(() => enforceTextImportLimits(
@@ -1138,9 +1191,21 @@ describe('text import limits', () => {
   });
 
   it('counts CR-only and LF-only rows', () => {
-    expect(() => enforceTextImportLimits(bytes('x\r'.repeat(MAX_IMPORT_CELLS + 1)), 'csv'))
+    expect(() => enforceTextImportLimits(new Uint8Array(), 'csv', {
+      ...smallLimits,
+      maxRows: 0,
+      maxCells: 0,
+    })).not.toThrow();
+    expect(() => enforceTextImportLimits(bytes('x\r'.repeat(smallLimits.maxCells)), 'csv', smallLimits))
+      .not.toThrow();
+    expect(() => enforceTextImportLimits(bytes('x\r'.repeat(smallLimits.maxCells + 1)), 'csv', smallLimits))
       .toThrow(ImportDimensionsTooLargeError);
-    expect(() => enforceTextImportLimits(bytes('\n'.repeat(MAX_IMPORT_CELLS + 1)), 'csv'))
+    expect(() => enforceTextImportLimits(bytes('\n'.repeat(smallLimits.maxCells + 1)), 'csv', smallLimits))
+      .toThrow(ImportDimensionsTooLargeError);
+    const rowLimits = { ...smallLimits, maxRows: 5, maxCells: 100 };
+    expect(() => enforceTextImportLimits(bytes('x\n'.repeat(5)), 'csv', rowLimits))
+      .not.toThrow();
+    expect(() => enforceTextImportLimits(bytes('x\n'.repeat(6)), 'csv', rowLimits))
       .toThrow(ImportDimensionsTooLargeError);
   });
 
@@ -1151,7 +1216,11 @@ describe('text import limits', () => {
       .toThrow(ImportArchiveTooLargeError);
     expect(() => enforceTextImportLimits(bytes(`${'x'.repeat(1000)}\n`.repeat(1100)), 'txt'))
       .not.toThrow();
-  }, 30_000);
+    // Quoted separator/newline characters also count against the per-field byte cap.
+    expect(() =>
+      enforceTextImportLimits(bytes(`"${','.repeat(smallLimits.maxFieldBytes)}"`), 'csv', smallLimits),
+    ).toThrow(ImportArchiveTooLargeError);
+  });
 
   it('counts unquoted columns and resets the count for each row', () => {
     const maxColumns = Array(MAX_SOCIALCALC_COL).fill('x').join(',');
@@ -1175,28 +1244,32 @@ describe('text import limits', () => {
   });
 
   it('counts logical rows across LF, CRLF, quoted newlines and final rows', () => {
-    expect(() => enforceTextImportLimits(bytes('x\n'.repeat(MAX_IMPORT_CELLS)), 'csv'))
+    const maxRows = smallLimits.maxCells;
+    expect(() => enforceTextImportLimits(bytes('x\n'.repeat(maxRows)), 'csv', smallLimits))
       .not.toThrow();
-    expect(() => enforceTextImportLimits(bytes('x\n'.repeat(MAX_IMPORT_CELLS + 1)), 'csv'))
+    expect(() => enforceTextImportLimits(bytes('x\n'.repeat(maxRows + 1)), 'csv', smallLimits))
       .toThrow(ImportDimensionsTooLargeError);
-    expect(() => enforceTextImportLimits(bytes('x\r\n'.repeat(Math.floor(MAX_IMPORT_CELLS / 2) + 1)), 'csv'))
-      .not.toThrow();
-    expect(() => enforceTextImportLimits(bytes(`"x\ny"\n${'x\n'.repeat(MAX_IMPORT_CELLS - 1)}`), 'csv'))
-      .not.toThrow();
-    expect(() => enforceTextImportLimits(bytes(`${'x\n'.repeat(MAX_IMPORT_CELLS)}x`), 'csv'))
+    expect(() =>
+      enforceTextImportLimits(bytes('x\r\n'.repeat(Math.floor(maxRows / 2) + 1)), 'csv', smallLimits),
+    ).not.toThrow();
+    expect(() =>
+      enforceTextImportLimits(bytes(`"x\ny"\n${'x\n'.repeat(maxRows - 1)}`), 'csv', smallLimits),
+    ).not.toThrow();
+    expect(() => enforceTextImportLimits(bytes(`${'x\n'.repeat(maxRows)}x`), 'csv', smallLimits))
       .toThrow(ImportDimensionsTooLargeError);
-  }, 30_000);
+  });
 
   it('counts a final record left open by an unterminated quote', () => {
-    const open = `${','.repeat(MAX_SOCIALCALC_COL)}"`;
-    expect(() => enforceTextImportLimits(bytes(`${open}\n`), 'csv'))
+    const open = `${','.repeat(smallLimits.maxCols)}"`;
+    expect(() => enforceTextImportLimits(bytes(`${open}\n`), 'csv', smallLimits))
       .toThrow(ImportDimensionsTooLargeError);
-    expect(() => enforceTextImportLimits(bytes(`${open}\r`), 'csv'))
+    expect(() => enforceTextImportLimits(bytes(`${open}\r`), 'csv', smallLimits))
       .toThrow(ImportDimensionsTooLargeError);
-    expect(() => enforceTextImportLimits(bytes(`${'\n'.repeat(MAX_IMPORT_CELLS)}"\n`), 'csv'))
+    expect(() => enforceTextImportLimits(bytes(`${'\n'.repeat(smallLimits.maxCells)}"\n`), 'csv', smallLimits))
       .toThrow(ImportDimensionsTooLargeError);
-    expect(() => enforceTextImportLimits(bytes(`${'\n'.repeat(MAX_IMPORT_CELLS - 1)}"x"\n`), 'csv'))
-      .not.toThrow();
+    expect(() =>
+      enforceTextImportLimits(bytes(`${'\n'.repeat(smallLimits.maxCells - 1)}"x"\n`), 'csv', smallLimits),
+    ).not.toThrow();
   });
 
   it('materializes lone-CR records as the rows the preflight counted', () => {
@@ -1206,12 +1279,13 @@ describe('text import limits', () => {
   });
 
   it('caps the populated rectangle even when rows and columns each fit', () => {
-    const row = `${Array(500).fill('x').join(',')}\n`;
-    expect(() => enforceTextImportLimits(bytes(row.repeat(MAX_IMPORT_CELLS / 500)), 'csv'))
+    const rectLimits = { maxFieldBytes: 32, maxRows: 100, maxCols: 10, maxCells: 20 };
+    const row = `${Array(5).fill('x').join(',')}\n`;
+    expect(() => enforceTextImportLimits(bytes(row.repeat(4)), 'csv', rectLimits))
       .not.toThrow();
-    expect(() => enforceTextImportLimits(bytes(row.repeat(MAX_IMPORT_CELLS / 500 + 1)), 'csv'))
+    expect(() => enforceTextImportLimits(bytes(row.repeat(5)), 'csv', rectLimits))
       .toThrow(ImportDimensionsTooLargeError);
-  }, 30_000);
+  });
 });
 
 describe('multi-sheet-import mutation pins (workbook read + cells)', () => {
