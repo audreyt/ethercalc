@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkSheet } from './check-sheet.mjs';
 
 const mode = process.argv[2];
-assert.ok(mode === '--write' || mode === '--check');
+assert.ok(['--write', '--check', '--native'].includes(mode));
 const root = resolve(import.meta.dirname, '../packages/worker/b2r');
-const scratch = mkdtempSync(join(tmpdir(), 'ethercalc-core-'));
+// rustc records the physical cwd in rmeta (on macOS /var is a symlink).
+const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'ethercalc-core-'));
 const generated = join(scratch, 'out/wasm');
 const rustc = process.env.RUSTC || execFileSync(
   'rustup', ['which', '--toolchain', '1.94.0', 'rustc'], { encoding: 'utf8' },
@@ -39,6 +40,25 @@ try {
   checkSheet(core, reference);
   if (mode === '--write') copyFileSync(built, target);
   else assert.ok(readFileSync(target).equals(bytes), 'stale sheet.wasm: run vp run b2r:build');
+  if (mode === '--native') {
+    // Link an independent caller against the emitted functions, not against
+    // the JS adapter or a second implementation of the spreadsheet.
+    const library = 'libethercalc_core.rlib';
+    run(rustc, [
+      '--edition=2021', '--crate-name=ethercalc_core', '--crate-type=rlib',
+      '-O', '-Coverflow-checks=yes', '--remap-path-prefix', `${scratch}=.`,
+      'out/wasm/kernel.rs', '-o', library,
+    ]);
+    run(rustc, [
+      '--edition=2021', '--test', join(root, 'native.rs'), '--extern',
+      `ethercalc_core=${library}`, '-o', 'native-check',
+    ]);
+    run(join(scratch, 'native-check'), []);
+    const dist = resolve(root, '../dist');
+    mkdirSync(dist, { recursive: true });
+    copyFileSync(join(scratch, library), join(dist, library));
+    console.log(join(dist, library));
+  }
   console.log(`${bytes.length} bytes; ${mode} OK`);
 } finally {
   rmSync(scratch, { recursive: true, force: true });

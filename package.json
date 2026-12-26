@@ -86,6 +86,7 @@
     "b2r:build": "node scripts/build-b2r.mjs --write",
     "b2r:check": "node scripts/build-b2r.mjs --check",
     "b2r:prove": "node scripts/prove-b2r.mjs",
+    "b2r:native": "node scripts/build-b2r.mjs --native",
     "typecheck": "vp run --filter './packages/*' typecheck",
     "lint": "vp lint",
     "lint:fix": "vp lint --fix",

@@ -24,6 +24,7 @@ line/branch/function/statement coverage on gated packages in CI.
 | Mutation baselines | `docs/MUTATION_REPORT.md` |
 | Sandstorm `.spk` | `SANDSTORM.md` (manual `spk pack` — app owner signs) |
 | Formal verification / Leanstral pump | `lemma/README.md` |
+| Executable Bend / b2r sheet rules, AnTT and native builds | `packages/worker/b2r/README.md` |
 | Rewrite history | `docs/historic/REWRITE_ULTRAPLAN.md` |
 
 ## Resolved decisions (do not re-ask)
