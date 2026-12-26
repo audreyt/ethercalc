@@ -85,6 +85,7 @@
     "build:assets": "vp run build:clients && bun scripts/build-assets.ts",
     "b2r:build": "node scripts/build-b2r.mjs --write",
     "b2r:check": "node scripts/build-b2r.mjs --check",
+    "b2r:prove": "node scripts/prove-b2r.mjs",
     "typecheck": "vp run --filter './packages/*' typecheck",
     "lint": "vp lint",
     "lint:fix": "vp lint --fix",

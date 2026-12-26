@@ -1,0 +1,116 @@
+# Open goals for AnTT. These are not Bend proofs or runtime assumptions.
+import Base
+import ./kernel.bend as K
+
+# Closed selections include their endpoints, in either order.
+law span_same:
+  for +a: Nat
+  {K.span(a, a) == 1n : Nat}
+law span_sym:
+  for +a: Nat
+  for +b: Nat
+  {K.span(a, b) == K.span(b, a) : Nat}
+law span_ge_1:
+  for +a: Nat
+  for +b: Nat
+  {Nat.is_ge(K.span(a, b), 1n) == True{} : Bool}
+law rectangle_single_cell:
+  for +r: Nat
+  for +c: Nat
+  {K.rectangle(r, c, r, c) == 1n : Nat}
+law rectangle_sym:
+  for +r1: Nat
+  for +c1: Nat
+  for +r2: Nat
+  for +c2: Nat
+  {K.rectangle(r1, c1, r2, c2) == K.rectangle(r2, c2, r1, c1) : Nat}
+law rectangle_ge_1:
+  for +r1: Nat
+  for +c1: Nat
+  for +r2: Nat
+  for +c2: Nat
+  {Nat.is_ge(K.rectangle(r1, c1, r2, c2), 1n) == True{} : Bool}
+
+# A paste covers both the clipboard and destination.
+law tiled_covers_first:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  for +d: Nat
+  {Nat.is_ge(K.tiled(a, b, c, d), K.span(a, b)) == True{} : Bool}
+law tiled_covers_second:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  for +d: Nat
+  {Nat.is_ge(K.tiled(a, b, c, d), K.span(c, d)) == True{} : Bool}
+law tiled_sym:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  for +d: Nat
+  {K.tiled(a, b, c, d) == K.tiled(c, d, a, b) : Nat}
+
+# Round-tripping the integer is insufficient: both bytes must spell letters.
+law column_ge_base:
+  for +prefix: Nat
+  for +letter: Nat
+  for hlo: {Nat.is_ge(letter, 65n) == True{} : Bool}
+  for hhi: {Nat.is_le(letter, 90n) == True{} : Bool}
+  {Nat.is_ge(K.column(prefix, letter), Nat.add(Nat.mul(prefix, 26n), 1n)) == True{} : Bool}
+law letters_lo_ascii:
+  for +index: Nat
+  {Bool.and(Nat.is_ge(Nat.mod(K.letters(index), 256n), 65n), Nat.is_le(Nat.mod(K.letters(index), 256n), 90n)) == True{} : Bool}
+law letters_hi_ascii_socialcalc:
+  for +index: Nat
+  for hlo: {Nat.is_ge(index, 26n) == True{} : Bool}
+  for hhi: {Nat.is_le(index, 701n) == True{} : Bool}
+  {Bool.and(Nat.is_ge(Nat.div(K.letters(index), 256n), 65n), Nat.is_le(Nat.div(K.letters(index), 256n), 90n)) == True{} : Bool}
+law letters_roundtrip_1letter:
+  for +index: Nat
+  for h: {Nat.is_lt(index, 26n) == True{} : Bool}
+  {K.column(0n, K.letters(index)) == Nat.add(index, 1n) : Nat}
+law letters_roundtrip_2letter:
+  for +index: Nat
+  for hlo: {Nat.is_ge(index, 26n) == True{} : Bool}
+  {K.column(K.column(0n, Nat.div(K.letters(index), 256n)), Nat.mod(K.letters(index), 256n)) == Nat.add(index, 1n) : Nat}
+
+# A legacy oversize save may stay level, but may not grow.
+law fits_at_limit:
+  for previous: Nat
+  for +cap: Nat
+  {K.fits(previous, cap, cap) == True{} : Bool}
+law fits_unchanged:
+  for +previous: Nat
+  for cap: Nat
+  {K.fits(previous, previous, cap) == True{} : Bool}
+law fits_excess_rejected:
+  for +previous: Nat
+  for +cap: Nat
+  {K.fits(previous, Nat.add(1n, Nat.max(previous, cap)), cap) == False{} : Bool}
+law batch_bounded:
+  for start: Nat
+  for +total: Nat
+  for limit: Nat
+  {Nat.is_le(K.batchEnd(start, total, limit), total) == True{} : Bool}
+law batch_progress:
+  for +start: Nat
+  for +total: Nat
+  for limit: Nat
+  for h: {Nat.is_lt(start, total) == True{} : Bool}
+  {Nat.is_gt(K.batchEnd(start, total, 1n+limit), start) == True{} : Bool}
+law quoted_line_is_data:
+  for next: Nat
+  {K.delimiter(1n, 10n, next) == 0n : Nat}
+law open_quote_has_final_row:
+  for length: Nat
+  for last: Nat
+  {K.finalRow(1n+length, 1n, last) == True{} : Bool}
+law grid_never_above_area_budget:
+  for +r: Nat
+  for +c: Nat
+  for rows: Nat
+  for cols: Nat
+  for +area: Nat
+  for h: {Nat.is_gt(Nat.mul(r, c), area) == True{} : Bool}
+  {K.gridFits(r, c, rows, cols, area) == False{} : Bool}
