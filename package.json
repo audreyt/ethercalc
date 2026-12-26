@@ -83,6 +83,8 @@
     "test": "bun test scripts/build-assets.test.ts scripts/vite-workflow.test.ts scripts/lockfile-transport.test.ts && vp run --filter './packages/*' test",
     "build:clients": "vp run @ethercalc/client#build && vp run @ethercalc/client-multi#build",
     "build:assets": "vp run build:clients && bun scripts/build-assets.ts",
+    "b2r:build": "node scripts/build-b2r.mjs --write",
+    "b2r:check": "node scripts/build-b2r.mjs --check",
     "typecheck": "vp run --filter './packages/*' typecheck",
     "lint": "vp lint",
     "lint:fix": "vp lint --fix",

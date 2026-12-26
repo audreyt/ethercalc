@@ -7,6 +7,9 @@
  * intentionally opaque so ordinary content cannot be mistaken for a range.
  */
 
+import { core } from '#sheet-core';
+import { columnNumber as parseColumn } from './columns.ts';
+
 /** SocialCalc's parser supports columns A through ZZ. */
 export const MAX_SOCIALCALC_COL = 702;
 
@@ -84,11 +87,7 @@ const OPAQUE_TARGET: TargetAnalysis = {
 };
 
 function columnNumber(name: string): number {
-  let value = 0;
-  for (const char of name.toUpperCase()) {
-    value = value * 26 + char.charCodeAt(0) - 64;
-  }
-  return value;
+  return parseColumn(name.toUpperCase());
 }
 
 function isValidDimension(value: string, maximum: number): boolean {
@@ -142,9 +141,7 @@ function analyzeTarget(
       return null;
     }
     return {
-      work:
-        (Math.abs(endColumn - startColumn) + 1) *
-        (Math.abs(endRow - startRow) + 1),
+      work: core.rectangle(startRow, startColumn, endRow, endColumn),
       startRow,
       startColumn,
       endRow,
@@ -167,7 +164,7 @@ function analyzeTarget(
       return null;
     }
     return {
-      work: Math.abs(endRow - startRow) + 1,
+      work: core.span(startRow, endRow),
       startRow,
       startColumn: 1,
       endRow,
@@ -181,7 +178,7 @@ function analyzeTarget(
     const endColumn =
       columns[2] === undefined ? startColumn : columnNumber(columns[2]);
     return {
-      work: Math.abs(endColumn - startColumn) + 1,
+      work: core.span(startColumn, endColumn),
       startRow: 1,
       startColumn,
       endRow: 1,
@@ -377,13 +374,13 @@ export function isCommandBatchWithinLimits(
         // SocialCalc tiles the clipboard over the destination range: on each
         // axis it writes the larger of the two extents, starting from the
         // destination's first corner.
-        const rows = Math.max(
-          Math.abs(destination.endRow - destination.startRow) + 1,
-          Math.abs(clipboard.endRow - clipboard.startRow) + 1,
+        const rows = core.tiled(
+          destination.startRow, destination.endRow,
+          clipboard.startRow, clipboard.endRow,
         );
-        const columns = Math.max(
-          Math.abs(destination.endColumn - destination.startColumn) + 1,
-          Math.abs(clipboard.endColumn - clipboard.startColumn) + 1,
+        const columns = core.tiled(
+          destination.startColumn, destination.endColumn,
+          clipboard.startColumn, clipboard.endColumn,
         );
         if (!chargeTarget({ ...destination, work: rows * columns }, counter)) {
           return false;
@@ -414,9 +411,8 @@ export function isCommandBatchWithinLimits(
           return false;
         }
         const insertingRows = verb === 'insertrow';
-        const targetRows = Math.abs(target.endRow - target.startRow) + 1;
-        const targetColumns =
-          Math.abs(target.endColumn - target.startColumn) + 1;
+        const targetRows = core.span(target.startRow, target.endRow);
+        const targetColumns = core.span(target.startColumn, target.endColumn);
         if (
           !setDimensions(
             dimensions,
@@ -464,8 +460,8 @@ export function isCommandBatchWithinLimits(
         ) {
           return false;
         }
-        const rows = Math.abs(source.endRow - source.startRow) + 1;
-        const columns = Math.abs(source.endColumn - source.startColumn) + 1;
+        const rows = core.span(source.startRow, source.endRow);
+        const columns = core.span(source.startColumn, source.endColumn);
         if (
           !setDimensions(
             dimensions,

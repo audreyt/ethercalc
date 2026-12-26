@@ -56,9 +56,9 @@ const sockets :List(Workerd.Socket) = [
 
 const mainWorker :Workerd.Worker = (
   modules = [
-    # Main entry. Wrangler bundles into a single .js with all imports
-    # inlined; we embed it as an ES module.
+    # Wrangler preserves the static import path for the computation kernel.
     (name = "worker.js", esModule = embed "worker/index.js"),
+    (name = "sheet.wasm", wasm = embed "worker/sheet.wasm"),
   ],
 
   # Standalone workerd rejects dates newer than its baked-in release date.

@@ -34,8 +34,11 @@
 // liberally in the library than what we actually hit.
 import * as XLSX from '@e965/xlsx';
 
+import { columnNumber, encodeColumn } from './columns.ts';
 import { MAX_SHEET_CELLS } from './command-limits.ts';
 import { parseCSV } from './csv-parse.ts';
+
+export { encodeColumn };
 
 /** Binary workbook formats we support (single-sheet for Phase 8). */
 export type BinaryFormat = 'xlsx' | 'ods' | 'fods';
@@ -111,10 +114,7 @@ export function parseCoord(coord: string): { r: number; c: number } | null {
   if (!m) return null;
   const letters = m[1] as string;
   const rowStr = m[2] as string;
-  let col = 0;
-  for (let i = 0; i < letters.length; i++) {
-    col = col * 26 + (letters.charCodeAt(i) - 64);
-  }
+  const col = columnNumber(letters);
   const row = parseInt(rowStr, 10) - 1;
   if (row < 0) return null;
   return { r: row, c: col - 1 };
@@ -135,16 +135,6 @@ export function exportGridArea(coords: Iterable<string>): number {
   return rows * columns;
 }
 
-/** Inverse of `parseCoord` for the column part. */
-export function encodeColumn(c: number): string {
-  let out = '';
-  let n = c;
-  while (n >= 0) {
-    out = String.fromCharCode(65 + (n % 26)) + out;
-    n = Math.floor(n / 26) - 1;
-  }
-  return out;
-}
 
 /**
  * Longest number format the exporters pass on, which is also the longest
