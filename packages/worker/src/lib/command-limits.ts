@@ -205,7 +205,7 @@ function setDimensions(
 ): boolean {
   const priorArea = declaredArea(dimensions);
   const nextArea = rows * columns;
-  if (nextArea > MAX_SHEET_CELLS && nextArea > priorArea) return false;
+  if (!core.fits(priorArea, nextArea, MAX_SHEET_CELLS)) return false;
   dimensions.rows = rows;
   dimensions.columns = columns;
   return true;

@@ -16,6 +16,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import * as XLSX from '@e965/xlsx';
+import { core } from '#sheet-core';
 import { loadSocialCalc, newSocialCalcNamespace } from '@ethercalc/socialcalc-headless';
 import { inflateRawSync } from 'node:zlib';
 import { encodeColumn, parseCoord } from './xlsx-build.ts';
@@ -878,7 +879,7 @@ export function countWorksheetMergedCells(ws: Record<string, unknown>): number {
   }> = Array.isArray(ws['!merges']) ? ws['!merges'] : [];
   let total = 0;
   for (const { s, e } of merges) {
-    total += (Math.abs(e.r - s.r) + 1) * (Math.abs(e.c - s.c) + 1);
+    total += core.rectangle(s.r, s.c, e.r, e.c);
   }
   return total;
 }

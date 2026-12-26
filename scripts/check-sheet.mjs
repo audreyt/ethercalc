@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 // Compare both b2r ABIs with independent, observable spreadsheet semantics.
 export function checkSheet(core, reference) {
   function expect(name, args, expected) {
-    assert.equal(core[name](...args), expected, `${name}(${args}) scalar ABI`);
+    const scalar = name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+    assert.equal(core[scalar](...args), Number(expected), `${name}(${args}) scalar ABI`);
     assert.equal(reference[name](...args), expected, `${name}(${args}) b2r wire`);
   }
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -24,5 +25,30 @@ export function checkSheet(core, reference) {
       expect('tiled', [a, b, 30, 4], Math.max(width, 27));
     }
   }
-  console.log('A..ZZ (702), reversed ranges, full grid and paste extents: OK');
+  for (const [prev, next, cap] of [[0, 1, 1], [5, 5, 1], [5, 6, 1], [2 ** 34, 2 ** 34 + 1, 200000]]) {
+    expect('fits', [prev, next, cap], next <= Math.max(prev, cap));
+  }
+  for (const total of [1, 127, 128, 129, 1025, 2048]) {
+    for (let start = 0; start < total; start += 128) {
+      expect('batchEnd', [start, total, 128], Math.min(start + 128, total));
+    }
+  }
+  for (const quoted of [0, 1]) {
+    for (const ch of [9, 10, 13, 34, 44]) {
+      for (const next of [0, 10, 34, 65]) {
+        const event = ch === 34 ? (quoted && next === 34 ? 2 : 1)
+          : quoted ? 0 : ch === 13 && next === 10 ? 5 : ch === 10 || ch === 13 ? 4 : 3;
+        expect('delimiter', [quoted, ch, next], event);
+      }
+      expect('finalRow', [2, quoted, ch], Boolean(quoted || (ch !== 10 && ch !== 13)));
+    }
+  }
+  expect('finalRow', [0, 0, 0], false);
+  for (const size of [99999, 100000, 100001]) {
+    expect('gridFits', [size, 2, 1048576, 702, 200000], size <= 100000);
+  }
+  assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10), 1);
+  assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10 - 1), 0);
+  assert.equal(core.fits(2 ** 60, 2 ** 61, 200000), 0);
+  console.log('A..ZZ (702), ranges, paste, storage batches, delimited text and capacity: OK');
 }

@@ -18,6 +18,7 @@ describe('workbook and SocialCalc column boundary', () => {
   it('does not wrap missing, negative or out-of-grid workbook columns into the grid', () => {
     expect(encodeColumn(-1)).toBe('');
     expect(encodeColumn(Number.NaN)).toBe('');
+    expect(encodeColumn(Infinity)).toBe('');
     expect(encodeColumn(702)).toBe('AAA');
     expect(parseCoord('AAA1')).toEqual({ r: 0, c: 702 });
     expect(parseCoord('ZZZZZZZZZ1')?.c).toBe(26 * (26 ** 9 - 1) / 25 - 1);

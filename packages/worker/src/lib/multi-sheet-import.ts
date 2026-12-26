@@ -1,6 +1,7 @@
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
 import * as XLSX from '@e965/xlsx';
+import { core } from '#sheet-core';
 import { csvToSocialCalc } from './csv.ts';
 import { MAX_SHEET_CELLS, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './command-limits.ts';
 import {
@@ -290,11 +291,7 @@ export function enforceTextImportLimits(
     fieldBytes = 0;
     rows++;
     widest = Math.max(widest, columns);
-    if (
-      rows > limits.maxRows ||
-      widest > limits.maxCols ||
-      rows * widest > limits.maxCells
-    ) {
+    if (!core.grid_fits(rows, widest, limits.maxRows, limits.maxCols, limits.maxCells)) {
       throw new ImportDimensionsTooLargeError(rows, widest);
     }
     columns = 1;
@@ -302,37 +299,42 @@ export function enforceTextImportLimits(
   let match: RegExpExecArray | null;
   while ((match = special.exec(text)) !== null) {
     const at = match.index;
-    const ch = match[0]!;
     addFieldBytes(at - pos);
     pos = at + 1;
-    if (ch === '"') {
-      if (quoted && text.charCodeAt(pos) === 0x22) {
-        pos++;
-        special.lastIndex = pos;
-      } else {
+    // One scalar call per delimiter, not per byte. Skip the second byte
+    // of escaped quotes and CRLF before asking the scanner for another.
+    const event = core.delimiter(Number(quoted), text.charCodeAt(at), text.charCodeAt(pos));
+    switch (event) {
+      case 0: // quoted content
+        addFieldBytes(1);
+        break;
+      case 1: // open or close a quoted field
         quoted = !quoted;
-      }
-      addFieldBytes(1);
-    } else if (!quoted && (ch === ',' || ch === '\t')) {
-      fieldBytes = 0;
-      columns++;
-    } else if (!quoted && (ch === '\n' || ch === '\r')) {
-      checkRow();
-      if (ch === '\r' && text.charCodeAt(pos) === 0x0a) {
+        addFieldBytes(1);
+        break;
+      case 2: // escaped quote
         pos++;
         special.lastIndex = pos;
-      }
-    } else {
-      addFieldBytes(1);
+        addFieldBytes(1);
+        break;
+      case 3: // next field
+        fieldBytes = 0;
+        columns++;
+        break;
+      case 4: // LF or bare CR
+      case 5: // CRLF
+        checkRow();
+        if (event === 5) {
+          pos++;
+          special.lastIndex = pos;
+        }
+        break;
     }
   }
   addFieldBytes(text.length - pos);
   // A line ending inside an unterminated quote is field content, not the end
   // of the final record, so that record still has to be counted.
-  if (
-    bytes.length > 0 &&
-    (quoted || (bytes[bytes.length - 1] !== 0x0a && bytes[bytes.length - 1] !== 0x0d))
-  ) {
+  if (core.final_row(bytes.length, Number(quoted), bytes[bytes.length - 1] ?? 0)) {
     checkRow();
   }
 }

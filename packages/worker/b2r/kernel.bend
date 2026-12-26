@@ -26,3 +26,42 @@ def rectangle(r1: Nat, c1: Nat, r2: Nat, c2: Nat) -> Nat:
 
 def tiled(a: Nat, b: Nat, c: Nat, d: Nat) -> Nat:
   Nat.max(span(a, b), span(c, d))
+
+# Older rooms may already be too large. Replacing a save or resizing
+# a sheet can keep the old size, but cannot increase it past the cap.
+def fits(previous: Nat, proposed: Nat, cap: Nat) -> Bool:
+  Nat.is_le(proposed, Nat.max(previous, cap))
+
+# End of one half-open storage batch. Capping before advancing also
+# makes the last partial batch end at exactly the length.
+def batchEnd(start: Nat, total: Nat, limit: Nat) -> Nat:
+  Nat.min(total, Nat.add(start, limit))
+
+# Text imports. The host finds special bytes in bulk, and only passes
+# delimiters, quotes and newlines. A tab is special only in TSV mode.
+# The result is the event, not a character count:
+#   0 content, 1 toggle quote, 2 escaped quote, 3 field, 4 row, 5 CRLF.
+def choose(condition: Bool, yes: Nat, no: Nat) -> Nat:
+  match condition:
+    case True{}:
+      yes
+    case False{}:
+      no
+
+def delimiter(+quoted: Nat, +code: Nat, +next: Nat) -> Nat:
+  choose(Nat.is_eq(code, 34n),
+    choose(Bool.and(Nat.is_eq(quoted, 1n), Nat.is_eq(next, 34n)), 2n, 1n),
+    choose(Nat.is_eq(quoted, 1n), 0n,
+      choose(Nat.is_eq(code, 13n),
+        choose(Nat.is_eq(next, 10n), 5n, 4n),
+        choose(Nat.is_eq(code, 10n), 4n, 3n))))
+
+def finalRow(size: Nat, quoted: Nat, +last: Nat) -> Bool:
+  Bool.and(Nat.is_gt(size, 0n),
+    Bool.or(Nat.is_eq(quoted, 1n),
+      Bool.not(Bool.or(Nat.is_eq(last, 10n), Nat.is_eq(last, 13n)))))
+
+# The import cost is the materialised rectangle, not the populated cells.
+def gridFits(+rows: Nat, +cols: Nat, rowCap: Nat, colCap: Nat, areaCap: Nat) -> Bool:
+  Bool.and(Bool.and(Nat.is_le(rows, rowCap), Nat.is_le(cols, colCap)),
+    Nat.is_le(Nat.mul(rows, cols), areaCap))

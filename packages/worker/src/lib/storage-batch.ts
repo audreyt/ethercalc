@@ -1,8 +1,19 @@
+import { core } from '#sheet-core';
+
 /** Cloudflare's asynchronous Durable Object storage multi-key ceiling. */
 export const DO_STORAGE_BATCH_KEYS = 128;
 
 type BatchReader = Pick<DurableObjectStorage, 'get'>;
 type BatchWriter = Pick<DurableObjectTransaction, 'put' | 'delete'>;
+
+function* batches<T>(items: readonly T[]): Generator<T[]> {
+  let start = 0;
+  while (start < items.length) {
+    const end = core.batch_end(start, items.length, DO_STORAGE_BATCH_KEYS);
+    yield items.slice(start, end);
+    start = end;
+  }
+}
 
 /** Fetch any number of keys without crossing the platform's 128-key limit. */
 export async function getStorageValuesBatched<T>(
@@ -10,10 +21,8 @@ export async function getStorageValuesBatched<T>(
   keys: readonly string[],
 ): Promise<Map<string, T>> {
   const values = new Map<string, T>();
-  for (let index = 0; index < keys.length; index += DO_STORAGE_BATCH_KEYS) {
-    const batch = await storage.get<T>(
-      keys.slice(index, index + DO_STORAGE_BATCH_KEYS),
-    );
+  for (const slice of batches(keys)) {
+    const batch = await storage.get<T>(slice);
     for (const [key, value] of batch) values.set(key, value);
   }
   return values;
@@ -24,11 +33,8 @@ export async function putStorageEntriesBatched(
   storage: BatchWriter,
   entries: Readonly<Record<string, unknown>>,
 ): Promise<void> {
-  const pairs = Object.entries(entries);
-  for (let index = 0; index < pairs.length; index += DO_STORAGE_BATCH_KEYS) {
-    await storage.put(
-      Object.fromEntries(pairs.slice(index, index + DO_STORAGE_BATCH_KEYS)),
-    );
+  for (const slice of batches(Object.entries(entries))) {
+    await storage.put(Object.fromEntries(slice));
   }
 }
 
@@ -37,8 +43,8 @@ export async function deleteStorageKeysBatched(
   storage: BatchWriter,
   keys: readonly string[],
 ): Promise<void> {
-  for (let index = 0; index < keys.length; index += DO_STORAGE_BATCH_KEYS) {
-    await storage.delete(keys.slice(index, index + DO_STORAGE_BATCH_KEYS));
+  for (const slice of batches(keys)) {
+    await storage.delete(slice);
   }
 }
 

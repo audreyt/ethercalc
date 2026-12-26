@@ -16,6 +16,8 @@ export function columnNumber(letters: string): number {
 
 /** SheetJS counts from zero. Export may also see columns beyond SocialCalc. */
 export function encodeColumn(index: number): string {
+  // Infinity would never decrease in the out-of-grid suffix loop.
+  if (!Number.isFinite(index)) return '';
   let suffix = '';
   while (index >= 0) {
     if (index < 702 && Number.isInteger(index)) {
