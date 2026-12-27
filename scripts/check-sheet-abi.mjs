@@ -16,8 +16,10 @@ const abi = new Map([
   ['paste_charge', 'i32,i32,i32->f64'],
   ['paste_end', 'i32,i32->f64'],
   ['rectangle', 'i32,i32,i32,i32->f64'],
+  ['repeated', 'i32,i32,i32->f64'],
   ['span', 'i32,i32->f64'],
   ['tiled', 'i32,i32,i32,i32->f64'],
+  ['workbook_refusal', 'f64,f64,f64,f64,f64,f64,f64->i32'],
 ]);
 
 // Compile first so the engine validates section sizes, indices and LEB128.

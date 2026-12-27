@@ -131,3 +131,22 @@ pub fn final_row(size: u64, quoted: bool, last: u8) -> bool {
 pub fn grid_fits((rows, cols): (u32, u32), (row_cap, col_cap): (u64, u64), area_cap: u64) -> bool {
     kernel::grid_fits(rows.into(), cols.into(), row_cap, col_cap, area_cap)
 }
+
+/// Positions charged so far plus one repeated row run. A blank row still costs
+/// one position per repetition. Returns `None` for a total above `u64`.
+pub fn repeated(spent: u64, rows: u32, cols: u32) -> Option<u64> {
+    let run = u64::from(rows) * u64::from(cols.max(1));
+    spent.checked_add(run)?;
+    Some(kernel::repeated(spent, rows.into(), cols.into()))
+}
+
+/// Check the (cells, merged cells, text, grid positions) totals of a workbook
+/// against its (cell, text, grid) caps. Cells and merged cells share one cap.
+/// Refusals, first excess wins: 0 accepted, 1 cells, 2 merged cells, 3 text, 4 grid.
+#[must_use]
+pub fn workbook_refusal(
+    (cells, merged, text, grid): (u64, u64, u64, u64),
+    (cell_cap, text_cap, grid_cap): (u64, u64, u64),
+) -> u64 {
+    kernel::workbook_refusal(cells, merged, text, grid, cell_cap, text_cap, grid_cap)
+}

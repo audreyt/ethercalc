@@ -53,6 +53,14 @@ export const cases = [
   ['charge', [9, 4, 10], 11],
   ['highWater', [300000, 2], 300000],
   ['highWater', [1, 10], 10],
+  ['repeated', [9, 17, 0], 26],
+  ['repeated', [0, 400, 500], 200000],
+  ['repeated', [199999, 2, 1], 200001],
+  ['workbookRefusal', [3, 3, 5, 6, 3, 5, 6], 0],
+  ['workbookRefusal', [4, 4, 6, 7, 3, 5, 6], 1],
+  ['workbookRefusal', [3, 4, 6, 7, 3, 5, 6], 2],
+  ['workbookRefusal', [3, 3, 6, 7, 3, 5, 6], 3],
+  ['workbookRefusal', [3, 3, 5, 7, 3, 5, 6], 4],
 ].map(([fn, args, expected]) => ({ fn, args, expected }));
 
 export const casesJson = JSON.stringify(cases);

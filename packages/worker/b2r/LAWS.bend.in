@@ -229,3 +229,41 @@ law high_water_never_refunds:
   for +later: Nat
   for +cap: Nat
   {Nat.is_ge(K.charge(spent, K.highWater(K.highWater(previous, size), later), cap), K.charge(spent, K.highWater(previous, size), cap)) == True{} : Bool}
+
+# Splitting a repeated run cannot make it cheaper (or dearer).
+law repeated_split_same_cost:
+  for +spent: Nat
+  for +a: Nat
+  for +b: Nat
+  for +cols: Nat
+  {K.repeated(K.repeated(spent, a, cols), b, cols) == K.repeated(spent, Nat.add(a, b), cols) : Nat}
+law repeated_blank_rows_not_free:
+  for +spent: Nat
+  for +rows: Nat
+  for +cols: Nat
+  {Nat.is_ge(K.repeated(spent, rows, cols), Nat.add(spent, rows)) == True{} : Bool}
+
+# A workbook is admitted exactly when every aggregate budget holds.
+law workbook_accepts_exactly:
+  for +cells: Nat
+  for +merged: Nat
+  for +text: Nat
+  for +grid: Nat
+  for +cellCap: Nat
+  for +textCap: Nat
+  for +gridCap: Nat
+  {Nat.is_eq(K.workbookRefusal(cells, merged, text, grid, cellCap, textCap, gridCap), 0n) == Bool.and(
+    Bool.and(Nat.is_le(cells, cellCap), Nat.is_le(merged, cellCap)),
+    Bool.and(Nat.is_le(text, textCap), Nat.is_le(grid, gridCap))) : Bool}
+# Text and grid excess must not mask a refused merge.
+law workbook_merge_excess_named:
+  for +cells: Nat
+  for +merged: Nat
+  for text: Nat
+  for grid: Nat
+  for +cellCap: Nat
+  for textCap: Nat
+  for gridCap: Nat
+  for hc: {Nat.is_le(cells, cellCap) == True{} : Bool}
+  for hm: {Nat.is_gt(merged, cellCap) == True{} : Bool}
+  {K.workbookRefusal(cells, merged, text, grid, cellCap, textCap, gridCap) == 2n : Nat}

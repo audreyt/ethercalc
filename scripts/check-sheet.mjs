@@ -63,8 +63,22 @@ export function checkSheet(core, reference) {
   for (const size of [99999, 100000, 100001]) {
     expect('gridFits', [size, 2, 1048576, 702, 200000], size <= 100000);
   }
+  for (const [rows, cols] of [[1, 0], [100000, 0], [100000, 2], [1, 702], [200000, 702]]) {
+    for (const spent of [0, 199999]) {
+      expect('repeated', [spent, rows, cols], spent + rows * (cols || 1));
+    }
+  }
+  const caps = [200000, 1000, 2000000];
+  const atCaps = [200000, 200000, 1000, 2000000];
+  for (let excess = 0; excess < 16; excess++) {
+    const totals = atCaps.map((cap, i) => cap + ((excess >> i) & 1));
+    expect('workbookRefusal', [...totals, ...caps], [1, 2, 3, 4].find((i) => excess & (1 << (i - 1))) ?? 0);
+  }
+  assert.equal(core.workbook_refusal(0, 0, 2 ** 32, 0, ...caps), 3);
+  assert.equal(core.workbook_refusal(0, 2 ** 64, 0, 0, ...caps), 2);
+  assert.equal(core.workbook_refusal(NaN, 0, 0, 0, ...caps), 1);
   assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10), 1);
   assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10 - 1), 0);
   assert.equal(core.fits(2 ** 60, 2 ** 61, 200000), 0);
-  console.log('A..ZZ (702), ranges, paste, budgets, storage batches, delimited text and capacity: OK');
+  console.log('A..ZZ (702), ranges, paste, budgets, storage batches, delimited text, capacity and workbook budgets: OK');
 }

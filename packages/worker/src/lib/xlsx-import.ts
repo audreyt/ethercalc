@@ -252,8 +252,11 @@ function enforceOdfXmlLimits(source: string): void {
     if (cellOpen) throw new ImportArchiveInvalidError();
     tableRows += rowRepeat;
     tableColumns = Math.max(tableColumns, Math.max(1, rowColumns));
-    totalCells += rowRepeat * Math.max(1, rowColumns);
-    if (tableRows * tableColumns > MAX_SHEET_CELLS || totalCells > MAX_IMPORT_CELLS) {
+    totalCells = core.repeated(totalCells, rowRepeat, rowColumns);
+    if (
+      !core.gridFits(tableRows, tableColumns, MAX_SOCIALCALC_ROW, MAX_SOCIALCALC_COL, MAX_SHEET_CELLS) ||
+      !core.fits(0, totalCells, MAX_IMPORT_CELLS)
+    ) {
       throw new ImportDimensionsTooLargeError(tableRows, tableColumns);
     }
     rowRepeat = 0;
@@ -910,7 +913,7 @@ export function enforceImportTextLimit(
 }
 
 export function enforceImportLimit(cellCount: number): void {
-  if (cellCount > MAX_IMPORT_CELLS) {
+  if (!core.fits(0, cellCount, MAX_IMPORT_CELLS)) {
     throw new ImportTooLargeError(cellCount);
   }
 }

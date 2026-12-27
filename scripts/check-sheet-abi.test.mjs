@@ -21,7 +21,7 @@ function fixture({
   const signature = (result, ...args) => [0x60, args.length, ...args, 1, result];
   const functions = [
     'letters', 'span', 'column', 'rectangle', 'tiled', batch, 'delimiter', 'final_row', 'fits', 'grid_fits',
-    'paste_charge', 'paste_end', 'charge', 'high_water',
+    'paste_charge', 'paste_end', 'charge', 'high_water', 'repeated', 'workbook_refusal',
   ];
   const exports = [
     entry('memory', 2, 0), entry('__heap_base', heapKind, 0), entry('__data_end', 3, 1),
@@ -31,17 +31,17 @@ function fixture({
   return Uint8Array.from([
     0, 97, 115, 109, 1, 0, 0, 0,
     ...section(1, [
-      7, ...signature(d, i), ...signature(d, i, i), ...signature(d, i, i, i, i),
+      8, ...signature(d, i), ...signature(d, i, i), ...signature(d, i, i, i, i),
       ...signature(d, i, i, i), ...signature(i, fitsParam, d, d), ...signature(i, i, i, d, d, d),
-      0x60, 0, 0,
+      0x60, 0, 0, ...signature(i, d, d, d, d, d, d, d),
     ]),
     ...(imported ? section(2, [1, 1, 109, 1, 110, 3, i, 0]) : []),
-    ...section(3, [15, 0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 3, 1, 3, 1, 6]),
+    ...section(3, [functions.length + 1, 0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 3, 1, 3, 1, 3, 7, 6]),
     ...section(5, memory),
     ...section(6, [2, i, 0, 0x41, 0, 11, i, 0, 0x41, 1, 11]),
     ...section(7, [exports.length, ...exports.flat()]),
-    ...(start ? section(8, [14]) : []),
-    ...section(10, [15, ...Array(15).fill([3, 0, 0, 11]).flat()]),
+    ...(start ? section(8, [functions.length]) : []),
+    ...section(10, [functions.length + 1, ...Array(functions.length + 1).fill([3, 0, 0, 11]).flat()]),
   ]);
 }
 

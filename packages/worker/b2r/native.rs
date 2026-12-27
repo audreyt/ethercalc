@@ -164,3 +164,31 @@ fn import_bounds() {
     assert!(sheet::grid_fits(largest, limits, 0xffff_fffe_0000_0001));
     assert!(!sheet::grid_fits(largest, limits, 0xffff_fffe_0000_0000));
 }
+
+#[test]
+fn repeated_rows_are_never_free_and_must_fit() {
+    assert_eq!(sheet::repeated(0, 100_000, 2), Some(200_000));
+    assert_eq!(sheet::repeated(5, 3, 0), Some(8));
+    let run = 0xffff_fffe_0000_0001;
+    assert_eq!(sheet::repeated(0, u32::MAX, u32::MAX), Some(run));
+    assert_eq!(
+        sheet::repeated(u64::MAX - run, u32::MAX, u32::MAX),
+        Some(u64::MAX)
+    );
+    assert_eq!(sheet::repeated(u64::MAX - run + 1, u32::MAX, u32::MAX), None);
+}
+
+#[test]
+fn workbook_budgets_name_the_first_excess() {
+    let caps = (200_000, 1_000, 2_000_000);
+    for (totals, refusal) in [
+        ((200_000, 200_000, 1_000, 2_000_000), 0),
+        ((200_001, 200_001, 1_001, 2_000_001), 1),
+        ((200_000, 200_001, 1_001, 2_000_001), 2),
+        ((200_000, 200_000, 1_001, 2_000_001), 3),
+        ((200_000, 200_000, 1_000, 2_000_001), 4),
+        ((0, u64::MAX, 0, 0), 2),
+    ] {
+        assert_eq!(sheet::workbook_refusal(totals, caps), refusal);
+    }
+}

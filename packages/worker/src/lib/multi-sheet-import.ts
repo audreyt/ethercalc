@@ -8,14 +8,14 @@ import {
   countWorksheetCells,
   countWorksheetMergedCells,
   countWorksheetText,
-  enforceImportLimit,
-  enforceImportTextLimit,
   enforceImportArchiveLimit,
   enforceActualImportArchiveLimit,
   enforceSocialCalcColumnLimit,
   ImportArchiveTooLargeError,
   ImportDimensionsTooLargeError,
+  ImportTooLargeError,
   MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+  MAX_IMPORT_CELLS,
   readBoundedWorkbook,
   sheetReferences,
   textRowsToSave,
@@ -219,22 +219,20 @@ function enforceWorkbookSheetBudgets(
   names: readonly string[],
   textLimit: number,
 ): void {
-  let totalCells = 0;
-  let totalMergedCells = 0;
-  let totalText = 0;
-  let totalArea = 0;
+  const totals = { cells: 0, merged: 0, text: 0, grid: 0 };
   for (const name of names) {
     const ws = wb.Sheets[name]!;
-    totalArea += enforceSocialCalcColumnLimit(ws);
-    totalCells += countWorksheetCells(ws);
-    totalMergedCells += countWorksheetMergedCells(ws);
-    totalText += countWorksheetText(ws);
+    totals.grid += enforceSocialCalcColumnLimit(ws);
+    totals.cells += countWorksheetCells(ws);
+    totals.merged += countWorksheetMergedCells(ws);
+    totals.text += countWorksheetText(ws);
   }
-  enforceImportLimit(totalCells);
-  enforceImportLimit(totalMergedCells);
-  enforceImportTextLimit(totalText, textLimit);
-  if (totalArea > MAX_WORKBOOK_GRID_POSITIONS) {
-    throw new ImportDimensionsTooLargeError(totalArea, 1);
+  const caps = { cells: MAX_IMPORT_CELLS, text: textLimit, grid: MAX_WORKBOOK_GRID_POSITIONS };
+  switch (core.workbookRefusal(totals, caps)) {
+    case 1: throw new ImportTooLargeError(totals.cells);
+    case 2: throw new ImportTooLargeError(totals.merged);
+    case 3: throw new ImportArchiveTooLargeError(totals.text, textLimit);
+    case 4: throw new ImportDimensionsTooLargeError(totals.grid, 1);
   }
 }
 

@@ -72,8 +72,8 @@ function fixture(lawText = laws) {
 test('covers every column from A to ZZ once, plus the scalar edges', () => {
   const functions = [...kernel.matchAll(/^def (\w+)\(/gm)].map((match) => match[1]);
   assert.deepEqual([...new Set(cases.map(({ fn }) => fn))].sort(), functions.sort());
-  assert.equal(cases.length, 738);
-  assert.equal(new Set(cases.map((row) => JSON.stringify(row))).size, 738);
+  assert.equal(cases.length, 746);
+  assert.equal(new Set(cases.map((row) => JSON.stringify(row))).size, 746);
   const letters = cases.filter(({ fn }) => fn === 'letters');
   assert.deepEqual(letters.map(({ args }) => args[0]), Array.from({ length: 702 }, (_, index) => index));
   for (const [index, packed] of [[0, 0x41], [25, 0x5a], [26, 0x4141], [701, 0x5a5a]]) {
@@ -82,7 +82,7 @@ test('covers every column from A to ZZ once, plus the scalar edges', () => {
 });
 
 test('accepts a complete receipt, including one for an appended law', () => {
-  assert.equal(checkReceipt(fixture(), kernel, laws).cases, 738);
+  assert.equal(checkReceipt(fixture(), kernel, laws).cases, 746);
   const more = `${laws}\nlaw another:\n  {1n == 1n : Nat}\n`;
   assert.equal(checkReceipt(fixture(more), kernel, more).laws, sourceLaws(laws).length + 1);
   // The new source law must be covered as well.
@@ -167,7 +167,7 @@ const args = process.argv.slice(2);
 assert.deepEqual(args, ['verify', 'kernel.bend', '--laws', 'LAWS.bend', '--proof', 'antt',
   '--require-core', '--compare', 'native,wasm,rust', '--cases', 'cases.json',
   '--mutations', 'mutants', '--receipt', 'receipt.json']);
-assert.equal(JSON.parse(readFileSync('cases.json')).length, 738);
+assert.equal(JSON.parse(readFileSync('cases.json')).length, 746);
 assert.equal(JSON.parse(readFileSync('mutants/mutations.json')).mutations.length, 2);
 if (process.env.BEHAVIOR !== 'silent') copyFileSync(process.env.RECEIPT, 'receipt.json');
 if (process.env.BEHAVIOR === 'fail') process.exitCode = 1;
@@ -194,7 +194,7 @@ const save = (dir) => ['--receipt', join(dir, 'saved.json')];
 test('the command saves the exact receipt it checked', (t) => {
   const { status, stdout, stderr, dir, text } = run(t, { args: save });
   assert.equal(status, 0, stderr);
-  assert.match(stdout, /738 cases/);
+  assert.match(stdout, /746 cases/);
   assert.equal(readFileSync(join(dir, 'saved.json'), 'utf8'), text);
 });
 

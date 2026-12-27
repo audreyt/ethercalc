@@ -88,3 +88,18 @@ def charge(spent: Nat, work: Nat, cap: Nat) -> Nat:
 # Shrinking the declared area leaves the stored cells in place.
 def highWater(previous: Nat, size: Nat) -> Nat:
   Nat.max(previous, size)
+
+# Reading an ODS file copies each repeated row. A row without cells still
+# occupies a position, so blank repetition is never free.
+def repeated(spent: Nat, rows: Nat, cols: Nat) -> Nat:
+  Nat.add(spent, Nat.mul(rows, Nat.max(1n, cols)))
+
+# Admit a whole workbook before replaying any sheet. Each count is a sum over
+# all sheets; overlapping merges pay their full area each time. The first
+# exhausted budget names the refusal:
+#   0 accepted, 1 cells, 2 merged cells, 3 text, 4 grid positions.
+def workbookRefusal(cells: Nat, merged: Nat, text: Nat, grid: Nat, +cellCap: Nat, textCap: Nat, gridCap: Nat) -> Nat:
+  choose(Nat.is_le(cells, cellCap),
+    choose(Nat.is_le(merged, cellCap),
+      choose(Nat.is_le(text, textCap),
+        choose(Nat.is_le(grid, gridCap), 0n, 4n), 3n), 2n), 1n)

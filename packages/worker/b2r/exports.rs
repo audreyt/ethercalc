@@ -25,6 +25,7 @@ export!(high_water(previous, size));
 export!(batch_end(start, total, limit));
 export!(delimiter(quoted, code, next));
 export!(final_row(size, quoted, last));
+export!(repeated(spent, rows, cols));
 
 // Each count is positive. Custom JS limits may be fractional or unbounded.
 // In particular, rows * columns need not fit a 32-bit word.
@@ -45,6 +46,29 @@ pub extern "C" fn grid_fits(rows: u32, cols: u32, height: f64, width: f64, area:
         ceiling(width),
         ceiling(area),
     ))
+}
+
+// Workbook totals are sums that may exceed u32. Saturating both sides keeps
+// their order for every cap the host admits (a safe integer); NaN is refused.
+#[no_mangle]
+pub extern "C" fn workbook_refusal(
+    cells: f64,
+    merged: f64,
+    text: f64,
+    grid: f64,
+    cell_cap: f64,
+    text_cap: f64,
+    grid_cap: f64,
+) -> u32 {
+    kernel::workbook_refusal(
+        ceiling(cells),
+        ceiling(merged),
+        ceiling(text),
+        ceiling(grid),
+        ceiling(cell_cap),
+        ceiling(text_cap),
+        ceiling(grid_cap),
+    ) as u32
 }
 
 // Counts may already be products, larger than u32. Never round them down

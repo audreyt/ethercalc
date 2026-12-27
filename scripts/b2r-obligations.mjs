@@ -41,6 +41,10 @@ export const requiredLaws = [
   'charge_split',
   'charge_refusal_is_final',
   'high_water_never_refunds',
+  'repeated_split_same_cost',
+  'repeated_blank_rows_not_free',
+  'workbook_accepts_exactly',
+  'workbook_merge_excess_named',
 ];
 
 // The first refuted law is the target given to b2r. We require the others too.

@@ -14,4 +14,7 @@ export declare const core: {
   readonly delimiter: (quoted: number, code: number, next: number) => number;
   readonly final_row: (size: number, quoted: number, last: number) => number;
   readonly grid_fits: (rows: number, cols: number, rowCap: number, colCap: number, areaCap: number) => number;
+  readonly repeated: (spent: number, rows: number, cols: number) => number;
+  readonly workbook_refusal: (cells: number, merged: number, text: number, grid: number,
+    cellCap: number, textCap: number, gridCap: number) => number;
 };

@@ -1,0 +1,203 @@
+import type * as XLSX from '@e965/xlsx';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+import { core as raw } from '#sheet-core';
+import { buildMultiSheetImport, prepareAppendImportPlan } from '../src/lib/multi-sheet-import.ts';
+import { core } from '../src/lib/sheet-core.ts';
+import {
+  enforceActualImportArchiveLimit,
+  ImportArchiveTooLargeError,
+  ImportDimensionsTooLargeError,
+  ImportTooLargeError,
+} from '../src/lib/xlsx-import.ts';
+
+// WebAssembly exports are immutable. Copy the real functions so one fault at a
+// time can be injected on the JS side.
+vi.mock('#sheet-core', async (original) => {
+  const module = await original<typeof import('#sheet-core')>();
+  return { core: { ...module.core } };
+});
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+type Merge = { s: { r: number; c: number }; e: { r: number; c: number } };
+type Sheet = Record<string, unknown>;
+
+const merge = (r1: number, c1: number, r2: number, c2: number): Merge =>
+  ({ s: { r: r1, c: c1 }, e: { r: r2, c: c2 } });
+
+/** Visit every position of every merge, as the replay does. No area formula. */
+function visits(merges: readonly Merge[]): number {
+  let count = 0;
+  for (const { s, e } of merges) {
+    for (let r = Math.min(s.r, e.r); r <= Math.max(s.r, e.r); r++) {
+      for (let c = Math.min(s.c, e.c); c <= Math.max(s.c, e.c); c++) count++;
+    }
+  }
+  return count;
+}
+
+const mergedSheet = (merges: readonly Merge[]): Sheet =>
+  ({ '!ref': 'A1', '!merges': merges, A1: { t: 'n', v: 1 } });
+const sparseSheet = (rows: number): Sheet =>
+  ({ '!ref': `A1:A${rows}`, A1: { t: 'n', v: 1 }, [`A${rows}`]: { t: 'n', v: 2 } });
+
+function reader(sheets: readonly Sheet[]): typeof XLSX.read {
+  const names = sheets.map((_, i) => `S${i + 1}`);
+  return (() => ({
+    SheetNames: names,
+    Sheets: Object.fromEntries(names.map((name, i) => [name, sheets[i]])),
+  })) as unknown as typeof XLSX.read;
+}
+
+function caught(run: () => unknown): unknown {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  return null;
+}
+
+/** Both workbook doors must reach the same refusal. */
+function refusal(sheets: readonly Sheet[], textLimit?: number): unknown {
+  const read = reader(sheets);
+  const append = caught(() =>
+    prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, read, textLimit));
+  const replace = caught(() => buildMultiSheetImport(new Uint8Array(), 'room', read, 1, textLimit));
+  expect(replace).toEqual(append);
+  return append;
+}
+
+describe('workbook merge budget', () => {
+  // The first sheet repeats one block; the second overlaps two others.
+  const block = merge(0, 0, 249, 199);
+  const sheets = [[block, block], [merge(0, 0, 249, 199), merge(449, 299, 200, 100)]];
+
+  it('charges overlapping and repeated merges in full, up to the exact ceiling', () => {
+    expect(sheets.map(visits)).toEqual([100_000, 100_000]);
+    expect(refusal(sheets.map(mergedSheet))).toBeNull();
+  });
+
+  it('refuses one more merged position, on whichever sheet it lies', () => {
+    const extra = merge(5, 5, 5, 5);
+    for (const over of [
+      [[...sheets[0]!, extra], sheets[1]!],
+      [sheets[0]!, [extra, ...sheets[1]!]],
+      [...sheets, [extra]],
+    ]) {
+      const error = refusal(over.map(mergedSheet));
+      expect(error).toBeInstanceOf(ImportTooLargeError);
+      expect((error as ImportTooLargeError).cellCount).toBe(visits(over.flat()));
+    }
+  });
+});
+
+describe('workbook refusal order', () => {
+  const merged = mergedSheet(Array.from({ length: 5 }, () => merge(0, 0, 249, 199)));
+  const sparse = Array.from({ length: 10 }, () => sparseSheet(200_000));
+  const text: Sheet = { '!ref': 'A1', A1: { t: 's', v: 'x'.repeat(9) } };
+
+  it('charges sparse sheets for their extent, exactly', () => {
+    expect(refusal(sparse)).toBeNull();
+    const error = refusal([...sparse, { '!ref': 'A1', A1: { t: 'n', v: 1 } }]);
+    expect(error).toBeInstanceOf(ImportDimensionsTooLargeError);
+    expect((error as ImportDimensionsTooLargeError).rows).toBe(2_000_001);
+  });
+
+  it('names cells, then merges, then text, then grid positions', () => {
+    const half = Object.fromEntries(
+      Array.from({ length: 100_001 }, (_, i) => [`A${i + 1}`, { t: 'n', v: 1 }]),
+    );
+    const everything = [half, half, merged, text, ...sparse];
+    expect(refusal(everything, 8)).toEqual(new ImportTooLargeError(200_002 + 1 + 1 + 20));
+    expect(refusal(everything.slice(2), 8)).toEqual(new ImportTooLargeError(250_000));
+    const error = refusal(everything.slice(3), 8);
+    expect(error).toBeInstanceOf(ImportArchiveTooLargeError);
+    expect(error).toMatchObject({ byteCount: 9, limit: 8 });
+    expect(refusal(everything.slice(3), 9)).toBeInstanceOf(ImportDimensionsTooLargeError);
+    expect(refusal([text], 9)).toBeNull();
+  });
+});
+
+describe('ODS repetition budget', () => {
+  const row = (rows: number, ...widths: number[]): string =>
+    `<table:table-row table:number-rows-repeated="${rows}">` +
+    widths.map((n) => `<table:table-cell table:number-columns-repeated="${n}"/>`).join('') +
+    '</table:table-row>';
+  const fods = (...tables: string[]): Uint8Array => new TextEncoder().encode(
+    '<office:document>' +
+    tables.map((rows) => `<table:table>${rows}</table:table>`).join('') +
+    '</office:document>',
+  );
+
+  it('accepts the exact ceiling, however the repetition is split', () => {
+    for (const tables of [
+      [row(200_000)],
+      [row(100_000, 2)],
+      [row(60_000, 1, 1) + row(40_000, 2)],
+      [row(99_999, 2), row(1, 1), row(1)],
+    ]) {
+      expect(() => enforceActualImportArchiveLimit(fods(...tables)), tables.join()).not.toThrow();
+    }
+  });
+
+  it('refuses one more position, including a blank row, before the reader runs', () => {
+    const read = vi.fn(() => { throw new Error('the reader ran'); }) as unknown as typeof XLSX.read;
+    for (const [tables, rows, columns] of [
+      [[row(200_000), row(1)], 1, 1],
+      [[row(100_000, 2), row(1, 1)], 1, 1],
+      [[row(100_000, 2) + row(1)], 100_001, 2],
+      // Few positions, but the rectangle they span is too large.
+      [[row(1000) + row(1, 200)], 1001, 200],
+    ] as const) {
+      const bytes = fods(...tables);
+      for (const error of [
+        caught(() => buildMultiSheetImport(bytes, 'room', read)),
+        caught(() => prepareAppendImportPlan(bytes, 'fods', undefined, read)),
+      ]) {
+        expect(error, tables.join()).toBeInstanceOf(ImportDimensionsTooLargeError);
+        expect(error).toMatchObject({ rows, columns });
+      }
+    }
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('workbook scalar boundary', () => {
+  const none = { cells: 0, merged: 0, text: 0, grid: 0 };
+  const caps = { cells: 5, text: 5, grid: 5 };
+
+  it('never wraps a total beyond u32 or the safe integers below a cap', () => {
+    for (const total of [6, 2 ** 32, 2 ** 53, 2 ** 64, Infinity, NaN]) {
+      expect(core.workbookRefusal({ ...none, cells: total }, caps)).toBe(1);
+      expect(core.workbookRefusal({ ...none, merged: total }, caps)).toBe(2);
+      expect(core.workbookRefusal({ ...none, text: total }, caps)).toBe(3);
+      expect(core.workbookRefusal({ ...none, grid: total }, caps)).toBe(4);
+    }
+    const large = { cells: 5, text: 2 ** 40, grid: 5 };
+    expect(core.workbookRefusal({ ...none, text: 2 ** 40 }, large)).toBe(0);
+    expect(core.workbookRefusal({ ...none, text: 2 ** 40 + 1 }, large)).toBe(3);
+  });
+
+  it('rejects invalid caps and runs before narrowing them', () => {
+    for (const value of [-1, 0.5, NaN, Infinity, 2 ** 53]) {
+      expect(() => core.workbookRefusal(none, { ...caps, cells: value })).toThrow(RangeError);
+      expect(() => core.workbookRefusal(none, { ...caps, text: value })).toThrow(RangeError);
+      expect(() => core.workbookRefusal(none, { ...caps, grid: value })).toThrow(RangeError);
+      expect(() => core.repeated(value, 1, 1)).toThrow(RangeError);
+      expect(() => core.repeated(0, value, 1)).toThrow(RangeError);
+      expect(() => core.repeated(0, 1, value)).toThrow(RangeError);
+    }
+    expect(() => core.repeated(0, 0, 1)).toThrow(RangeError);
+    expect(() => core.repeated(0, 1, 703)).toThrow(RangeError);
+    expect(core.repeated(0xffff_ffff, 0xffff_ffff, 702)).toBe(0xffff_ffff * 703);
+  });
+
+  it('does not admit a workbook on an unknown tag or an undercharged run', () => {
+    vi.spyOn(raw, 'workbook_refusal').mockReturnValue(5);
+    expect(refusal([sparseSheet(2)])).toBeInstanceOf(RangeError);
+    vi.spyOn(raw, 'repeated').mockReturnValue(0);
+    const blank = '<office:document><table:table><table:table-row/></table:table></office:document>';
+    expect(() => enforceActualImportArchiveLimit(new TextEncoder().encode(blank))).toThrow(RangeError);
+  });
+});

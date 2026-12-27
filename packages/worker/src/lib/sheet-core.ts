@@ -91,6 +91,26 @@ export const core = {
         rowCap, colCap, areaCap) === 1;
   },
 
+  /** Positions charged so far, plus a run of `rows` copies of a row. */
+  repeated(spent: number, rows: number, cols: number): number {
+    const value = wasm.repeated(integer(spent, 0, 0xffff_ffff), integer(rows, 1, 0xffff_ffff), column(cols));
+    return integer(value, spent + rows, spent + rows * MAX_SOCIALCALC_COL);
+  },
+
+  /**
+   * The first exhausted workbook budget: 0 none, 1 cells, 2 merged cells,
+   * 3 text, 4 grid positions. Totals stay f64, so none can wrap below a cap.
+   */
+  workbookRefusal(
+    totals: { readonly cells: number; readonly merged: number; readonly text: number; readonly grid: number },
+    caps: { readonly cells: number; readonly text: number; readonly grid: number },
+  ): number {
+    const cap = (n: number): number => integer(n, 0, Number.MAX_SAFE_INTEGER);
+    const refusal = wasm.workbook_refusal(totals.cells, totals.merged, totals.text, totals.grid,
+      cap(caps.cells), cap(caps.text), cap(caps.grid));
+    return integer(refusal, 0, 4);
+  },
+
   // The scanner selects the current character by regex. Normalize an absent
   // lookahead explicitly rather than relying on NaN being converted to zero.
   delimiter(quoted: boolean, text: string, at: number): number {
