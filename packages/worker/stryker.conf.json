@@ -6,7 +6,7 @@
   "testRunner": "vitest",
   "plugins": ["@stryker-mutator/vitest-runner"],
   "vitest": {
-    "configFile": "vitest.node.config.ts"
+    "configFile": "test/stryker.config.ts"
   },
   "reporters": ["html", "clear-text", "progress", "json"],
   "htmlReporter": {
