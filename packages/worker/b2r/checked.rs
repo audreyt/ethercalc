@@ -74,6 +74,21 @@ pub fn paste_charge((rows, cols): (u64, u64), remaining: u64) -> Option<u64> {
     }
 }
 
+/// Running total after charging `work`, or `None` once it exceeds the cap.
+/// `u64::MAX` is reserved for a refusal, so no total can reach it.
+pub fn charge(spent: u64, work: u64, cap: u64) -> Option<u64> {
+    spent.checked_add(work)?;
+    // The kernel marks a refusal as one past the cap.
+    let cap = cap.min(u64::MAX - 1);
+    Some(kernel::charge(spent, work, cap)).filter(|&total| total <= cap)
+}
+
+/// Largest size seen so far. A sheet that shrinks is still charged at it.
+#[must_use]
+pub fn high_water(previous: u64, size: u64) -> u64 {
+    kernel::high_water(previous, size)
+}
+
 /// Allow a proposed size up to the cap or the previous size, whichever is larger.
 #[must_use]
 pub fn fits(previous: u64, proposed: u64, cap: u64) -> bool {

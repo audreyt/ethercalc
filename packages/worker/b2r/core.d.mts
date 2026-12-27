@@ -8,6 +8,8 @@ export declare const core: {
   readonly tiled: (a: number, b: number, c: number, d: number) => number;
   readonly paste_end: (start: number, extent: number) => number;
   readonly paste_charge: (rows: number, cols: number, remaining: number) => number;
+  readonly charge: (spent: number, work: number, cap: number) => number;
+  readonly high_water: (previous: number, size: number) => number;
   readonly fits: (previous: number, proposed: number, cap: number) => number;
   readonly delimiter: (quoted: number, code: number, next: number) => number;
   readonly final_row: (size: number, quoted: number, last: number) => number;

@@ -78,3 +78,13 @@ def admit(+work: Nat, remaining: Nat) -> Nat:
 
 def pasteCharge(rows: Nat, cols: Nat, remaining: Nat) -> Nat:
   admit(Nat.mul(rows, cols), remaining)
+
+# Add work to a running total. One past the cap means refused, and that
+# total stays refused: nothing charged later can bring it back under.
+def charge(spent: Nat, work: Nat, cap: Nat) -> Nat:
+  Nat.min(Nat.add(spent, work), Nat.add(cap, 1n))
+
+# Whole-sheet work follows the largest size seen, not the current one.
+# Shrinking the declared area leaves the stored cells in place.
+def highWater(previous: Nat, size: Nat) -> Nat:
+  Nat.max(previous, size)

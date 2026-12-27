@@ -59,11 +59,26 @@ interface MutableDimensions {
   columns: number;
 }
 
-interface SheetWork {
+/** Work charged to one command batch so far. Never mutated. */
+export interface CommandBudget {
+  /** Range work, at most MAX_COMMAND_RANGE_WORK. */
+  readonly range: number;
+  /** Whole-sheet work, at most MAX_COMMAND_SHEET_WORK. */
+  readonly sheet: number;
   /** High-water mark of the entries one whole-sheet verb walks. */
-  size: number;
-  /** Whole-sheet work charged so far. */
-  value: number;
+  readonly size: number;
+}
+
+/** What one command adds to the budget. */
+export interface CommandCost {
+  /** Cells its ranges cover. */
+  readonly work: number;
+  /** Named ranges it defines. */
+  readonly names: number;
+  /** Declared area once it has run. */
+  readonly area: number;
+  /** Whether it walks every entry of the sheet. */
+  readonly wholeSheet: boolean;
 }
 
 interface TargetAnalysis {
@@ -225,13 +240,25 @@ function expandForTarget(
   );
 }
 
-function chargeTarget(
-  target: TargetAnalysis,
-  counter: { value: number },
-): boolean {
-  if (target.work > MAX_COMMAND_RANGE_WORK - counter.value) return false;
-  counter.value += target.work;
-  return true;
+/**
+ * Charge one command to both budgets, or return null to refuse all of it.
+ * The sheet is measured at its high-water mark: a later `set sheet lastrow 1`
+ * shrinks the declared area but keeps every cell the batch has stored.
+ */
+export function advanceBudget(
+  budget: CommandBudget,
+  cost: CommandCost,
+): CommandBudget | null {
+  const range = core.charge(budget.range, cost.work, MAX_COMMAND_RANGE_WORK);
+  const size = core.highWater(
+    budget.size + cost.names, cost.area, MAX_COMMAND_SHEET_WORK,
+  );
+  const sheet = core.charge(
+    budget.sheet, cost.wholeSheet ? size : 0, MAX_COMMAND_SHEET_WORK,
+  );
+  return range <= MAX_COMMAND_RANGE_WORK && sheet <= MAX_COMMAND_SHEET_WORK
+    ? { range, sheet, size }
+    : null;
 }
 
 /** Work to charge and declared dimensions to commit for one paste. */
@@ -274,12 +301,6 @@ export function planPaste(
   return canResize(dimensions, rows, columns) ? { work, rows, columns } : null;
 }
 
-function chargeSheet(sheet: SheetWork): boolean {
-  if (sheet.size > MAX_COMMAND_SHEET_WORK - sheet.value) return false;
-  sheet.value += sheet.size;
-  return true;
-}
-
 /**
  * Range declared by a `loadclipboard` save, read the way `paste` reads it:
  * decodeFromSave, then ParseSheetSave's last `copiedfrom:<from>:<to>` record
@@ -319,10 +340,10 @@ export function isCommandBatchWithinLimits(
     rows: initialDimension(initial?.rows),
     columns: initialDimension(initial?.columns),
   };
-  const counter = { value: 0 };
-  const sheet: SheetWork = {
+  let budget: CommandBudget = {
+    range: 0,
+    sheet: 0,
     size: Math.max(initial?.entries ?? 0, declaredArea(dimensions)),
-    value: 0,
   };
   let clipboard: TargetAnalysis | null = null;
 
@@ -334,6 +355,9 @@ export function isCommandBatchWithinLimits(
     const first = parts[1] ?? '';
     const second = parts[2] ?? '';
     const third = parts[3] ?? '';
+    let work = 0;
+    let names = 0;
+    let wholeSheet = WHOLE_SHEET_VERBS.has(verb);
     switch (verb) {
       case 'set': {
         // SocialCalc matches `sheet` and its attribute names exactly. Any
@@ -375,12 +399,11 @@ export function isCommandBatchWithinLimits(
           ) {
             return false;
           } else if (
-            // A default value format drops every cell's cached display string.
-            (dimension === 'defaulttextvalueformat' ||
-              dimension === 'defaultnontextvalueformat') &&
-            !chargeSheet(sheet)
+            dimension === 'defaulttextvalueformat' ||
+            dimension === 'defaultnontextvalueformat'
           ) {
-            return false;
+            // A default value format drops every cell's cached display string.
+            wholeSheet = true;
           }
           break;
         }
@@ -389,18 +412,14 @@ export function isCommandBatchWithinLimits(
         // Whole-row height/hide and whole-column width/hide still extend the
         // canonical sheet rectangle and count toward sheet dimensions.
         const target = analyzeTarget(first, OPAQUE_TARGET);
-        if (
-          target === null ||
-          !chargeTarget(target, counter) ||
-          !expandForTarget(dimensions, target)
-        ) {
-          return false;
-        }
+        if (target === null || !expandForTarget(dimensions, target)) return false;
+        work = target.work;
         break;
       }
       case 'copy': {
         const target = analyzeTarget(first);
-        if (target === null || !chargeTarget(target, counter)) return false;
+        if (target === null) return false;
+        work = target.work;
         clipboard = target;
         break;
       }
@@ -415,12 +434,12 @@ export function isCommandBatchWithinLimits(
         if (destination === null || clipboard === null) return false;
         const plan = planPaste(
           dimensions,
-          MAX_COMMAND_RANGE_WORK - counter.value,
+          MAX_COMMAND_RANGE_WORK - budget.range,
           destination,
           clipboard,
         );
         if (plan === null) return false;
-        counter.value += plan.work;
+        work = plan.work;
         dimensions.rows = plan.rows;
         dimensions.columns = plan.columns;
         break;
@@ -429,13 +448,8 @@ export function isCommandBatchWithinLimits(
       case 'insertcol': {
         if (!boundedStructuralSheet(dimensions)) return false;
         const target = analyzeTarget(first);
-        if (
-          target === null ||
-          !chargeTarget(target, counter) ||
-          !expandForTarget(dimensions, target)
-        ) {
-          return false;
-        }
+        if (target === null || !expandForTarget(dimensions, target)) return false;
+        work = target.work;
         const insertingRows = verb === 'insertrow';
         const targetRows = core.span(target.startRow, target.endRow);
         const targetColumns = core.span(target.startColumn, target.endColumn);
@@ -462,11 +476,11 @@ export function isCommandBatchWithinLimits(
           (verb === 'deleterow'
             ? target.endRow < target.startRow
             : target.endColumn < target.startColumn) ||
-          !chargeTarget(target, counter) ||
           !expandForTarget(dimensions, target)
         ) {
           return false;
         }
+        work = target.work;
         break;
       }
       case 'movepaste':
@@ -481,11 +495,11 @@ export function isCommandBatchWithinLimits(
         if (
           source === null ||
           destination === null ||
-          !chargeTarget(source, counter) ||
           !expandForTarget(dimensions, source)
         ) {
           return false;
         }
+        work = source.work;
         const rows = core.span(source.startRow, source.endRow);
         const columns = core.span(source.startColumn, source.endColumn);
         if (
@@ -523,13 +537,8 @@ export function isCommandBatchWithinLimits(
       case 'filldown':
       case 'sort': {
         const target = analyzeTarget(first);
-        if (
-          target === null ||
-          !chargeTarget(target, counter) ||
-          !expandForTarget(dimensions, target)
-        ) {
-          return false;
-        }
+        if (target === null || !expandForTarget(dimensions, target)) return false;
+        work = target.work;
         // `sort` goes on with up to four `<column> <direction>` pairs and
         // looks up the cell `<column><row>` for every row of the range, so a
         // key that is not a column multiplies its own length by the rows.
@@ -546,7 +555,7 @@ export function isCommandBatchWithinLimits(
       }
       case 'name':
         // A definition is one more entry for structural verbs to rewrite.
-        sheet.size += 1;
+        names = 1;
         break;
       case 'pane': {
         const kind = first.toLowerCase();
@@ -567,10 +576,12 @@ export function isCommandBatchWithinLimits(
       default:
         break;
     }
-    // Measure the sheet at its high-water mark: a later `set sheet lastrow 1`
-    // shrinks the declared area but keeps every cell the batch has stored.
-    sheet.size = Math.max(sheet.size, declaredArea(dimensions));
-    if (WHOLE_SHEET_VERBS.has(verb) && !chargeSheet(sheet)) return false;
+    const next = advanceBudget(
+      budget,
+      { work, names, area: declaredArea(dimensions), wholeSheet },
+    );
+    if (next === null) return false;
+    budget = next;
   }
 
   return true;

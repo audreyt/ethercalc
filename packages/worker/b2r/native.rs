@@ -69,6 +69,20 @@ fn paste_end_and_all_or_nothing_charge() {
 }
 
 #[test]
+fn charges_accumulate_until_refused() {
+    let max = u64::MAX;
+    assert_eq!(sheet::charge(0, 0, 0), Some(0));
+    assert_eq!(sheet::charge(150_000, 50_000, 200_000), Some(200_000));
+    assert_eq!(sheet::charge(150_000, 50_001, 200_000), None);
+    assert_eq!(sheet::charge(200_001, 0, 200_000), None);
+    assert_eq!(sheet::charge(max - 2, 1, max), Some(max - 1));
+    assert_eq!(sheet::charge(max - 1, 1, max), None);
+    assert_eq!(sheet::charge(max, 1, max), None);
+    assert_eq!(sheet::high_water(10, 3), 10);
+    assert_eq!(sheet::high_water(3, max), max);
+}
+
+#[test]
 fn rectangle_checks_the_inclusive_product() {
     let end = (u32::MAX, u32::MAX);
     assert_eq!(sheet::rectangle((0, 1), end), Some(0xffff_ffff_0000_0000));

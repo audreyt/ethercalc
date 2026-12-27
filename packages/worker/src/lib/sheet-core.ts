@@ -17,6 +17,12 @@ function integer(n: number, min: number, max: number): number {
 const axis = (n: number): number => integer(n, 0, MAX_SOCIALCALC_ROW);
 const column = (n: number): number => integer(n, 0, MAX_SOCIALCALC_COL);
 const ascii = (n: number): number => integer(n, 65, 90);
+// Any amount past the cap is refused alike. Stop there, so that a legacy
+// sheet's area, which can exceed 2^53, never narrows into an affordable one.
+function saturated(n: number, cap: number): number {
+  const refused = integer(cap, 0, 0xffff_fffe) + 1;
+  return integer(Math.min(n, refused), 0, refused);
+}
 
 /** The only Worker view of the scalar ABI. No memory or storage operations. */
 export const core = {
@@ -56,6 +62,18 @@ export const core = {
     const work = wasm.paste_charge(integer(rows, 1, MAX_SOCIALCALC_ROW),
       integer(columns, 1, MAX_SOCIALCALC_COL), integer(remaining, 0, 0xffff_ffff));
     return integer(work, 0, remaining);
+  },
+
+  /** Running total after some work. `cap + 1` means refused, and stays so. */
+  charge(spent: number, work: number, cap: number): number {
+    const before = saturated(spent, cap);
+    return integer(wasm.charge(before, saturated(work, cap), cap), before, cap + 1);
+  },
+
+  /** Largest size seen so far, up to `cap + 1`. */
+  highWater(previous: number, size: number, cap: number): number {
+    const before = saturated(previous, cap);
+    return integer(wasm.high_water(before, saturated(size, cap)), before, cap + 1);
   },
 
   // These are f64, not i32: products of legacy dimensions can exceed 2^53.

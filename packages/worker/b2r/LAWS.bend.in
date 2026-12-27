@@ -195,3 +195,37 @@ law paste_charge_excess_refused:
   for +remaining: Nat
   for h: {Nat.is_gt(Nat.mul(rows, cols), remaining) == True{} : Bool}
   {K.pasteCharge(rows, cols, remaining) == 0n : Nat}
+
+# Within budget the total grows by exactly the work. Two charges in a row
+# equal one charge of their sum, from any starting total, so splitting a
+# batch cannot reset it. After a refusal, no later charge is admitted.
+law charge_exact_within_budget:
+  for +spent: Nat
+  for +work: Nat
+  for +cap: Nat
+  for h: {Nat.is_le(Nat.add(spent, work), cap) == True{} : Bool}
+  {K.charge(spent, work, cap) == Nat.add(spent, work) : Nat}
+
+law charge_split:
+  for +spent: Nat
+  for +first: Nat
+  for +second: Nat
+  for +cap: Nat
+  {K.charge(K.charge(spent, first, cap), second, cap) == K.charge(spent, Nat.add(first, second), cap) : Nat}
+
+law charge_refusal_is_final:
+  for +spent: Nat
+  for +work: Nat
+  for +later: Nat
+  for +cap: Nat
+  for h: {Nat.is_gt(Nat.add(spent, work), cap) == True{} : Bool}
+  {Nat.is_gt(K.charge(K.charge(spent, work, cap), later, cap), cap) == True{} : Bool}
+
+# A later size, smaller or not, never makes whole-sheet work cheaper.
+law high_water_never_refunds:
+  for +spent: Nat
+  for +previous: Nat
+  for +size: Nat
+  for +later: Nat
+  for +cap: Nat
+  {Nat.is_ge(K.charge(spent, K.highWater(K.highWater(previous, size), later), cap), K.charge(spent, K.highWater(previous, size), cap)) == True{} : Bool}

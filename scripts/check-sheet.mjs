@@ -32,6 +32,15 @@ export function checkSheet(core, reference) {
       }
     }
   }
+  // Every pair of charges, from an empty, partial, full or refused total.
+  for (const cap of [0, 1, 200000, 2000000]) {
+    for (const spent of [0, 1, cap, cap + 1]) {
+      for (const work of [0, 1, cap, 736100352]) {
+        expect('charge', [spent, work, cap], Math.min(spent + work, cap + 1));
+        expect('highWater', [spent, work], Math.max(spent, work));
+      }
+    }
+  }
   for (const [prev, next, cap] of [[0, 1, 1], [5, 5, 1], [5, 6, 1], [2 ** 34, 2 ** 34 + 1, 200000]]) {
     expect('fits', [prev, next, cap], next <= Math.max(prev, cap));
   }
@@ -57,5 +66,5 @@ export function checkSheet(core, reference) {
   assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10), 1);
   assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10 - 1), 0);
   assert.equal(core.fits(2 ** 60, 2 ** 61, 200000), 0);
-  console.log('A..ZZ (702), ranges, paste, storage batches, delimited text and capacity: OK');
+  console.log('A..ZZ (702), ranges, paste, budgets, storage batches, delimited text and capacity: OK');
 }

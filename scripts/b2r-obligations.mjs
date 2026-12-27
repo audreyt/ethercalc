@@ -37,6 +37,10 @@ export const requiredLaws = [
   'paste_charge_bounded',
   'paste_charge_exact_within_budget',
   'paste_charge_excess_refused',
+  'charge_exact_within_budget',
+  'charge_split',
+  'charge_refusal_is_final',
+  'high_water_never_refunds',
 ];
 
 // The first refuted law is the target given to b2r. We require the others too.

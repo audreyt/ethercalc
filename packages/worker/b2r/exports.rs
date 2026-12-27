@@ -20,6 +20,8 @@ export!(rectangle(r1, c1, r2, c2));
 export!(tiled(a, b, c, d));
 export!(paste_end(start, extent));
 export!(paste_charge(rows, cols, remaining));
+export!(charge(spent, work, cap));
+export!(high_water(previous, size));
 export!(batch_end(start, total, limit));
 export!(delimiter(quoted, code, next));
 export!(final_row(size, quoted, last));
