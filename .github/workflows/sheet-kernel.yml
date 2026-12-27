@@ -1,0 +1,49 @@
+name: Sheet kernel
+
+# No environment, inherited secrets, writable token, or shared compiler cache.
+# The credential-bearing publish jobs run on separate machines, after this job.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    name: sheet-kernel-integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.13.0'
+      - uses: voidzero-dev/setup-vp@e1609b468742ba9232ce5e12b3a77bdf14495277 # v1.1.0
+        with:
+          cache: false
+      - name: Install verified compiler and prover in runner-local directories
+        run: |
+          bash scripts/install-sheet-rust.sh "$RUNNER_TEMP/sheet-rust"
+          GITHUB_PATH="$RUNNER_TEMP/sheet-path" bash scripts/install-b2r-toolchain.sh
+          IFS= read -r tools < "$RUNNER_TEMP/sheet-path"
+          {
+            echo "RUSTC=$RUNNER_TEMP/sheet-rust/bin/rustc"
+            echo "BEND=$tools/bend"
+            echo "B2R=$tools/b2r"
+          } >> "$GITHUB_ENV"
+      - name: Check the shipping bytes, scalar ABI and change provenance
+        env:
+          SHEET_KERNEL_BASE: ${{ github.event.pull_request.base.sha || (github.ref_type == 'branch' && github.event.before) || '' }}
+        run: |
+          vp install --frozen-lockfile
+          node --test scripts/check-sheet-abi.test.mjs
+          vp run b2r:check
+      - name: Verify source laws and both negative controls
+        run: vp run b2r:prove
+      - name: Link and exercise the checked native library
+        run: vp run b2r:native
+      - name: Compare the Worker with independent TypeScript rules
+        run: vp run b2r:parity

@@ -73,7 +73,11 @@ Release checklist on a machine with Sandstorm + `spk` + the app private key:
 2. Install the Linux runtime dependencies and build from that branch.
 3. Build assets, worker, and migration bundles with the commands above.
 4. `spk dev --proc` to refresh `sandstorm-files.list`; exercise fresh
-   and legacy grains, then review the generated file list.
+   and legacy grains, then review the generated file list. It must
+   include both `packages/worker/workerd/worker/index.js` and
+   `packages/worker/workerd/worker/sheet.wasm`. Omit the generated
+   `assets/multi/assets/` filenames from the checked-in trace: `alwaysInclude`
+   recursively packages `assets/` and the content hashes change across builds.
 5. `spk pack ethercalc.spk` and `spk verify ethercalc.spk`.
 6. Upload the SPK to a test server and exercise the packaged grain,
    including a restart and a legacy-grain upgrade. Coordinate App
@@ -150,11 +154,22 @@ listens.
                        protection keys V8 would trap (SIGTRAP, exit
                        133) at startup.
   - `worker/index.js` — bundled worker (built by
-                       `wrangler deploy --dry-run --outdir=…`).
+                       `wrangler deploy --config wrangler.toml --dry-run --outdir=…`
+                       from `packages/worker/`).
+  - `worker/sheet.wasm` — the separately embedded kernel module, byte
+                         for byte the checked-in `packages/worker/b2r/sheet.wasm`.
   - `assets/`       — symlink to the repo-root `assets/` tree
                        (re-pointed at runtime via `-dassets=`).
   - `do-storage/`   — empty dir; workerd creates per-DO SQLite files
                        (re-pointed at runtime via `-ddo=`).
+
+The explicit Wrangler config bypasses the deploy redirect left by
+`vp build`, which would otherwise change the Wasm import name. The
+script rebuilds the bundle from scratch and refuses to leave a bundle
+if either output is missing or the Wasm bytes differ from the source.
+On Linux or macOS, run `bash scripts/check-workerd-bundle.sh` to test
+both build orders with standalone workerd in a disposable copy. The
+check requires the repo toolchain but no Sandstorm or Docker daemon.
 
 `run_grain.sh` finds the `workerd` binary under `node_modules/` (the
 `@cloudflare/workerd-linux-64` package ships it), then runs:

@@ -1,0 +1,97 @@
+//! Native sheet decisions. Only this checked interface is public; the generated
+//! kernel assumes valid bytes and arithmetic that fits in `u64`.
+//! Coordinates may be zero- or one-based, consistently within each selection.
+//! Sheet-specific size limits remain the caller's policy.
+
+mod kernel;
+
+/// Append an uppercase ASCII letter to a one-based workbook column, starting
+/// with prefix zero. Returns `None` for any other byte or a result above `u64`.
+/// Unlike [`letters`], this also accepts prefixes for names longer than ZZ.
+pub fn column(prefix: u64, letter: u8) -> Option<u64> {
+    if !letter.is_ascii_uppercase() {
+        return None;
+    }
+    let letter = u64::from(letter);
+    let digit = kernel::column(0, letter);
+    if prefix > (u64::MAX - digit) / 26 {
+        return None;
+    }
+    Some(kernel::column(prefix, letter))
+}
+
+/// Pack A..ZZ as big-endian ASCII (zero high byte for A..Z).
+/// Returns `None` outside the zero-based SocialCalc range 0..=701.
+pub fn letters(index: u64) -> Option<u16> {
+    if index >= 702 {
+        return None;
+    }
+    u16::try_from(kernel::letters(index)).ok()
+}
+
+/// Inclusive length in either direction. Even the full `u32` axis fits in `u64`.
+#[must_use]
+pub fn span(a: u32, b: u32) -> u64 {
+    kernel::span(a.into(), b.into())
+}
+
+/// Inclusive area between two (row, column) corners, or `None` if both
+/// dimensions span all 2^32 coordinates and the area cannot fit in `u64`.
+pub fn rectangle((r1, c1): (u32, u32), (r2, c2): (u32, u32)) -> Option<u64> {
+    span(r1, r2).checked_mul(span(c1, c2))?;
+    Some(kernel::rectangle(
+        r1.into(),
+        c1.into(),
+        r2.into(),
+        c2.into(),
+    ))
+}
+
+/// Larger inclusive length of the destination and clipboard endpoint pairs.
+#[must_use]
+pub fn tiled((a, b): (u32, u32), (c, d): (u32, u32)) -> u64 {
+    kernel::tiled(a.into(), b.into(), c.into(), d.into())
+}
+
+/// Allow a proposed size up to the cap or the previous size, whichever is larger.
+#[must_use]
+pub fn fits(previous: u64, proposed: u64, cap: u64) -> bool {
+    kernel::fits(previous, proposed, cap)
+}
+
+/// Exclusive storage batch end. Returns `None` for a zero limit or a start
+/// beyond total. At total, returns total; otherwise always makes progress.
+pub fn batch_end(start: u64, total: u64, limit: u64) -> Option<u64> {
+    if limit == 0 {
+        return None;
+    }
+    // The kernel adds before taking the minimum, even for a partial batch.
+    let remaining = total.checked_sub(start)?;
+    Some(kernel::batch_end(start, total, limit.min(remaining)))
+}
+
+/// Classify a preselected CSV/TSV special byte (pass tab only in TSV mode).
+/// Use zero for missing lookahead. Other input bytes return `None`.
+/// Events: 0 content, 1 toggle quote, 2 escaped quote, 3 field, 4 row, 5 CRLF.
+pub fn delimiter(quoted: bool, code: u8, next: u8) -> Option<u64> {
+    match code {
+        b'"' | b',' | b'\t' | b'\r' | b'\n' => {
+            Some(kernel::delimiter(quoted.into(), code.into(), next.into()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether nonempty input still needs a final record. A quoted newline is data.
+/// The last byte is ignored for empty input.
+#[must_use]
+pub fn final_row(size: u64, quoted: bool, last: u8) -> bool {
+    kernel::final_row(size, quoted.into(), last.into())
+}
+
+/// Check (rows, columns) against the corresponding caps and materialized
+/// area budget. Two `u32` counts always have an exact `u64` product.
+#[must_use]
+pub fn grid_fits((rows, cols): (u32, u32), (row_cap, col_cap): (u64, u64), area_cap: u64) -> bool {
+    kernel::grid_fits(rows.into(), cols.into(), row_cap, col_cap, area_cap)
+}

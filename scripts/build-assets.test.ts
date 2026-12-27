@@ -235,9 +235,13 @@ describe('package manifest (npm pack)', () => {
       /playwright\.config\./,
       /stryker\.conf\.json$/,
       /packages\/worker\/dist\//,
+      /scripts\/[^/]+\.test\.(?:ts|mjs)$/,
+      /packages\/worker\/workerd\/(?:worker|do-storage)\//,
+      /\.rlib$/,
     ];
 
     const leaked = paths.filter((p) => forbidden.some((re) => re.test(p)));
- expect(leaked).toEqual([]);
+    expect(leaked).toEqual([]);
+    expect(paths.filter((p) => p.endsWith('.wasm'))).toEqual(['packages/worker/b2r/sheet.wasm']);
   });
 });

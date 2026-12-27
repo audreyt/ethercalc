@@ -1,7 +1,7 @@
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
 import * as XLSX from '@e965/xlsx';
-import { core } from '#sheet-core';
+import { core } from './sheet-core.ts';
 import { csvToSocialCalc } from './csv.ts';
 import { MAX_SHEET_CELLS, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './command-limits.ts';
 import {
@@ -291,19 +291,20 @@ export function enforceTextImportLimits(
     fieldBytes = 0;
     rows++;
     widest = Math.max(widest, columns);
-    if (!core.grid_fits(rows, widest, limits.maxRows, limits.maxCols, limits.maxCells)) {
+    if (!core.gridFits(rows, widest, limits.maxRows, limits.maxCols, limits.maxCells)) {
       throw new ImportDimensionsTooLargeError(rows, widest);
     }
     columns = 1;
   };
-  let match: RegExpExecArray | null;
-  while ((match = special.exec(text)) !== null) {
-    const at = match.index;
+  // Each alternative consumes one code unit. The global regex gives us its
+  // end offset without allocating a match array for every separator.
+  while (special.test(text)) {
+    const at = special.lastIndex - 1;
     addFieldBytes(at - pos);
-    pos = at + 1;
+    pos = special.lastIndex;
     // One scalar call per delimiter, not per byte. Skip the second byte
     // of escaped quotes and CRLF before asking the scanner for another.
-    const event = core.delimiter(Number(quoted), text.charCodeAt(at), text.charCodeAt(pos));
+    const event = core.delimiter(quoted, text, at);
     switch (event) {
       case 0: // quoted content
         addFieldBytes(1);
@@ -329,12 +330,14 @@ export function enforceTextImportLimits(
           special.lastIndex = pos;
         }
         break;
+      default:
+        throw new RangeError('Invalid sheet kernel delimiter event');
     }
   }
   addFieldBytes(text.length - pos);
   // A line ending inside an unterminated quote is field content, not the end
   // of the final record, so that record still has to be counted.
-  if (core.final_row(bytes.length, Number(quoted), bytes[bytes.length - 1] ?? 0)) {
+  if (core.finalRow(bytes, quoted)) {
     checkRow();
   }
 }

@@ -13,6 +13,8 @@ packages/*/stryker.conf.json
 packages/*/vitest.config.ts
 packages/*/vitest.node.config.ts
 packages/*/playwright.config.ts
+scripts/*.test.ts
+scripts/*.test.mjs
 
 # Oracle harness + e2e are dev-only — they exist purely to validate the
 # published worker behavior against the legacy oracle. End users never
@@ -25,6 +27,12 @@ packages/e2e/
 packages/*/node_modules/
 packages/*/.wrangler/
 packages/*/dist/cache/
+packages/worker/dist/
+packages/worker/workerd/worker/
+packages/worker/workerd/do-storage/
+packages/worker/workerd/assets
+packages/worker/workerd/config.runtime.capnp
+packages/worker/workerd/override.capnp
 
 # Mutation-testing artifacts (see docs/MUTATION_REPORT.md).
 reports/

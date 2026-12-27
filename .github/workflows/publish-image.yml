@@ -25,7 +25,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  sheet-kernel:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sheet-kernel.yml
+
   publish:
+    needs: sheet-kernel
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: container-publish

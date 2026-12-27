@@ -1,4 +1,4 @@
-import { core } from '#sheet-core';
+import { core, MAX_SOCIALCALC_COL } from './sheet-core.ts';
 
 /** Uppercase ASCII letters (validated by the command or workbook parser). */
 export function columnNumber(letters: string): number {
@@ -20,7 +20,7 @@ export function encodeColumn(index: number): string {
   if (!Number.isFinite(index)) return '';
   let suffix = '';
   while (index >= 0) {
-    if (index < 702 && Number.isInteger(index)) {
+    if (index < MAX_SOCIALCALC_COL && Number.isInteger(index)) {
       const packed = core.letters(index);
       return (packed < 256
         ? String.fromCharCode(packed)

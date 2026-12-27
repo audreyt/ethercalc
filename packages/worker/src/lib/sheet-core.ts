@@ -1,0 +1,74 @@
+import { core as wasm } from '#sheet-core';
+
+/** SocialCalc supports A..ZZ. The scheduler uses the same row ceiling. */
+export const MAX_SOCIALCALC_COL = 702;
+export const MAX_SOCIALCALC_ROW = 1_048_576;
+
+// JS silently narrows Wasm i32 arguments. Check the original numbers, not
+// the coerced values. Also reject non-integral/invalid results before they
+// become loop bounds or charges against a work budget.
+function integer(n: number, min: number, max: number): number {
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new RangeError('Invalid sheet kernel scalar');
+  }
+  return n;
+}
+
+const axis = (n: number): number => integer(n, 0, MAX_SOCIALCALC_ROW);
+const column = (n: number): number => integer(n, 0, MAX_SOCIALCALC_COL);
+const ascii = (n: number): number => integer(n, 65, 90);
+
+/** The only Worker view of the scalar ABI. No memory or storage operations. */
+export const core = {
+  column(prefix: number, letter: number): number {
+    const value = wasm.column(integer(prefix, 0, 0xffff_ffff), ascii(letter));
+    return integer(value, prefix * 26 + 1, prefix * 26 + 26);
+  },
+
+  letters(index: number): number {
+    const packed = wasm.letters(integer(index, 0, MAX_SOCIALCALC_COL - 1));
+    if (index < 26) return ascii(packed);
+    ascii(Math.floor(packed / 256));
+    ascii(packed % 256);
+    return packed;
+  },
+
+  span(a: number, b: number): number {
+    return integer(wasm.span(axis(a), axis(b)), 1, MAX_SOCIALCALC_ROW);
+  },
+
+  rectangle(r1: number, c1: number, r2: number, c2: number): number {
+    const area = wasm.rectangle(axis(r1), column(c1), axis(r2), column(c2));
+    return integer(area, 1, MAX_SOCIALCALC_ROW * MAX_SOCIALCALC_COL);
+  },
+
+  tiled(a: number, b: number, c: number, d: number): number {
+    return integer(wasm.tiled(axis(a), axis(b), axis(c), axis(d)), 1, MAX_SOCIALCALC_ROW);
+  },
+
+  // These are f64, not i32: products of legacy dimensions can exceed 2^53.
+  // Retain their JS ordering. Only the literal success tag grants permission.
+  fits(previous: number, proposed: number, cap: number): boolean {
+    return Number.isInteger(previous) && previous >= 0 &&
+      Number.isInteger(proposed) && proposed >= 0 &&
+      Number.isSafeInteger(cap) && cap >= 0 &&
+      wasm.fits(previous, proposed, cap) === 1;
+  },
+
+  gridFits(rows: number, cols: number, rowCap: number, colCap: number, areaCap: number): boolean {
+    return rowCap >= 0 && colCap >= 0 && areaCap >= 0 &&
+      wasm.grid_fits(integer(rows, 1, 0xffff_ffff), integer(cols, 1, 0xffff_ffff),
+        rowCap, colCap, areaCap) === 1;
+  },
+
+  // The scanner selects the current character by regex. Normalize an absent
+  // lookahead explicitly rather than relying on NaN being converted to zero.
+  delimiter(quoted: boolean, text: string, at: number): number {
+    return wasm.delimiter(Number(quoted), text.charCodeAt(at), text.charCodeAt(at + 1) || 0);
+  },
+
+  finalRow(bytes: Uint8Array, quoted: boolean): boolean {
+    const event = wasm.final_row(integer(bytes.length, 0, 0xffff_ffff), Number(quoted), bytes.at(-1) ?? 0);
+    return integer(event, 0, 1) === 1;
+  },
+};

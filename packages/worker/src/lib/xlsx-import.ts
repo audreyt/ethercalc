@@ -16,7 +16,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import * as XLSX from '@e965/xlsx';
-import { core } from '#sheet-core';
+import { core } from './sheet-core.ts';
 import { loadSocialCalc, newSocialCalcNamespace } from '@ethercalc/socialcalc-headless';
 import { inflateRawSync } from 'node:zlib';
 import { encodeColumn, parseCoord } from './xlsx-build.ts';

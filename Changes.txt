@@ -13,6 +13,11 @@ EtherCalc bundles SocialCalc from the audreyt/socialcalc fork; see
 Unreleased
 ==============================================================================
 
+Reliability
+- Keep the saved sheet authoritative if validation fails after an edit.
+- Include the sheet kernel when packaging standalone workerd and Sandstorm,
+  even after a Vite build.
+
 ==============================================================================
 0.20261124.1 — 2026-11-24
 ==============================================================================

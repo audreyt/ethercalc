@@ -5,13 +5,16 @@ use ethercalc_core as sheet;
 fn workbook_names() {
     let mut index = 0;
     for prefix in std::iter::once(0).chain(b'A'..=b'Z') {
+        let high = match prefix {
+            0 => 0,
+            letter => sheet::column(0, letter).unwrap(),
+        };
         for last in b'A'..=b'Z' {
             assert_eq!(
                 sheet::letters(index),
-                u16::from_be_bytes([prefix, last]) as u64
+                Some(u16::from_be_bytes([prefix, last]))
             );
-            let high = sheet::column(0, prefix.into());
-            assert_eq!(sheet::column(high, last.into()), index + 1);
+            assert_eq!(sheet::column(high, last), Some(index + 1));
             index += 1;
         }
     }
@@ -19,12 +22,50 @@ fn workbook_names() {
 }
 
 #[test]
-fn edit_and_paste() {
-    assert_eq!(sheet::rectangle(1_048_576, 702, 1, 1), 736_100_352);
-    assert_eq!(sheet::tiled(4, 2, 1, 9), 9);
-    assert_eq!(sheet::tiled(1, 9, 4, 2), 9);
+fn invalid_column_bytes_and_packed_indices() {
+    for byte in [0, b'@', b'[', b'a', u8::MAX] {
+        assert_eq!(sheet::column(0, byte), None);
+    }
+    assert_eq!(sheet::letters(702), None);
+    assert_eq!(sheet::letters(u64::MAX), None);
+}
+
+#[test]
+fn workbook_prefix_can_exceed_zz_but_must_fit() {
+    assert_eq!(sheet::column(27, b'A'), Some(703)); // AAA
+    assert_eq!(sheet::column(702, b'A'), Some(18_253)); // ZZA
+    let prefix = u64::MAX / 26;
+    assert_eq!(sheet::column(prefix, b'O'), Some(u64::MAX));
+    assert_eq!(sheet::column(prefix, b'P'), None);
+    assert_eq!(sheet::column(u64::MAX, b'A'), None);
+}
+
+#[test]
+fn inclusive_ranges_and_paste() {
+    assert_eq!(sheet::span(0, 0), 1);
+    assert_eq!(sheet::span(u32::MAX, 0), 1 << 32);
+    assert_eq!(
+        sheet::rectangle((1_048_576, 702), (1, 1)),
+        Some(736_100_352)
+    );
+    assert_eq!(sheet::tiled((4, 2), (1, 9)), 9);
+    assert_eq!(sheet::tiled((1, 9), (4, 2)), 9);
+    assert_eq!(sheet::tiled((0, u32::MAX), (0, 0)), 1 << 32);
+}
+
+#[test]
+fn rectangle_checks_the_inclusive_product() {
+    let end = (u32::MAX, u32::MAX);
+    assert_eq!(sheet::rectangle((0, 1), end), Some(0xffff_ffff_0000_0000));
+    assert_eq!(sheet::rectangle(end, (0, 0)), None);
+}
+
+#[test]
+fn legacy_growth() {
     assert!(sheet::fits(210_000, 210_000, 200_000));
     assert!(!sheet::fits(210_000, 210_001, 200_000));
+    assert!(sheet::fits(0, u64::MAX, u64::MAX));
+    assert!(!sheet::fits(u64::MAX - 1, u64::MAX, 0));
 }
 
 #[test]
@@ -33,7 +74,7 @@ fn storage_coverage() {
         let mut start = 0;
         let mut calls = 0;
         while start < total {
-            let end = sheet::batch_end(start, total, 128);
+            let end = sheet::batch_end(start, total, 128).unwrap();
             assert!(end > start && end <= total && end - start <= 128);
             start = end;
             calls += 1;
@@ -43,12 +84,54 @@ fn storage_coverage() {
 }
 
 #[test]
+fn batch_end_clips_before_overflow_and_rejects_invalid_batches() {
+    let max = u64::MAX;
+    assert_eq!(sheet::batch_end(0, 0, 1), Some(0));
+    assert_eq!(sheet::batch_end(max, max, max), Some(max));
+    assert_eq!(sheet::batch_end(max - 1, max, 2), Some(max));
+    assert_eq!(sheet::batch_end(1, 9, max), Some(9));
+    assert_eq!(sheet::batch_end(1, 2, 0), None);
+    assert_eq!(sheet::batch_end(0, 0, 0), None);
+    assert_eq!(sheet::batch_end(2, 1, 1), None);
+}
+
+#[test]
+fn import_events_only_for_special_bytes() {
+    for (quoted, byte, next, event) in [
+        (true, b'\r', b'\n', 0),
+        (false, b'"', b'"', 1),
+        (true, b'"', b'"', 2),
+        (false, b',', 0, 3),
+        (false, b'\t', 0, 3),
+        (false, b'\n', 0, 4),
+        (false, b'\r', 0, 4),
+        (false, b'\r', b'\n', 5),
+    ] {
+        assert_eq!(sheet::delimiter(quoted, byte, next), Some(event));
+    }
+    for byte in [0, b';', b'A', u8::MAX] {
+        assert_eq!(sheet::delimiter(false, byte, 0), None);
+        assert_eq!(sheet::delimiter(true, byte, 0), None);
+    }
+}
+
+#[test]
+fn final_row_counts_quoted_newlines_but_not_empty_input() {
+    assert!(sheet::final_row(2, true, b'\n'));
+    assert!(!sheet::final_row(2, false, b'\n'));
+    assert!(!sheet::final_row(0, true, 0));
+    assert!(sheet::final_row(u64::MAX, false, b'x'));
+}
+
+#[test]
 fn import_bounds() {
-    assert_eq!(sheet::delimiter(1, 34, 34), 2);
-    assert_eq!(sheet::delimiter(0, 13, 10), 5);
-    assert_eq!(sheet::delimiter(1, 13, 10), 0);
-    assert!(sheet::final_row(2, 1, 10));
-    assert!(!sheet::final_row(2, 0, 10));
-    assert!(sheet::grid_fits(100_000, 2, 1_048_576, 702, 200_000));
-    assert!(!sheet::grid_fits(100_001, 2, 1_048_576, 702, 200_000));
+    let caps = (1_048_576, 702);
+    assert!(sheet::grid_fits((100_000, 2), caps, 200_000));
+    assert!(!sheet::grid_fits((100_001, 2), caps, 200_000));
+    assert!(!sheet::grid_fits((1_048_577, 1), caps, u64::MAX));
+    assert!(!sheet::grid_fits((1, 703), caps, u64::MAX));
+    let largest = (u32::MAX, u32::MAX);
+    let limits = (u64::MAX, u64::MAX);
+    assert!(sheet::grid_fits(largest, limits, 0xffff_fffe_0000_0001));
+    assert!(!sheet::grid_fits(largest, limits, 0xffff_fffe_0000_0000));
 }

@@ -31,7 +31,7 @@ import {
   snapshotChunkKey,
 } from '@ethercalc/shared/storage-keys';
 import { getStorageValuesBatched } from './storage-batch.ts';
-import { core } from '#sheet-core';
+import { core } from './sheet-core.ts';
 
 /** Max bytes per chunk — well under the 128 KiB DO-storage ceiling. */
 export const SNAPSHOT_CHUNK_BYTES = 100 * 1024;
@@ -135,7 +135,7 @@ export function isSnapshotWithinSizeLimit(
   const bytes = utf8Bytes(next);
   // Only encode the previous snapshot if the normal ceiling was crossed.
   const previous = bytes > MAX_SNAPSHOT_BYTES && stored !== null ? utf8Bytes(stored) : 0;
-  return Boolean(core.fits(previous, bytes, MAX_SNAPSHOT_BYTES));
+  return core.fits(previous, bytes, MAX_SNAPSHOT_BYTES);
 }
 
 /**

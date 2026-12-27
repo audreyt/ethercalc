@@ -14,6 +14,9 @@ permissions:
   contents: read
 
 jobs:
+  sheet-kernel:
+    uses: ./.github/workflows/sheet-kernel.yml
+
   test:
     name: typecheck + test + coverage gate
     runs-on: ubuntu-latest
@@ -75,6 +78,9 @@ jobs:
       - name: worker — wrangler dry-run build
         run: vp run @ethercalc/worker#build:dry
 
+      - name: Boot the standalone and Sandstorm bundles before and after Vite
+        run: bash scripts/check-workerd-bundle.sh
+
       - name: socialcalc-headless — smoke tests (workerd)
         run: vp run @ethercalc/socialcalc-headless#test
 
@@ -120,7 +126,7 @@ jobs:
     name: build:selfhost — docker image + smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: test
+    needs: [test, sheet-kernel]
     # Mirrors AGENTS.md §11.1 item 10. Uses the Dockerfile + docker-compose
     # at the repo root and hits /_health via scripts/smoke-selfhost.sh.
     steps:

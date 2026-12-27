@@ -14,6 +14,10 @@ law span_ge_1:
   for +a: Nat
   for +b: Nat
   {Nat.is_ge(K.span(a, b), 1n) == True{} : Bool}
+law span_exact:
+  for +a: Nat
+  for +b: Nat
+  {K.span(a, b) == Nat.add(1n, Nat.sub(Nat.max(a, b), Nat.min(a, b))) : Nat}
 law rectangle_single_cell:
   for +r: Nat
   for +c: Nat
@@ -30,6 +34,13 @@ law rectangle_ge_1:
   for +r2: Nat
   for +c2: Nat
   {Nat.is_ge(K.rectangle(r1, c1, r2, c2), 1n) == True{} : Bool}
+# Together with span_exact on both axes, this fixes the work for every rectangle.
+law rectangle_exact:
+  for +r1: Nat
+  for +c1: Nat
+  for +r2: Nat
+  for +c2: Nat
+  {K.rectangle(r1, c1, r2, c2) == Nat.mul(K.span(r1, r2), K.span(c1, c2)) : Nat}
 
 # A paste covers both the clipboard and destination.
 law tiled_covers_first:
@@ -88,11 +99,28 @@ law fits_excess_rejected:
   for +previous: Nat
   for +cap: Nat
   {K.fits(previous, Nat.add(1n, Nat.max(previous, cap)), cap) == False{} : Bool}
+law fits_exact_threshold:
+  for +previous: Nat
+  for +proposed: Nat
+  for +cap: Nat
+  {K.fits(previous, proposed, cap) == Bool.or(
+    Nat.is_le(proposed, previous), Nat.is_le(proposed, cap)) : Bool}
+law fits_all_excess_rejected:
+  for +previous: Nat
+  for +proposed: Nat
+  for +cap: Nat
+  for h: {Nat.is_gt(proposed, Nat.max(previous, cap)) == True{} : Bool}
+  {K.fits(previous, proposed, cap) == False{} : Bool}
 law batch_bounded:
   for start: Nat
   for +total: Nat
   for limit: Nat
   {Nat.is_le(K.batchEnd(start, total, limit), total) == True{} : Bool}
+law batch_bounded_by_limit:
+  for +start: Nat
+  for +total: Nat
+  for +limit: Nat
+  {Nat.is_le(K.batchEnd(start, total, limit), Nat.add(start, limit)) == True{} : Bool}
 law batch_progress:
   for +start: Nat
   for +total: Nat
@@ -114,3 +142,29 @@ law grid_never_above_area_budget:
   for +area: Nat
   for h: {Nat.is_gt(Nat.mul(r, c), area) == True{} : Bool}
   {K.gridFits(r, c, rows, cols, area) == False{} : Bool}
+law grid_never_above_row_cap:
+  for +r: Nat
+  for c: Nat
+  for +rows: Nat
+  for cols: Nat
+  for area: Nat
+  for h: {Nat.is_gt(r, rows) == True{} : Bool}
+  {K.gridFits(r, c, rows, cols, area) == False{} : Bool}
+law grid_never_above_col_cap:
+  for r: Nat
+  for +c: Nat
+  for rows: Nat
+  for +cols: Nat
+  for area: Nat
+  for h: {Nat.is_gt(c, cols) == True{} : Bool}
+  {K.gridFits(r, c, rows, cols, area) == False{} : Bool}
+law grid_accepts_within_caps:
+  for +r: Nat
+  for +c: Nat
+  for +rows: Nat
+  for +cols: Nat
+  for +area: Nat
+  for hr: {Nat.is_le(r, rows) == True{} : Bool}
+  for hc: {Nat.is_le(c, cols) == True{} : Bool}
+  for ha: {Nat.is_le(Nat.mul(r, c), area) == True{} : Bool}
+  {K.gridFits(r, c, rows, cols, area) == True{} : Bool}

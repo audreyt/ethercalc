@@ -7,14 +7,10 @@
  * intentionally opaque so ordinary content cannot be mistaken for a range.
  */
 
-import { core } from '#sheet-core';
+import { core, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './sheet-core.ts';
 import { columnNumber as parseColumn } from './columns.ts';
 
-/** SocialCalc's parser supports columns A through ZZ. */
-export const MAX_SOCIALCALC_COL = 702;
-
-/** Match the standard spreadsheet row ceiling used by scheduler cell IDs. */
-export const MAX_SOCIALCALC_ROW = 1_048_576;
+export { MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW };
 
 /** Shared declared-area, populated-cell, and direct range-operation budget. */
 export const MAX_SHEET_CELLS = 200_000;

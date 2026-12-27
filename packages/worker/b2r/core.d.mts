@@ -1,12 +1,13 @@
+// Raw numeric exports, not trusted booleans or event tags. Only the host
+// adapter in src/lib/sheet-core.ts interprets these numbers.
 export declare const core: {
   readonly column: (prefix: number, letter: number) => number;
   readonly letters: (index: number) => number;
   readonly span: (a: number, b: number) => number;
   readonly rectangle: (r1: number, c1: number, r2: number, c2: number) => number;
   readonly tiled: (a: number, b: number, c: number, d: number) => number;
-  readonly fits: (previous: number, proposed: number, cap: number) => 0 | 1;
-  readonly batch_end: (start: number, total: number, limit: number) => number;
-  readonly delimiter: (quoted: number, code: number, next: number) => 0 | 1 | 2 | 3 | 4 | 5;
-  readonly final_row: (size: number, quoted: number, last: number) => 0 | 1;
-  readonly grid_fits: (rows: number, cols: number, rowCap: number, colCap: number, areaCap: number) => 0 | 1;
+  readonly fits: (previous: number, proposed: number, cap: number) => number;
+  readonly delimiter: (quoted: number, code: number, next: number) => number;
+  readonly final_row: (size: number, quoted: number, last: number) => number;
+  readonly grid_fits: (rows: number, cols: number, rowCap: number, colCap: number, areaCap: number) => number;
 };

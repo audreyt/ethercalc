@@ -1,17 +1,14 @@
-import { core } from '#sheet-core';
-
 /** Cloudflare's asynchronous Durable Object storage multi-key ceiling. */
 export const DO_STORAGE_BATCH_KEYS = 128;
 
 type BatchReader = Pick<DurableObjectStorage, 'get'>;
 type BatchWriter = Pick<DurableObjectTransaction, 'put' | 'delete'>;
 
+// AuthDO uses this for challenges and revocations too. Keep progress and
+// the maximum write size independent of the spreadsheet execution engine.
 function* batches<T>(items: readonly T[]): Generator<T[]> {
-  let start = 0;
-  while (start < items.length) {
-    const end = core.batch_end(start, items.length, DO_STORAGE_BATCH_KEYS);
-    yield items.slice(start, end);
-    start = end;
+  for (let start = 0; start < items.length; start += DO_STORAGE_BATCH_KEYS) {
+    yield items.slice(start, start + DO_STORAGE_BATCH_KEYS);
   }
 }
 
