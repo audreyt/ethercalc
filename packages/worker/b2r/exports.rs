@@ -18,6 +18,8 @@ export!(letters(index));
 export!(span(a, b));
 export!(rectangle(r1, c1, r2, c2));
 export!(tiled(a, b, c, d));
+export!(paste_end(start, extent));
+export!(paste_charge(rows, cols, remaining));
 export!(batch_end(start, total, limit));
 export!(delimiter(quoted, code, next));
 export!(final_row(size, quoted, last));

@@ -54,6 +54,21 @@ fn inclusive_ranges_and_paste() {
 }
 
 #[test]
+fn paste_end_and_all_or_nothing_charge() {
+    assert_eq!(sheet::paste_end(199_999, 2), Some(200_000));
+    assert_eq!(sheet::paste_end(0, 1), Some(0));
+    assert_eq!(sheet::paste_end(1, 0), None);
+    assert_eq!(sheet::paste_end(1, u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(sheet::paste_end(1, u64::MAX), None);
+    assert_eq!(sheet::paste_charge((400, 500), 200_000), Some(200_000));
+    assert_eq!(sheet::paste_charge((400, 500), 199_999), None);
+    assert_eq!(sheet::paste_charge((1, 1), 0), None);
+    assert_eq!(sheet::paste_charge((0, 5), 5), None);
+    assert_eq!(sheet::paste_charge((u64::MAX, 1), u64::MAX), Some(u64::MAX));
+    assert_eq!(sheet::paste_charge((u64::MAX, 2), u64::MAX), None);
+}
+
+#[test]
 fn rectangle_checks_the_inclusive_product() {
     let end = (u32::MAX, u32::MAX);
     assert_eq!(sheet::rectangle((0, 1), end), Some(0xffff_ffff_0000_0000));

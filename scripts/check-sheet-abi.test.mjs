@@ -21,6 +21,7 @@ function fixture({
   const signature = (result, ...args) => [0x60, args.length, ...args, 1, result];
   const functions = [
     'letters', 'span', 'column', 'rectangle', 'tiled', batch, 'delimiter', 'final_row', 'fits', 'grid_fits',
+    'paste_charge', 'paste_end',
   ];
   const exports = [
     entry('memory', 2, 0), entry('__heap_base', heapKind, 0), entry('__data_end', 3, 1),
@@ -35,12 +36,12 @@ function fixture({
       0x60, 0, 0,
     ]),
     ...(imported ? section(2, [1, 1, 109, 1, 110, 3, i, 0]) : []),
-    ...section(3, [11, 0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 6]),
+    ...section(3, [13, 0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 3, 1, 6]),
     ...section(5, memory),
     ...section(6, [2, i, 0, 0x41, 0, 11, i, 0, 0x41, 1, 11]),
     ...section(7, [exports.length, ...exports.flat()]),
-    ...(start ? section(8, [10]) : []),
-    ...section(10, [11, ...Array(11).fill([3, 0, 0, 11]).flat()]),
+    ...(start ? section(8, [12]) : []),
+    ...section(10, [13, ...Array(13).fill([3, 0, 0, 11]).flat()]),
   ]);
 }
 

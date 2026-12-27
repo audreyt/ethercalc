@@ -46,6 +46,18 @@ export const core = {
     return integer(wasm.tiled(axis(a), axis(b), axis(c), axis(d)), 1, MAX_SOCIALCALC_ROW);
   },
 
+  pasteEnd(start: number, extent: number): number {
+    const end = wasm.paste_end(axis(start), integer(extent, 1, MAX_SOCIALCALC_ROW));
+    return integer(end, start, 2 * MAX_SOCIALCALC_ROW);
+  },
+
+  /** The whole cost of a tiled paste, or 0 if the remaining budget refuses it. */
+  pasteCharge(rows: number, columns: number, remaining: number): number {
+    const work = wasm.paste_charge(integer(rows, 1, MAX_SOCIALCALC_ROW),
+      integer(columns, 1, MAX_SOCIALCALC_COL), integer(remaining, 0, 0xffff_ffff));
+    return integer(work, 0, remaining);
+  },
+
   // These are f64, not i32: products of legacy dimensions can exceed 2^53.
   // Retain their JS ordering. Only the literal success tag grants permission.
   fits(previous: number, proposed: number, cap: number): boolean {

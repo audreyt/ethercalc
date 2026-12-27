@@ -41,6 +41,12 @@ export const cases = [
   ['finalRow', [3, 1, 10], true],
   ['finalRow', [2, 0, 10], false],
   ...columns.map((name, index) => ['letters', [index], Buffer.from(name).readUIntBE(0, name.length)]),
+  ['pasteEnd', [199999, 2], 200000],
+  ['pasteEnd', [0, 1], 0],
+  ['admit', [12, 11], 0],
+  ['admit', [12, 12], 12],
+  ['pasteCharge', [400, 500, 200000], 200000],
+  ['pasteCharge', [400, 500, 199999], 0],
 ].map(([fn, args, expected]) => ({ fn, args, expected }));
 
 export const casesJson = JSON.stringify(cases);

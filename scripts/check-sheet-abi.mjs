@@ -11,6 +11,8 @@ const abi = new Map([
   ['fits', 'f64,f64,f64->i32'],
   ['grid_fits', 'i32,i32,f64,f64,f64->i32'],
   ['letters', 'i32->f64'],
+  ['paste_charge', 'i32,i32,i32->f64'],
+  ['paste_end', 'i32,i32->f64'],
   ['rectangle', 'i32,i32,i32,i32->f64'],
   ['span', 'i32,i32->f64'],
   ['tiled', 'i32,i32,i32,i32->f64'],

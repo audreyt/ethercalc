@@ -65,3 +65,16 @@ def finalRow(size: Nat, quoted: Nat, +last: Nat) -> Bool:
 def gridFits(+rows: Nat, +cols: Nat, rowCap: Nat, colCap: Nat, areaCap: Nat) -> Bool:
   Bool.and(Bool.and(Nat.is_le(rows, rowCap), Nat.is_le(cols, colCap)),
     Nat.is_le(Nat.mul(rows, cols), areaCap))
+
+# A paste always runs forward from the destination's first corner, even
+# when either range was selected backwards. Its extent is never zero.
+def pasteEnd(start: Nat, extent: Nat) -> Nat:
+  Nat.sub(Nat.add(start, extent), 1n)
+
+# Charge all of the work or none of it. Real work is at least one cell,
+# so zero can only mean that the remaining budget refused it.
+def admit(+work: Nat, remaining: Nat) -> Nat:
+  choose(Nat.is_le(work, remaining), work, 0n)
+
+def pasteCharge(rows: Nat, cols: Nat, remaining: Nat) -> Nat:
+  admit(Nat.mul(rows, cols), remaining)

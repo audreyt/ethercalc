@@ -53,6 +53,27 @@ pub fn tiled((a, b): (u32, u32), (c, d): (u32, u32)) -> u64 {
     kernel::tiled(a.into(), b.into(), c.into(), d.into())
 }
 
+/// Last coordinate of a paste from its first corner. Returns `None` for an
+/// empty extent or if the exclusive end does not fit in `u64`.
+pub fn paste_end(start: u32, extent: u64) -> Option<u64> {
+    if extent == 0 {
+        return None;
+    }
+    // The kernel adds before subtracting the inclusive endpoint.
+    u64::from(start).checked_add(extent)?;
+    Some(kernel::paste_end(start.into(), extent))
+}
+
+/// Whole cost of a (rows, columns) paste, or `None` if it is empty or exceeds
+/// the remaining budget. A product above `u64` exceeds every budget.
+pub fn paste_charge((rows, cols): (u64, u64), remaining: u64) -> Option<u64> {
+    rows.checked_mul(cols)?;
+    match kernel::paste_charge(rows, cols, remaining) {
+        0 => None,
+        work => Some(work),
+    }
+}
+
 /// Allow a proposed size up to the cap or the previous size, whichever is larger.
 #[must_use]
 pub fn fits(previous: u64, proposed: u64, cap: u64) -> bool {

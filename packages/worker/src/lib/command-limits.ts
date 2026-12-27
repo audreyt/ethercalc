@@ -189,19 +189,25 @@ function analyzeTarget(
   return unrecognized;
 }
 
-function declaredArea(dimensions: MutableDimensions): number {
+function declaredArea(dimensions: SheetDimensions): number {
   return dimensions.rows * dimensions.columns;
 }
 
 /** Allow legacy oversized sheets to shrink/edit, but never grow their area. */
+function canResize(
+  dimensions: SheetDimensions,
+  rows: number,
+  columns: number,
+): boolean {
+  return core.fits(declaredArea(dimensions), rows * columns, MAX_SHEET_CELLS);
+}
+
 function setDimensions(
   dimensions: MutableDimensions,
   rows: number,
   columns: number,
 ): boolean {
-  const priorArea = declaredArea(dimensions);
-  const nextArea = rows * columns;
-  if (!core.fits(priorArea, nextArea, MAX_SHEET_CELLS)) return false;
+  if (!canResize(dimensions, rows, columns)) return false;
   dimensions.rows = rows;
   dimensions.columns = columns;
   return true;
@@ -226,6 +232,46 @@ function chargeTarget(
   if (target.work > MAX_COMMAND_RANGE_WORK - counter.value) return false;
   counter.value += target.work;
   return true;
+}
+
+/** Work to charge and declared dimensions to commit for one paste. */
+export interface PastePlan {
+  readonly work: number;
+  readonly rows: number;
+  readonly columns: number;
+}
+
+/**
+ * Decide one paste without changing any state; null refuses all of it.
+ * SocialCalc tiles the clipboard over the destination range: on each axis it
+ * writes the larger of the two extents, starting from the destination's first
+ * corner.
+ */
+export function planPaste(
+  dimensions: SheetDimensions,
+  remaining: number,
+  destination: TargetAnalysis,
+  clipboard: TargetAnalysis,
+): PastePlan | null {
+  const height = core.tiled(
+    destination.startRow, destination.endRow,
+    clipboard.startRow, clipboard.endRow,
+  );
+  const width = core.tiled(
+    destination.startColumn, destination.endColumn,
+    clipboard.startColumn, clipboard.endColumn,
+  );
+  const work = core.pasteCharge(height, width, remaining);
+  if (work === 0) return null;
+  const rows = Math.max(
+    dimensions.rows,
+    core.pasteEnd(destination.startRow, height),
+  );
+  const columns = Math.max(
+    dimensions.columns,
+    core.pasteEnd(destination.startColumn, width),
+  );
+  return canResize(dimensions, rows, columns) ? { work, rows, columns } : null;
 }
 
 function chargeSheet(sheet: SheetWork): boolean {
@@ -367,32 +413,16 @@ export function isCommandBatchWithinLimits(
         // A server clipboard is isolate-global and non-durable. Requiring the
         // same batch to establish it prevents cross-room/stale clipboard use.
         if (destination === null || clipboard === null) return false;
-        // SocialCalc tiles the clipboard over the destination range: on each
-        // axis it writes the larger of the two extents, starting from the
-        // destination's first corner.
-        const rows = core.tiled(
-          destination.startRow, destination.endRow,
-          clipboard.startRow, clipboard.endRow,
+        const plan = planPaste(
+          dimensions,
+          MAX_COMMAND_RANGE_WORK - counter.value,
+          destination,
+          clipboard,
         );
-        const columns = core.tiled(
-          destination.startColumn, destination.endColumn,
-          clipboard.startColumn, clipboard.endColumn,
-        );
-        if (!chargeTarget({ ...destination, work: rows * columns }, counter)) {
-          return false;
-        }
-        if (
-          !setDimensions(
-            dimensions,
-            Math.max(dimensions.rows, destination.startRow + rows - 1),
-            Math.max(
-              dimensions.columns,
-              destination.startColumn + columns - 1,
-            ),
-          )
-        ) {
-          return false;
-        }
+        if (plan === null) return false;
+        counter.value += plan.work;
+        dimensions.rows = plan.rows;
+        dimensions.columns = plan.columns;
         break;
       }
       case 'insertrow':
@@ -461,10 +491,13 @@ export function isCommandBatchWithinLimits(
         if (
           !setDimensions(
             dimensions,
-            Math.max(dimensions.rows, destination.startRow + rows - 1),
+            Math.max(
+              dimensions.rows,
+              core.pasteEnd(destination.startRow, rows),
+            ),
             Math.max(
               dimensions.columns,
-              destination.startColumn + columns - 1,
+              core.pasteEnd(destination.startColumn, columns),
             ),
           )
         ) {

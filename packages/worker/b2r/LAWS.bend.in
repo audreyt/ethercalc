@@ -168,3 +168,30 @@ law grid_accepts_within_caps:
   for hc: {Nat.is_le(c, cols) == True{} : Bool}
   for ha: {Nat.is_le(Nat.mul(r, c), area) == True{} : Bool}
   {K.gridFits(r, c, rows, cols, area) == True{} : Bool}
+
+# A paste ends exactly one extent after it starts, and is charged in full
+# or refused. A charge can never overdraw the remaining budget.
+law paste_end_covers_extent:
+  for +start: Nat
+  for +extent: Nat
+  {K.span(start, K.pasteEnd(start, 1n+extent)) == 1n+extent : Nat}
+
+law paste_charge_bounded:
+  for +rows: Nat
+  for +cols: Nat
+  for +remaining: Nat
+  {Nat.is_le(K.pasteCharge(rows, cols, remaining), remaining) == True{} : Bool}
+
+law paste_charge_exact_within_budget:
+  for +rows: Nat
+  for +cols: Nat
+  for +remaining: Nat
+  for h: {Nat.is_le(Nat.mul(rows, cols), remaining) == True{} : Bool}
+  {K.pasteCharge(rows, cols, remaining) == Nat.mul(rows, cols) : Nat}
+
+law paste_charge_excess_refused:
+  for +rows: Nat
+  for +cols: Nat
+  for +remaining: Nat
+  for h: {Nat.is_gt(Nat.mul(rows, cols), remaining) == True{} : Bool}
+  {K.pasteCharge(rows, cols, remaining) == 0n : Nat}

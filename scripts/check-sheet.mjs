@@ -23,6 +23,13 @@ export function checkSheet(core, reference) {
       expect('span', [a, b], width);
       expect('rectangle', [a, 702, b, 1], width * 702);
       expect('tiled', [a, b, 30, 4], Math.max(width, 27));
+      expect('pasteEnd', [a, b], a + b - 1);
+      for (const remaining of [a * b - 1, a * b, a * b + 1]) {
+        // The scalar budget is u32; both real operands stay far below it.
+        if (remaining < 2 ** 32) {
+          expect('pasteCharge', [a, b, remaining], a * b <= remaining ? a * b : 0);
+        }
+      }
     }
   }
   for (const [prev, next, cap] of [[0, 1, 1], [5, 5, 1], [5, 6, 1], [2 ** 34, 2 ** 34 + 1, 200000]]) {

@@ -33,6 +33,10 @@ export const requiredLaws = [
   'grid_never_above_row_cap',
   'grid_never_above_col_cap',
   'grid_accepts_within_caps',
+  'paste_end_covers_extent',
+  'paste_charge_bounded',
+  'paste_charge_exact_within_budget',
+  'paste_charge_excess_refused',
 ];
 
 // The first refuted law is the target given to b2r. We require the others too.

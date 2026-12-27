@@ -6,6 +6,8 @@ export declare const core: {
   readonly span: (a: number, b: number) => number;
   readonly rectangle: (r1: number, c1: number, r2: number, c2: number) => number;
   readonly tiled: (a: number, b: number, c: number, d: number) => number;
+  readonly paste_end: (start: number, extent: number) => number;
+  readonly paste_charge: (rows: number, cols: number, remaining: number) => number;
   readonly fits: (previous: number, proposed: number, cap: number) => number;
   readonly delimiter: (quoted: number, code: number, next: number) => number;
   readonly final_row: (size: number, quoted: number, last: number) => number;
