@@ -29,6 +29,7 @@ packages/*/.wrangler/
 packages/*/dist/cache/
 packages/worker/dist/
 packages/worker/workerd/worker/
+packages/worker/workerd/.bundle.*/
 packages/worker/workerd/do-storage/
 packages/worker/workerd/assets
 packages/worker/workerd/config.runtime.capnp

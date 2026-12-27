@@ -17,6 +17,12 @@ assets
 **/.wrangler
 .wrangler
 dist
+packages/worker/workerd/.bundle.*
+packages/worker/workerd/worker
+packages/worker/workerd/assets
+packages/worker/workerd/do-storage
+packages/worker/workerd/config.runtime.capnp
+packages/worker/workerd/override.capnp
 
 # Persistent self-host and migration data is private runtime state, never an
 # image-build input.

@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { webJQuery } from './web-jquery.ts';
 
@@ -211,17 +212,28 @@ describe('package manifest (npm pack)', () => {
     // --ignore-scripts: prepack is orthogonal to this test's contract (file
     // inclusion/exclusion) and would rebuild assets via `vp build`, which is
     // unnecessary here and can fail in sandboxes without a global `vite`.
-    const proc = Bun.spawn(['bun', 'pm', 'pack', '--dry-run', '--ignore-scripts'], {
-      cwd: import.meta.dir + '/..',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const [stdout] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    const exitCode = await proc.exited;
-    expect(exitCode).toBe(0);
+    // An overlapping standalone build may not have renamed its staging
+    // directory yet. Exercise that window without relying on process timing.
+    const root = join(import.meta.dir, '..');
+    const staging = mkdtempSync(join(root, 'packages/worker/workerd/.bundle.'));
+    let stdout: string;
+    try {
+      writeFileSync(join(staging, 'sheet.wasm'), 'in progress');
+      writeFileSync(join(staging, 'index.js'), 'in progress');
+      const proc = Bun.spawn(['bun', 'pm', 'pack', '--dry-run', '--ignore-scripts'], {
+        cwd: root,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      [stdout] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
 
     // Parse the output lines from `bun pm pack --dry-run` to extract packed paths.
     // Each packed line starts with 'packed <size> <path>'
@@ -252,6 +264,7 @@ describe('package manifest (npm pack)', () => {
       /packages\/worker\/dist\//,
       /scripts\/[^/]+\.test\.(?:ts|mjs)$/,
       /packages\/worker\/workerd\/(?:worker|do-storage)\//,
+      /packages\/worker\/workerd\/\.bundle\./,
       /\.rlib$/,
     ];
 
