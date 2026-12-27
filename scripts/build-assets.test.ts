@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'bun:test';
+import { webJQuery } from './web-jquery.ts';
 
 import {
   buildAssetPlan,
@@ -7,6 +8,20 @@ import {
   REQUIRED_ICON_FILES,
   REQUIRED_LOCALES,
 } from './build-assets.ts';
+
+describe('workbook iframe cleanup', () => {
+  const source = readFileSync(new URL('../static/jquery.js', import.meta.url), 'utf8');
+  test('adapts only the vendored Sizzle hook, not other event registrations', () => {
+    const app = 'window.addEventListener("beforeunload",warn);';
+    const result = webJQuery(source + app);
+    expect(result).toContain('g.addEventListener("pagehide",function(){k()},!1)');
+    expect(result.replace('g.addEventListener("pagehide"', 'g.addEventListener("unload"')).toBe(source + app);
+  });
+  test('requires review if the vendor hook changes or becomes ambiguous', () => {
+    expect(() => webJQuery('')).toThrow('Expected one');
+    expect(() => webJQuery(source + source)).toThrow('Expected one');
+  });
+});
 
 describe('patchSocialCalcRuntime', () => {
   test('3.1.0: applies the guarded runtime transform', () => {

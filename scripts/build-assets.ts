@@ -4,6 +4,7 @@ import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { patchSocialCalc } from './patch-socialcalc.js';
+import { webJQuery } from './web-jquery.ts';
 
 export const REQUIRED_ICON_FILES = [
   'favicon.ico',
@@ -218,6 +219,8 @@ export async function buildAssets(rootInput = resolve(dirname(fileURLToPath(impo
   for (const step of plan.staticCopies) await copyFileStep(plan, step);
   for (const step of plan.directoryCopies) await copyDirectoryStep(plan, step);
 
+  const jquery = destinationPath(plan, 'static/jquery.js');
+  await writeFile(jquery, webJQuery(await readFile(jquery, 'utf8')));
   const patchedSocialCalc = patchSocialCalcRuntime(await readFile(socialCalc, 'utf8'));
   await writeFile(join(plan.destination, 'static/socialcalc.js'), patchedSocialCalc);
 
