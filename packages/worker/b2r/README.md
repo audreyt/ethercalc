@@ -95,6 +95,14 @@ artifact. It is not signed and the executable supplied as `B2R_VERIFY` is
 trusted. CI runs the verifier's rejection tests without fetching a development
 compiler. This additional check does not replace the pinned release checks.
 
+With the same `B2R_VERIFY` and `RUSTC`, run `node scripts/bench-sheet-abi.mjs`
+to compare the production rectangle call with generated scalar, stock and
+batch calls. The benchmark checks answers and dispatch before timing. Compare
+the **object-to-columns** lane, not just the prebuilt column vectors, with
+the Worker: workbook merges arrive as endpoint objects. Prepared vectors
+can win while the full conversion loses. Do not switch the production ABI
+on that evidence alone.
+
 ## Native consumers
 
 The translator emits `wasm/kernel.rs`. `exports.rs` exposes only scalar
