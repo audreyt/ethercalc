@@ -48,7 +48,17 @@ jobs:
           vp run b2r:verify
           vp run b2r:sequences
       - name: Check Mathlib visit counts and the SocialCalc grid bridge
-        run: vp run b2r:mathlib
+        # Fetch the commit once via Git. The raw file CDN can return 503
+        # even when the repository is available. The verifier still checks
+        # both file digests before giving anything to the translator.
+        run: |
+          export SOCIALCALC_SOURCE="$RUNNER_TEMP/socialcalc-proof"
+          git init -q "$SOCIALCALC_SOURCE"
+          git -C "$SOCIALCALC_SOURCE" fetch --quiet --depth=1 --no-tags \
+            https://github.com/audreyt/socialcalc.git f53ebcd160615463cedd9bb2dbc53f043335e00c
+          git -C "$SOCIALCALC_SOURCE" checkout -q FETCH_HEAD -- \
+            core/array-shape/kernel.bend core/spill-pivot/kernel.bend
+          vp run b2r:mathlib
       - name: Link and exercise the checked native library
         run: vp run b2r:native
       - name: Compare the Worker with independent TypeScript rules
