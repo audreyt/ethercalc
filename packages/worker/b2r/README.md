@@ -74,8 +74,8 @@ locked Cargo dependencies. Rust 1.94.0 builds the shipping code. Explicit
 
 ### Additional b2r 0.5 verification
 
-Use a trusted local 0.5 build with adjacent-law and native comparison
-support (tested with `ae23855`), Bun 1.4.4, Clang and the Rust target above.
+Use a trusted local 0.5 build with the binary product guard, adjacent-law
+and native comparison fixes (`41ffafa`), Bun 1.4.4, Clang and the Rust target above.
 Keep `B2R` on the release compiler; `B2R_VERIFY` selects only the verifier.
 Run from the repository root under Node 24.13 or later:
 
