@@ -1,6 +1,6 @@
 {
   "name": "ethercalc",
-  "version": "0.20261124.1",
+  "version": "0.20261227.0",
   "description": "Multi-User Spreadsheet Server — TypeScript rewrite (Cloudflare fullstack)",
   "homepage": "http://ethercalc.net/",
   "author": "Audrey Tang <audreyt@audreyt.org>",
@@ -50,6 +50,7 @@
     "AGENTS.md",
     "API.md",
     "Changes.txt",
+    "docs/migration/SOCIALCALC_33.md",
     "!**/node_modules",
     "!packages/*/test",
     "!packages/*/tests",
