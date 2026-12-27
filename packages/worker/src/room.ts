@@ -3269,46 +3269,46 @@ export class RoomDO implements DurableObject {
       return refs;
     }
     if (refs.length > 0) applySiblingSaves(ss, refs, siblings);
-    // Serializing visits every coordinate of the canonical sheet rectangle,
-    // which the command may have stretched to a distant cell or row/column
-    // setting the preflight did not foresee. Check its area before creating
-    // the save; the snapshot check below would only notice afterwards.
-    const newSnapshot = isSaveAreaWithinLimits(ss.saveDimensions(), permittedArea)
-      ? ss.createSpreadsheetSave()
-      : null;
-    if (
-      newSnapshot === null ||
-      !isSnapshotWithinSizeLimit(newSnapshot, storedSnapshot) ||
-      !isSnapshotWithinSheetLimits(newSnapshot, permittedArea)
-    ) {
-      // The command has already changed the in-memory sheet. Rebuild it from
-      // storage on the next request instead of retaining an invalid state.
-      this.#ss = null;
-      return null;
-    }
-
-    // Build one atomic snapshot/log/audit replacement. Both transitions need
-    // cleanup: chunked → single removes meta/chunks, while single → chunked
-    // removes the old fast-path key or readers would keep returning stale data.
-    const priorMeta = await readSnapshotMeta(this.#state.storage);
-    const newEntries = snapshotEntries(newSnapshot);
-    const newMeta = newEntries[STORAGE_KEYS.snapshotMeta] as { chunks: number } | undefined;
-    const newChunkCount = newMeta?.chunks ?? 0;
-    const stale: string[] = [];
-    if (newMeta) {
-      stale.push(STORAGE_KEYS.snapshot);
-    } else if (priorMeta !== null) {
-      stale.push(STORAGE_KEYS.snapshotMeta);
-    }
-    if (priorMeta !== null) {
-      for (let i = newChunkCount; i < priorMeta.chunks; i++) {
-        stale.push(snapshotChunkKey(i));
-      }
-    }
-    if (logSeq >= LOG_RING) {
-      stale.push(logKey(logSeq - LOG_RING));
-    }
     try {
+      // Serializing visits every coordinate of the canonical sheet rectangle,
+      // which the command may have stretched to a distant cell or row/column
+      // setting the preflight did not foresee. Check its area before creating
+      // the save; the snapshot check below would only notice afterwards.
+      const newSnapshot = isSaveAreaWithinLimits(ss.saveDimensions(), permittedArea)
+        ? ss.createSpreadsheetSave()
+        : null;
+      if (
+        newSnapshot === null ||
+        !isSnapshotWithinSizeLimit(newSnapshot, storedSnapshot) ||
+        !isSnapshotWithinSheetLimits(newSnapshot, permittedArea)
+      ) {
+        // The command has already changed the in-memory sheet. Rebuild it from
+        // storage on the next request instead of retaining an invalid state.
+        this.#ss = null;
+        return null;
+      }
+
+      // Build one atomic snapshot/log/audit replacement. Both transitions need
+      // cleanup: chunked → single removes meta/chunks, while single → chunked
+      // removes the old fast-path key or readers would keep returning stale data.
+      const priorMeta = await readSnapshotMeta(this.#state.storage);
+      const newEntries = snapshotEntries(newSnapshot);
+      const newMeta = newEntries[STORAGE_KEYS.snapshotMeta] as { chunks: number } | undefined;
+      const newChunkCount = newMeta?.chunks ?? 0;
+      const stale: string[] = [];
+      if (newMeta) {
+        stale.push(STORAGE_KEYS.snapshot);
+      } else if (priorMeta !== null) {
+        stale.push(STORAGE_KEYS.snapshotMeta);
+      }
+      if (priorMeta !== null) {
+        for (let i = newChunkCount; i < priorMeta.chunks; i++) {
+          stale.push(snapshotChunkKey(i));
+        }
+      }
+      if (logSeq >= LOG_RING) {
+        stale.push(logKey(logSeq - LOG_RING));
+      }
       await this.#state.storage.transaction(async (txn) => {
         await putStorageEntriesBatched(txn, {
           ...newEntries,
@@ -3320,8 +3320,8 @@ export class RoomDO implements DurableObject {
         await deleteStorageKeysBatched(txn, stale);
       });
     } catch (error) {
-      // `ss` already executed the command. Drop the mutated cache so a
-      // rolled-back write cannot leak into later requests in this isolate.
+      // `ss` already executed the command. A trap during snapshot validation
+      // must discard that cache just like a rolled-back storage transaction.
       this.#ss = null;
       throw error;
     }

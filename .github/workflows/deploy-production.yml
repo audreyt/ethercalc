@@ -24,8 +24,13 @@ permissions:
   contents: read
 
 jobs:
+  sheet-kernel:
+    if: inputs.confirm == 'deploy'
+    uses: ./.github/workflows/sheet-kernel.yml
+
   deploy:
     name: wrangler deploy (production)
+    needs: sheet-kernel
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
@@ -48,6 +53,12 @@ jobs:
           vp run @ethercalc/client-multi#build
           vp exec bun scripts/build-assets.ts
 
+      - name: Match the production bundle to the reviewed module before obtaining credentials
+        working-directory: packages/worker
+        run: |
+          vp exec wrangler deploy --dry-run --config wrangler.toml --env="" --outdir="$RUNNER_TEMP/production"
+          git show HEAD:packages/worker/b2r/sheet.wasm | cmp - "$RUNNER_TEMP/production/sheet.wasm"
+
       - name: Cloudflare API token
         id: cloudflare-token
         run: ./scripts/ci-cloudflare-token.sh
@@ -56,7 +67,7 @@ jobs:
           CLOUDFLARE_OAUTH_REFRESH_TOKEN: ${{ secrets.CLOUDFLARE_OAUTH_REFRESH_TOKEN }}
 
       - name: Deploy to Cloudflare Workers
-        run: vp exec wrangler deploy --env=""
+        run: vp exec wrangler deploy --config wrangler.toml --env=""
         working-directory: packages/worker
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

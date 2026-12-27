@@ -13,6 +13,7 @@
 #     config.capnp              # static; checked in
 #     worker/
 #       index.js                # bundled worker (produced here)
+#       sheet.wasm              # kernel module with its original name and bytes
 #     assets/                   # symlink to ../../../assets — so
 #                               # build:assets rebuilds land in place
 #     do-storage/               # left empty; workerd creates per-DO
@@ -26,9 +27,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKER_DIR="$REPO_ROOT/packages/worker"
 OUT_DIR="$WORKER_DIR/workerd"
+BUNDLE_DIR="$OUT_DIR/worker"
 
-echo "==> Building worker bundle to $OUT_DIR/worker/"
-mkdir -p "$OUT_DIR/worker" "$OUT_DIR/do-storage"
+echo "==> Building worker bundle to $BUNDLE_DIR/"
+mkdir -p "$OUT_DIR/do-storage"
 
 # Ensure assets/ has been built. The TypeScript builder is idempotent; this
 # compatibility wrapper path keeps older self-host workflows working.
@@ -43,22 +45,39 @@ if [ ! -L "$OUT_DIR/assets" ] && [ ! -e "$OUT_DIR/assets" ]; then
   ln -s "$REPO_ROOT/assets" "$OUT_DIR/assets"
 fi
 
-# Bundle the worker. `--dry-run` skips the CF deploy, `--outdir` writes
-# the bundled index.js locally. The output is a standalone ES module
-# with all imports inlined — no node_modules lookup at runtime.
+# Build in an empty directory so stale artifacts cannot satisfy the checks.
+# Pin the source config: Vite's deploy redirect renames the Wasm module, but
+# config.capnp embeds it under the stable name sheet.wasm.
 cd "$WORKER_DIR"
-echo "==> Running wrangler deploy --dry-run --outdir=$OUT_DIR/worker/"
-bunx wrangler deploy --dry-run --outdir="$OUT_DIR/worker"
+rm -rf "$BUNDLE_DIR"
+staged="$(mktemp -d "$OUT_DIR/.bundle.XXXXXX")"
+trap 'rm -rf "$staged"' EXIT
+wrangler=(vp exec wrangler)
+if ! command -v vp >/dev/null 2>&1; then
+  # The Docker image ships Bun, not Vite+.
+  wrangler=(bunx wrangler)
+fi
+echo "==> Running wrangler deploy --config wrangler.toml --dry-run"
+"${wrangler[@]}" deploy --config wrangler.toml --dry-run --outdir="$staged"
 
-# wrangler writes index.js + a sourcemap + README.md. Drop the README
-# (wrangler's auto-generated blurb); keep the sourcemap gated on DEBUG.
-rm -f "$OUT_DIR/worker/README.md"
-if [ -z "${DEBUG_WORKERD:-}" ]; then
-  rm -f "$OUT_DIR/worker/index.js.map"
+if [ ! -s "$staged/index.js" ]; then
+  echo "ERROR: Wrangler did not emit index.js" >&2
+  exit 1
+fi
+if ! cmp -s "$staged/sheet.wasm" b2r/sheet.wasm; then
+  echo "ERROR: Wrangler's sheet.wasm is missing or differs from b2r/sheet.wasm" >&2
+  exit 1
 fi
 
+rm -f "$staged/README.md"
+if [ -z "${DEBUG_WORKERD:-}" ]; then
+  rm -f "$staged/index.js.map"
+fi
+chmod 755 "$staged" # mktemp creates mode 0700, unreadable by the Docker runtime user.
+mv "$staged" "$BUNDLE_DIR"
+
 echo "==> Bundle ready:"
-ls -la "$OUT_DIR/worker/"
+ls -la "$BUNDLE_DIR/"
 echo
 echo "==> To launch:"
 echo "    cd $OUT_DIR"

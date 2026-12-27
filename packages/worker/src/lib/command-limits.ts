@@ -7,11 +7,10 @@
  * intentionally opaque so ordinary content cannot be mistaken for a range.
  */
 
-/** SocialCalc's parser supports columns A through ZZ. */
-export const MAX_SOCIALCALC_COL = 702;
+import { core, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './sheet-core.ts';
+import { columnNumber as parseColumn } from './columns.ts';
 
-/** Match the standard spreadsheet row ceiling used by scheduler cell IDs. */
-export const MAX_SOCIALCALC_ROW = 1_048_576;
+export { MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW };
 
 /** Shared declared-area, populated-cell, and direct range-operation budget. */
 export const MAX_SHEET_CELLS = 200_000;
@@ -60,11 +59,26 @@ interface MutableDimensions {
   columns: number;
 }
 
-interface SheetWork {
+/** Work charged to one command batch so far. Never mutated. */
+export interface CommandBudget {
+  /** Range work, at most MAX_COMMAND_RANGE_WORK. */
+  readonly range: number;
+  /** Whole-sheet work, at most MAX_COMMAND_SHEET_WORK. */
+  readonly sheet: number;
   /** High-water mark of the entries one whole-sheet verb walks. */
-  size: number;
-  /** Whole-sheet work charged so far. */
-  value: number;
+  readonly size: number;
+}
+
+/** What one command adds to the budget. */
+export interface CommandCost {
+  /** Cells its ranges cover. */
+  readonly work: number;
+  /** Named ranges it defines. */
+  readonly names: number;
+  /** Declared area once it has run. */
+  readonly area: number;
+  /** Whether it walks every entry of the sheet. */
+  readonly wholeSheet: boolean;
 }
 
 interface TargetAnalysis {
@@ -84,11 +98,7 @@ const OPAQUE_TARGET: TargetAnalysis = {
 };
 
 function columnNumber(name: string): number {
-  let value = 0;
-  for (const char of name.toUpperCase()) {
-    value = value * 26 + char.charCodeAt(0) - 64;
-  }
-  return value;
+  return parseColumn(name.toUpperCase());
 }
 
 function isValidDimension(value: string, maximum: number): boolean {
@@ -142,9 +152,7 @@ function analyzeTarget(
       return null;
     }
     return {
-      work:
-        (Math.abs(endColumn - startColumn) + 1) *
-        (Math.abs(endRow - startRow) + 1),
+      work: core.rectangle(startRow, startColumn, endRow, endColumn),
       startRow,
       startColumn,
       endRow,
@@ -167,7 +175,7 @@ function analyzeTarget(
       return null;
     }
     return {
-      work: Math.abs(endRow - startRow) + 1,
+      work: core.span(startRow, endRow),
       startRow,
       startColumn: 1,
       endRow,
@@ -181,7 +189,7 @@ function analyzeTarget(
     const endColumn =
       columns[2] === undefined ? startColumn : columnNumber(columns[2]);
     return {
-      work: Math.abs(endColumn - startColumn) + 1,
+      work: core.span(startColumn, endColumn),
       startRow: 1,
       startColumn,
       endRow: 1,
@@ -196,19 +204,25 @@ function analyzeTarget(
   return unrecognized;
 }
 
-function declaredArea(dimensions: MutableDimensions): number {
+function declaredArea(dimensions: SheetDimensions): number {
   return dimensions.rows * dimensions.columns;
 }
 
 /** Allow legacy oversized sheets to shrink/edit, but never grow their area. */
+function canResize(
+  dimensions: SheetDimensions,
+  rows: number,
+  columns: number,
+): boolean {
+  return core.fits(declaredArea(dimensions), rows * columns, MAX_SHEET_CELLS);
+}
+
 function setDimensions(
   dimensions: MutableDimensions,
   rows: number,
   columns: number,
 ): boolean {
-  const priorArea = declaredArea(dimensions);
-  const nextArea = rows * columns;
-  if (nextArea > MAX_SHEET_CELLS && nextArea > priorArea) return false;
+  if (!canResize(dimensions, rows, columns)) return false;
   dimensions.rows = rows;
   dimensions.columns = columns;
   return true;
@@ -226,19 +240,65 @@ function expandForTarget(
   );
 }
 
-function chargeTarget(
-  target: TargetAnalysis,
-  counter: { value: number },
-): boolean {
-  if (target.work > MAX_COMMAND_RANGE_WORK - counter.value) return false;
-  counter.value += target.work;
-  return true;
+/**
+ * Charge one command to both budgets, or return null to refuse all of it.
+ * The sheet is measured at its high-water mark: a later `set sheet lastrow 1`
+ * shrinks the declared area but keeps every cell the batch has stored.
+ */
+export function advanceBudget(
+  budget: CommandBudget,
+  cost: CommandCost,
+): CommandBudget | null {
+  const range = core.charge(budget.range, cost.work, MAX_COMMAND_RANGE_WORK);
+  const size = core.highWater(
+    budget.size + cost.names, cost.area, MAX_COMMAND_SHEET_WORK,
+  );
+  const sheet = core.charge(
+    budget.sheet, cost.wholeSheet ? size : 0, MAX_COMMAND_SHEET_WORK,
+  );
+  return range <= MAX_COMMAND_RANGE_WORK && sheet <= MAX_COMMAND_SHEET_WORK
+    ? { range, sheet, size }
+    : null;
 }
 
-function chargeSheet(sheet: SheetWork): boolean {
-  if (sheet.size > MAX_COMMAND_SHEET_WORK - sheet.value) return false;
-  sheet.value += sheet.size;
-  return true;
+/** Work to charge and declared dimensions to commit for one paste. */
+export interface PastePlan {
+  readonly work: number;
+  readonly rows: number;
+  readonly columns: number;
+}
+
+/**
+ * Decide one paste without changing any state; null refuses all of it.
+ * SocialCalc tiles the clipboard over the destination range: on each axis it
+ * writes the larger of the two extents, starting from the destination's first
+ * corner.
+ */
+export function planPaste(
+  dimensions: SheetDimensions,
+  remaining: number,
+  destination: TargetAnalysis,
+  clipboard: TargetAnalysis,
+): PastePlan | null {
+  const height = core.tiled(
+    destination.startRow, destination.endRow,
+    clipboard.startRow, clipboard.endRow,
+  );
+  const width = core.tiled(
+    destination.startColumn, destination.endColumn,
+    clipboard.startColumn, clipboard.endColumn,
+  );
+  const work = core.pasteCharge(height, width, remaining);
+  if (work === 0) return null;
+  const rows = Math.max(
+    dimensions.rows,
+    core.pasteEnd(destination.startRow, height),
+  );
+  const columns = Math.max(
+    dimensions.columns,
+    core.pasteEnd(destination.startColumn, width),
+  );
+  return canResize(dimensions, rows, columns) ? { work, rows, columns } : null;
 }
 
 /**
@@ -280,10 +340,10 @@ export function isCommandBatchWithinLimits(
     rows: initialDimension(initial?.rows),
     columns: initialDimension(initial?.columns),
   };
-  const counter = { value: 0 };
-  const sheet: SheetWork = {
+  let budget: CommandBudget = {
+    range: 0,
+    sheet: 0,
     size: Math.max(initial?.entries ?? 0, declaredArea(dimensions)),
-    value: 0,
   };
   let clipboard: TargetAnalysis | null = null;
 
@@ -295,6 +355,9 @@ export function isCommandBatchWithinLimits(
     const first = parts[1] ?? '';
     const second = parts[2] ?? '';
     const third = parts[3] ?? '';
+    let work = 0;
+    let names = 0;
+    let wholeSheet = WHOLE_SHEET_VERBS.has(verb);
     switch (verb) {
       case 'set': {
         // SocialCalc matches `sheet` and its attribute names exactly. Any
@@ -336,12 +399,11 @@ export function isCommandBatchWithinLimits(
           ) {
             return false;
           } else if (
-            // A default value format drops every cell's cached display string.
-            (dimension === 'defaulttextvalueformat' ||
-              dimension === 'defaultnontextvalueformat') &&
-            !chargeSheet(sheet)
+            dimension === 'defaulttextvalueformat' ||
+            dimension === 'defaultnontextvalueformat'
           ) {
-            return false;
+            // A default value format drops every cell's cached display string.
+            wholeSheet = true;
           }
           break;
         }
@@ -350,18 +412,14 @@ export function isCommandBatchWithinLimits(
         // Whole-row height/hide and whole-column width/hide still extend the
         // canonical sheet rectangle and count toward sheet dimensions.
         const target = analyzeTarget(first, OPAQUE_TARGET);
-        if (
-          target === null ||
-          !chargeTarget(target, counter) ||
-          !expandForTarget(dimensions, target)
-        ) {
-          return false;
-        }
+        if (target === null || !expandForTarget(dimensions, target)) return false;
+        work = target.work;
         break;
       }
       case 'copy': {
         const target = analyzeTarget(first);
-        if (target === null || !chargeTarget(target, counter)) return false;
+        if (target === null) return false;
+        work = target.work;
         clipboard = target;
         break;
       }
@@ -374,49 +432,27 @@ export function isCommandBatchWithinLimits(
         // A server clipboard is isolate-global and non-durable. Requiring the
         // same batch to establish it prevents cross-room/stale clipboard use.
         if (destination === null || clipboard === null) return false;
-        // SocialCalc tiles the clipboard over the destination range: on each
-        // axis it writes the larger of the two extents, starting from the
-        // destination's first corner.
-        const rows = Math.max(
-          Math.abs(destination.endRow - destination.startRow) + 1,
-          Math.abs(clipboard.endRow - clipboard.startRow) + 1,
+        const plan = planPaste(
+          dimensions,
+          MAX_COMMAND_RANGE_WORK - budget.range,
+          destination,
+          clipboard,
         );
-        const columns = Math.max(
-          Math.abs(destination.endColumn - destination.startColumn) + 1,
-          Math.abs(clipboard.endColumn - clipboard.startColumn) + 1,
-        );
-        if (!chargeTarget({ ...destination, work: rows * columns }, counter)) {
-          return false;
-        }
-        if (
-          !setDimensions(
-            dimensions,
-            Math.max(dimensions.rows, destination.startRow + rows - 1),
-            Math.max(
-              dimensions.columns,
-              destination.startColumn + columns - 1,
-            ),
-          )
-        ) {
-          return false;
-        }
+        if (plan === null) return false;
+        work = plan.work;
+        dimensions.rows = plan.rows;
+        dimensions.columns = plan.columns;
         break;
       }
       case 'insertrow':
       case 'insertcol': {
         if (!boundedStructuralSheet(dimensions)) return false;
         const target = analyzeTarget(first);
-        if (
-          target === null ||
-          !chargeTarget(target, counter) ||
-          !expandForTarget(dimensions, target)
-        ) {
-          return false;
-        }
+        if (target === null || !expandForTarget(dimensions, target)) return false;
+        work = target.work;
         const insertingRows = verb === 'insertrow';
-        const targetRows = Math.abs(target.endRow - target.startRow) + 1;
-        const targetColumns =
-          Math.abs(target.endColumn - target.startColumn) + 1;
+        const targetRows = core.span(target.startRow, target.endRow);
+        const targetColumns = core.span(target.startColumn, target.endColumn);
         if (
           !setDimensions(
             dimensions,
@@ -440,11 +476,11 @@ export function isCommandBatchWithinLimits(
           (verb === 'deleterow'
             ? target.endRow < target.startRow
             : target.endColumn < target.startColumn) ||
-          !chargeTarget(target, counter) ||
           !expandForTarget(dimensions, target)
         ) {
           return false;
         }
+        work = target.work;
         break;
       }
       case 'movepaste':
@@ -459,20 +495,23 @@ export function isCommandBatchWithinLimits(
         if (
           source === null ||
           destination === null ||
-          !chargeTarget(source, counter) ||
           !expandForTarget(dimensions, source)
         ) {
           return false;
         }
-        const rows = Math.abs(source.endRow - source.startRow) + 1;
-        const columns = Math.abs(source.endColumn - source.startColumn) + 1;
+        work = source.work;
+        const rows = core.span(source.startRow, source.endRow);
+        const columns = core.span(source.startColumn, source.endColumn);
         if (
           !setDimensions(
             dimensions,
-            Math.max(dimensions.rows, destination.startRow + rows - 1),
+            Math.max(
+              dimensions.rows,
+              core.pasteEnd(destination.startRow, rows),
+            ),
             Math.max(
               dimensions.columns,
-              destination.startColumn + columns - 1,
+              core.pasteEnd(destination.startColumn, columns),
             ),
           )
         ) {
@@ -498,13 +537,8 @@ export function isCommandBatchWithinLimits(
       case 'filldown':
       case 'sort': {
         const target = analyzeTarget(first);
-        if (
-          target === null ||
-          !chargeTarget(target, counter) ||
-          !expandForTarget(dimensions, target)
-        ) {
-          return false;
-        }
+        if (target === null || !expandForTarget(dimensions, target)) return false;
+        work = target.work;
         // `sort` goes on with up to four `<column> <direction>` pairs and
         // looks up the cell `<column><row>` for every row of the range, so a
         // key that is not a column multiplies its own length by the rows.
@@ -521,7 +555,7 @@ export function isCommandBatchWithinLimits(
       }
       case 'name':
         // A definition is one more entry for structural verbs to rewrite.
-        sheet.size += 1;
+        names = 1;
         break;
       case 'pane': {
         const kind = first.toLowerCase();
@@ -542,10 +576,12 @@ export function isCommandBatchWithinLimits(
       default:
         break;
     }
-    // Measure the sheet at its high-water mark: a later `set sheet lastrow 1`
-    // shrinks the declared area but keeps every cell the batch has stored.
-    sheet.size = Math.max(sheet.size, declaredArea(dimensions));
-    if (WHOLE_SHEET_VERBS.has(verb) && !chargeSheet(sheet)) return false;
+    const next = advanceBudget(
+      budget,
+      { work, names, area: declaredArea(dimensions), wholeSheet },
+    );
+    if (next === null) return false;
+    budget = next;
   }
 
   return true;

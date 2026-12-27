@@ -34,6 +34,9 @@ export default defineConfig({
       miniflare: {
         compatibilityDate: '2024-11-12',
         compatibilityFlags: ['nodejs_compat'],
+        // Hand workerd the compiled module as Wrangler does, not Vite's
+        // filesystem-based WebAssembly loader.
+        modulesRules: [{ type: 'CompiledWasm', include: ['**/*.wasm'] }],
         durableObjects: {
           ROOM: { className: 'RoomDO', unsafeUniqueKey: 'RoomDO' },
         },

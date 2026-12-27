@@ -1,20 +1,21 @@
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
 import * as XLSX from '@e965/xlsx';
+import { core, type TextStep } from './sheet-core.ts';
 import { csvToSocialCalc } from './csv.ts';
 import { MAX_SHEET_CELLS, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './command-limits.ts';
 import {
   countWorksheetCells,
   countWorksheetMergedCells,
   countWorksheetText,
-  enforceImportLimit,
-  enforceImportTextLimit,
   enforceImportArchiveLimit,
   enforceActualImportArchiveLimit,
   enforceSocialCalcColumnLimit,
   ImportArchiveTooLargeError,
   ImportDimensionsTooLargeError,
+  ImportTooLargeError,
   MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+  MAX_IMPORT_CELLS,
   readBoundedWorkbook,
   sheetReferences,
   textRowsToSave,
@@ -218,22 +219,20 @@ function enforceWorkbookSheetBudgets(
   names: readonly string[],
   textLimit: number,
 ): void {
-  let totalCells = 0;
-  let totalMergedCells = 0;
-  let totalText = 0;
-  let totalArea = 0;
+  const totals = { cells: 0, merged: 0, text: 0, grid: 0 };
   for (const name of names) {
     const ws = wb.Sheets[name]!;
-    totalArea += enforceSocialCalcColumnLimit(ws);
-    totalCells += countWorksheetCells(ws);
-    totalMergedCells += countWorksheetMergedCells(ws);
-    totalText += countWorksheetText(ws);
+    totals.grid += enforceSocialCalcColumnLimit(ws);
+    totals.cells += countWorksheetCells(ws);
+    totals.merged += countWorksheetMergedCells(ws);
+    totals.text += countWorksheetText(ws);
   }
-  enforceImportLimit(totalCells);
-  enforceImportLimit(totalMergedCells);
-  enforceImportTextLimit(totalText, textLimit);
-  if (totalArea > MAX_WORKBOOK_GRID_POSITIONS) {
-    throw new ImportDimensionsTooLargeError(totalArea, 1);
+  const caps = { cells: MAX_IMPORT_CELLS, text: textLimit, grid: MAX_WORKBOOK_GRID_POSITIONS };
+  switch (core.workbookRefusal(totals, caps)) {
+    case 1: throw new ImportTooLargeError(totals.cells);
+    case 2: throw new ImportTooLargeError(totals.merged);
+    case 3: throw new ImportArchiveTooLargeError(totals.text, textLimit);
+    case 4: throw new ImportDimensionsTooLargeError(totals.grid, 1);
   }
 }
 
@@ -274,65 +273,48 @@ export function enforceTextImportLimits(
   // avoiding a per-byte JS loop over megabyte fields.
   const text = new TextDecoder('latin1').decode(bytes);
   const special = format === 'tsv' ? /[",\t\r\n]/g : /[",\r\n]/g;
+  const steps = core.textSteps();
   let rows = 0;
   let columns = 1;
   let widest = 0;
   let fieldBytes = 0;
   let quoted = false;
   let pos = 0;
-  const addFieldBytes = (count: number): void => {
-    fieldBytes += count;
+  const setFieldBytes = (size: number): void => {
+    fieldBytes = size;
     if (fieldBytes > limits.maxFieldBytes) {
       throw new ImportArchiveTooLargeError(fieldBytes, limits.maxFieldBytes);
     }
   };
   const checkRow = (): void => {
-    fieldBytes = 0;
     rows++;
     widest = Math.max(widest, columns);
-    if (
-      rows > limits.maxRows ||
-      widest > limits.maxCols ||
-      rows * widest > limits.maxCells
-    ) {
+    if (!core.gridFits(rows, widest, limits.maxRows, limits.maxCols, limits.maxCells)) {
       throw new ImportDimensionsTooLargeError(rows, widest);
     }
-    columns = 1;
   };
-  let match: RegExpExecArray | null;
-  while ((match = special.exec(text)) !== null) {
-    const at = match.index;
-    const ch = match[0]!;
-    addFieldBytes(at - pos);
-    pos = at + 1;
-    if (ch === '"') {
-      if (quoted && text.charCodeAt(pos) === 0x22) {
-        pos++;
-        special.lastIndex = pos;
-      } else {
-        quoted = !quoted;
-      }
-      addFieldBytes(1);
-    } else if (!quoted && (ch === ',' || ch === '\t')) {
-      fieldBytes = 0;
-      columns++;
-    } else if (!quoted && (ch === '\n' || ch === '\r')) {
-      checkRow();
-      if (ch === '\r' && text.charCodeAt(pos) === 0x0a) {
-        pos++;
-        special.lastIndex = pos;
-      }
-    } else {
-      addFieldBytes(1);
-    }
+  // Each alternative consumes one code unit. The global regex gives us its
+  // end offset without allocating a match array for every separator.
+  while (special.test(text)) {
+    const at = special.lastIndex - 1;
+    setFieldBytes(fieldBytes + at - pos);
+    // One scalar call per delimiter, not per byte. The kernel's steps decide
+    // what it does to the quotes, column, field budget and scan position.
+    const step: TextStep | undefined = steps[core.delimiter(quoted, text, at)];
+    if (!step) throw new RangeError('Invalid sheet kernel delimiter event');
+    if (!step.columns.carries) checkRow(); // LF, bare CR or CRLF
+    setFieldBytes((step.field.carries ? fieldBytes : 0) + (step.field.grows ? 1 : 0));
+    columns = (step.columns.carries ? columns : 0) + (step.columns.grows ? 1 : 0);
+    quoted = quoted ? step.fromQuoted : step.fromUnquoted;
+    pos = special.lastIndex;
+    // Skip the second byte of an escaped quote or CRLF. Moving the regex only
+    // then matters: writing lastIndex for every delimiter doubles the scan.
+    if (step.consumed === 2) special.lastIndex = ++pos;
   }
-  addFieldBytes(text.length - pos);
+  setFieldBytes(fieldBytes + text.length - pos);
   // A line ending inside an unterminated quote is field content, not the end
   // of the final record, so that record still has to be counted.
-  if (
-    bytes.length > 0 &&
-    (quoted || (bytes[bytes.length - 1] !== 0x0a && bytes[bytes.length - 1] !== 0x0d))
-  ) {
+  if (core.finalRow(bytes, quoted)) {
     checkRow();
   }
 }

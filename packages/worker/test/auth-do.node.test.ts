@@ -2,6 +2,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vite-plus/test'
 
 import { AuthDO } from '../src/auth-do.ts';
 
+// The authentication service must work even when the sheet runtime is absent.
+vi.mock('#sheet-core', () => {
+  throw new Error('AuthDO cannot load the spreadsheet kernel');
+});
+
 /**
  * AuthDO unit tests — direct construction with a Map-backed fake storage.
  * Mirrors the `room.node.test.ts` pattern: we supply a minimal in-memory
@@ -55,6 +60,7 @@ function fakeStorage(record: FakeStorageRecord): DurableObjectStorage {
     async delete(key: unknown): Promise<boolean | number> {
       if (typeof key === 'string') return m.delete(key);
       if (Array.isArray(key)) {
+        if (key.length === 0 || key.length > 128) throw new RangeError('invalid storage batch');
         let n = 0;
         for (const k of key) if (m.delete(k as string)) n += 1;
         return n;
@@ -2096,6 +2102,20 @@ describe('AuthDO', () => {
   });
 
   describe('alarm cleanup', () => {
+    it.each([127, 128])('cleans %i challenges plus an expired revocation without removing a live one', async (count) => {
+      const live = { before: Date.now(), exp: Date.now() + 60_000 };
+      record.map.set('session-revoked:live', live);
+      const retained = new Map(record.map);
+      for (let i = 0; i < count; i++) {
+        record.map.set(`challenge:${i}`, { purpose: 'login', exp: 0 });
+      }
+      record.map.set('session-revoked:expired', { before: 0, exp: 0 });
+
+      await auth.alarm();
+
+      expect(record.map).toEqual(retained);
+    });
+
     it('deletes expired and malformed challenges and revocations', async () => {
       // Store an expired challenge
       record.map.set('challenge:expired', {

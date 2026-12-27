@@ -1,0 +1,18 @@
+# Review the source, generated module, host contract and integrity gate together.
+/.github/CODEOWNERS                         @audreyt
+/.github/workflows/sheet-kernel.yml         @audreyt
+/.github/workflows/ci.yml                   @audreyt
+/.github/workflows/deploy-production.yml    @audreyt
+/.github/workflows/publish-image.yml        @audreyt
+/.github/workflows/publish-npm.yml          @audreyt
+/.github/workflows/sandstorm-package.yml    @audreyt
+/package.json                               @audreyt
+/packages/worker/b2r/                       @audreyt
+/packages/worker/package.json               @audreyt
+/packages/worker/src/lib/sheet-core.ts      @audreyt
+/packages/worker/workerd/config.capnp       @audreyt
+/packages/worker/wrangler.toml              @audreyt
+/scripts/*b2r*                              @audreyt
+/scripts/check-sheet*                       @audreyt
+/scripts/install-sheet-rust.sh              @audreyt
+/scripts/*workerd-bundle.sh                 @audreyt

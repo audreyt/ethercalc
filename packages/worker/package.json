@@ -6,6 +6,14 @@
   "license": "CC0-1.0",
   "type": "module",
   "main": "./src/index.ts",
+  "imports": {
+    "#sheet-core": {
+      "types": "./b2r/core.d.mts",
+      "workerd": "./b2r/worker.mjs",
+      "node": "./b2r/node.mjs",
+      "default": "./b2r/worker.mjs"
+    }
+  },
   "scripts": {
     "dev": "vp exec -- wrangler dev --config=wrangler.toml",
     "test": "vp run test:node && vp run test:workers",

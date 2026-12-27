@@ -30,6 +30,9 @@ permissions:
   contents: read
 
 jobs:
+  sheet-kernel:
+    uses: ./.github/workflows/sheet-kernel.yml
+
   validate:
     name: run checks + pack candidate
     runs-on: ubuntu-latest
@@ -91,10 +94,15 @@ jobs:
           # Extract and assert no test, e2e, or Stryker files leaked
           mkdir -p /tmp/pack-verify-extract
           tar -xzf "dist-release/$TARBALL_NAME" -C /tmp/pack-verify-extract
+          cmp packages/worker/b2r/sheet.wasm /tmp/pack-verify-extract/package/packages/worker/b2r/sheet.wasm
 
           FORBIDDEN=(
             "package/packages/e2e"
             "package/packages/oracle-harness"
+            "package/packages/worker/dist"
+            "package/packages/worker/workerd/worker"
+            "package/packages/worker/workerd/do-storage"
+            "package/scripts/check-sheet-abi.test.mjs"
             "package/.stryker-tmp"
             "package/stryker-setup"
           )
@@ -131,7 +139,7 @@ jobs:
 
   publish:
     name: npm OIDC publish
-    needs: validate
+    needs: [validate, sheet-kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: npm-publish

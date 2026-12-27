@@ -16,6 +16,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import * as XLSX from '@e965/xlsx';
+import { core } from './sheet-core.ts';
 import { loadSocialCalc, newSocialCalcNamespace } from '@ethercalc/socialcalc-headless';
 import { inflateRawSync } from 'node:zlib';
 import { encodeColumn, parseCoord } from './xlsx-build.ts';
@@ -251,8 +252,11 @@ function enforceOdfXmlLimits(source: string): void {
     if (cellOpen) throw new ImportArchiveInvalidError();
     tableRows += rowRepeat;
     tableColumns = Math.max(tableColumns, Math.max(1, rowColumns));
-    totalCells += rowRepeat * Math.max(1, rowColumns);
-    if (tableRows * tableColumns > MAX_SHEET_CELLS || totalCells > MAX_IMPORT_CELLS) {
+    totalCells = core.repeated(totalCells, rowRepeat, rowColumns);
+    if (
+      !core.gridFits(tableRows, tableColumns, MAX_SOCIALCALC_ROW, MAX_SOCIALCALC_COL, MAX_SHEET_CELLS) ||
+      !core.fits(0, totalCells, MAX_IMPORT_CELLS)
+    ) {
       throw new ImportDimensionsTooLargeError(tableRows, tableColumns);
     }
     rowRepeat = 0;
@@ -878,7 +882,7 @@ export function countWorksheetMergedCells(ws: Record<string, unknown>): number {
   }> = Array.isArray(ws['!merges']) ? ws['!merges'] : [];
   let total = 0;
   for (const { s, e } of merges) {
-    total += (Math.abs(e.r - s.r) + 1) * (Math.abs(e.c - s.c) + 1);
+    total += core.rectangle(s.r, s.c, e.r, e.c);
   }
   return total;
 }
@@ -909,7 +913,7 @@ export function enforceImportTextLimit(
 }
 
 export function enforceImportLimit(cellCount: number): void {
-  if (cellCount > MAX_IMPORT_CELLS) {
+  if (!core.fits(0, cellCount, MAX_IMPORT_CELLS)) {
     throw new ImportTooLargeError(cellCount);
   }
 }
@@ -1167,8 +1171,8 @@ function replayWorksheetCells(
   }
 
   for (const m of merges) {
-    const top = `${colLetters(m.s.c)}${m.s.r + 1}`;
-    const bot = `${colLetters(m.e.c)}${m.e.r + 1}`;
+    const top = `${encodeColumn(m.s.c)}${m.s.r + 1}`;
+    const bot = `${encodeColumn(m.e.c)}${m.e.r + 1}`;
     try {
       const parse = new SC.Parse(`merge ${top}:${bot}`);
       // Stryker disable next-line BooleanLiteral
@@ -1299,7 +1303,7 @@ function sheetToLoadClipboardCommand(sheet: any, textLimit: number): string | nu
     return null;
   }
 
-  const lastCol = colLetters((sheet.attribs.lastcol as number) - 1);
+  const lastCol = encodeColumn((sheet.attribs.lastcol as number) - 1);
   const lastRow = sheet.attribs.lastrow as number;
   const range = `A1:${lastCol}${lastRow}`;
   const clipboardSave: string = sheet.CreateSheetSave(range);
@@ -1319,13 +1323,4 @@ export function xlsxToLoadClipboardCommands(
   return command === null ? [] : [command, 'paste A1 all'];
 }
 
-function colLetters(c: number): string {
-  let out = '';
-  let n = c;
-  while (n >= 0) {
-    out = String.fromCharCode(65 + (n % 26)) + out;
-    n = Math.floor(n / 26) - 1;
-  }
-  return out;
-}
 // Stryker restore all

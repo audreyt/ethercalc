@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import type { Env } from '../src/env.ts';
 import { computeAuth } from '../src/lib/auth.ts';
+import { core } from '../src/lib/sheet-core.ts';
 import { AUDIT_HISTORY_KEEP, CHAT_HISTORY_KEEP } from '../src/lib/seq-store.ts';
 import {
   MAX_SNAPSHOT_BYTES_IN_FLIGHT,
@@ -1591,6 +1592,26 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(await rejected.text()).toBe('command exceeds sheet limits');
     expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
     expect(record.map.has(logKey(0))).toBe(false);
+  });
+
+  it('discards the executed sheet when the post-command size check traps', async () => {
+    const failure = new Error('sheet kernel trap');
+    const fits = vi.spyOn(core, 'fits').mockImplementationOnce(() => { throw failure; });
+    try {
+      // Recalc has no range argument. The first size check is on the new save.
+      await expect(room.fetch(new Request('https://do/_do/commands', {
+        method: 'POST', body: 'recalc',
+      }))).rejects.toBe(failure);
+    } finally {
+      fits.mockRestore();
+    }
+    expect(mockExec).toHaveBeenCalledOnce();
+    expect(record.map.size).toBe(0);
+
+    const read = await room.fetch(new Request('https://do/_do/csv'));
+    expect(read.status).toBe(200);
+    expect(mockExportCSV).toHaveBeenCalledOnce();
+    expect(mockExportCSV.mock.contexts[0]).not.toBe(mockExec.mock.contexts[0]);
   });
 
   it('POST /_do/commands fans out a frame of at most the inbound frame limit', async () => {

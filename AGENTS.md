@@ -1,6 +1,6 @@
 # EtherCalc — Agent context
 
-> **Status:** rewrite complete · **Owner:** Audrey Tang · doc updated 2026-10-26
+> **Status:** rewrite complete · **Owner:** Audrey Tang · doc updated 2026-12-27
 >
 > Slim agent doc. Rewrite ultraplan + per-session history archived in
 > [`docs/historic/REWRITE_ULTRAPLAN.md`](./docs/historic/REWRITE_ULTRAPLAN.md) (§14).
@@ -24,6 +24,7 @@ line/branch/function/statement coverage on gated packages in CI.
 | Mutation baselines | `docs/MUTATION_REPORT.md` |
 | Sandstorm `.spk` | `SANDSTORM.md` (manual `spk pack` — app owner signs) |
 | Formal verification / Leanstral pump | `lemma/README.md` |
+| Executable Bend / b2r sheet rules, AnTT and native builds | `packages/worker/b2r/README.md` |
 | Rewrite history | `docs/historic/REWRITE_ULTRAPLAN.md` |
 
 ## Resolved decisions (do not re-ask)
@@ -59,6 +60,10 @@ vp run @ethercalc/oracle-harness#record   # record fixtures
 vp run @ethercalc/oracle-harness#replay --target http://127.0.0.1:8787
 
 vp run @ethercalc/worker#test         # workers-pool + node unit tests
+vp run b2r:parity                     # no Bend toolchain required
+vp run b2r:check && vp run b2r:prove && vp run b2r:native  # pinned tools: packages/worker/b2r/README.md
+vp run b2r:verify && vp run b2r:sequences     # 0.5.0: strict core, three backends, list induction
+vp run b2r:mathlib                     # isolated B2R; checks SocialCalc grid and merge costs
 
 vp run verify:dafny                       # LemmaScript Dafny VCs (needs dafny)
 vp run verify:lean                        # Lean gen + non-empty + fresh smoke
@@ -69,7 +74,9 @@ vp run verify:context && vp run verify:request   # Leanstral pack (sibling ../so
 
 Typecheck → node tests (100% coverage) → workers-pool → Playwright e2e →
 `wrangler deploy --dry-run` → self-host smoke → conditional `mutation-gate`.
-Parallel: LemmaScript Dafny check + Lean gen smoke
+Parallel: `sheet-kernel-integrity` (rebuild, ABI, zero-axiom AnTT,
+separate AnTT Mathlib project, native and parity)
+and LemmaScript Dafny check + Lean gen smoke
 (`.github/workflows/lemmascript.yml`). Nightly: full Stryker matrix + oracle
 replay against legacy docker + staging dry-run (`.github/workflows/nightly.yml`).
 (Oracle replay is nightly-only, not a PR gate; Vite+ Oxlint is gated on every PR.)
@@ -118,7 +125,12 @@ spikes/                   Immutable research provenance (not the maintained work
 ## Session log
 
 Per-session history is in `docs/historic/REWRITE_ULTRAPLAN.md` §14 (append-only,
-newest last). Latest: session-expiry fix and renewal. A hosted user lost
+newest last). 2026-12-26: the sheet kernel is a resource-limit boundary.
+Only `src/lib/sheet-core.ts` in the Worker interprets its raw scalar exports;
+AuthDO storage batching must remain independent. Check the source and shipped
+bytes together. AnTT proves the translated Nat rules, not Wasm or host I/O.
+
+Prior: session-expiry fix and renewal. A hosted user lost
 about a week of private-sheet edits: his 30-day passkey session expired in an
 open tab, RoomDO closed the socket with 1008 "Session expired", and the client
 silently queued edits in memory until the browser closed. #852 adds a

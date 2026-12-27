@@ -1,5 +1,7 @@
 name = "ethercalc"
 main = "src/index.ts"
+# The standalone workerd manifest also embeds this exact Wasm module.
+preserve_file_names = true
 compatibility_date = "2026-07-21"
 # `no_web_socket_compression`: at this date the runtime otherwise accepts any
 # client's permessage-deflate offer on `/_ws` and the legacy `/socket.io`

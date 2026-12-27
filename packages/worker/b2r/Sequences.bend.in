@@ -1,0 +1,62 @@
+import Base
+import ./sequences.bend as K
+import ./kernel.bend as Sheet
+
+# Costs are already determined, in order. Reordering commands may change
+# their costs. The empty fold normalizes an initial overrun to cap + 1.
+law batch_equals_sum:
+  for +works: List<&2, Nat>
+  for +spent: Nat
+  for +cap: Nat
+  {K.chargeAll(works, spent, cap) == Nat.min(Nat.add(spent, K.total(works)), 1n+cap) : Nat}
+
+law batch_refusal_is_final:
+  for +works: List<&2, Nat>
+  for +spent: Nat
+  for +cap: Nat
+  for h: {Nat.is_gt(spent, cap) == True{} : Bool}
+  {Nat.is_gt(K.chargeAll(works, spent, cap), cap) == True{} : Bool}
+
+law whole_sheet_costs_never_refund:
+  for +commands: List<&2, K.CommandCost>
+  for +size: Nat
+  for +names: Nat
+  for +area: Nat
+  {Nat.is_ge(K.total(K.sheetCosts(K.Step{names, area, True{}} <> commands, size)),
+    Nat.add(size, names)) == True{} : Bool}
+
+# An edit can increase the peak without walking the sheet. A subsequent
+# walk pays for that peak even if the edit's declared area has since shrunk.
+law edit_then_walk:
+  for +size: Nat
+  for +names: Nat
+  for +area: Nat
+  for +later: Nat
+  {K.total(K.sheetCosts(K.Step{names, area, False{}} <> K.Step{0n, later, True{}} <> Nil{}, size)) ==
+    Nat.max(Nat.max(Nat.add(size, names), area), later) : Nat}
+
+law row_counts_each_cell:
+  for +cols: Nat
+  {K.cellsInRow(cols) == cols : Nat}
+
+law visits_are_product:
+  for +rows: Nat
+  for +cols: Nat
+  {K.cellsVisited(rows, cols) == Nat.mul(rows, cols) : Nat}
+
+law rectangle_counts_cells:
+  for +r1: Nat
+  for +c1: Nat
+  for +r2: Nat
+  for +c2: Nat
+  {Sheet.rectangle(r1, c1, r2, c2) == K.cellsVisited(Sheet.span(r1, r2), Sheet.span(c1, c2)) : Nat}
+
+law runs_equal_expansion:
+  for +runs: List<&2, K.Run>
+  for +spent: Nat
+  {K.chargeRuns(runs, spent) == Nat.add(spent, K.expanded(runs)) : Nat}
+
+law quoted_field_keeps_columns:
+  for +codes: List<&2, K.QuotedInput>
+  for +columns: Nat
+  {K.quotedRun(codes, columns) == columns : Nat}

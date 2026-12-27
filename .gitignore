@@ -35,6 +35,7 @@ stryker-setup-*.js
 
 # Workerd bundle output (scripts/build-workerd-bundle.sh regenerates)
 packages/worker/workerd/worker/
+packages/worker/workerd/.bundle.*/
 packages/worker/workerd/assets
 packages/worker/workerd/do-storage/
 packages/worker/workerd/config.runtime.capnp

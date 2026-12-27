@@ -1,5 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { webJQuery } from './web-jquery.ts';
 
 import {
   buildAssetPlan,
@@ -7,6 +9,20 @@ import {
   REQUIRED_ICON_FILES,
   REQUIRED_LOCALES,
 } from './build-assets.ts';
+
+describe('workbook iframe cleanup', () => {
+  const source = readFileSync(new URL('../static/jquery.js', import.meta.url), 'utf8');
+  test('adapts only the vendored Sizzle hook, not other event registrations', () => {
+    const app = 'window.addEventListener("beforeunload",warn);';
+    const result = webJQuery(source + app);
+    expect(result).toContain('g.addEventListener("pagehide",function(){k()},!1)');
+    expect(result.replace('g.addEventListener("pagehide"', 'g.addEventListener("unload"')).toBe(source + app);
+  });
+  test('requires review if the vendor hook changes or becomes ambiguous', () => {
+    expect(() => webJQuery('')).toThrow('Expected one');
+    expect(() => webJQuery(source + source)).toThrow('Expected one');
+  });
+});
 
 describe('patchSocialCalcRuntime', () => {
   test('3.1.0: applies the guarded runtime transform', () => {
@@ -196,17 +212,28 @@ describe('package manifest (npm pack)', () => {
     // --ignore-scripts: prepack is orthogonal to this test's contract (file
     // inclusion/exclusion) and would rebuild assets via `vp build`, which is
     // unnecessary here and can fail in sandboxes without a global `vite`.
-    const proc = Bun.spawn(['bun', 'pm', 'pack', '--dry-run', '--ignore-scripts'], {
-      cwd: import.meta.dir + '/..',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const [stdout] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    const exitCode = await proc.exited;
-    expect(exitCode).toBe(0);
+    // An overlapping standalone build may not have renamed its staging
+    // directory yet. Exercise that window without relying on process timing.
+    const root = join(import.meta.dir, '..');
+    const staging = mkdtempSync(join(root, 'packages/worker/workerd/.bundle.'));
+    let stdout: string;
+    try {
+      writeFileSync(join(staging, 'sheet.wasm'), 'in progress');
+      writeFileSync(join(staging, 'index.js'), 'in progress');
+      const proc = Bun.spawn(['bun', 'pm', 'pack', '--dry-run', '--ignore-scripts'], {
+        cwd: root,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      [stdout] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
 
     // Parse the output lines from `bun pm pack --dry-run` to extract packed paths.
     // Each packed line starts with 'packed <size> <path>'
@@ -235,9 +262,14 @@ describe('package manifest (npm pack)', () => {
       /playwright\.config\./,
       /stryker\.conf\.json$/,
       /packages\/worker\/dist\//,
+      /scripts\/[^/]+\.test\.(?:ts|mjs)$/,
+      /packages\/worker\/workerd\/(?:worker|do-storage)\//,
+      /packages\/worker\/workerd\/\.bundle\./,
+      /\.rlib$/,
     ];
 
     const leaked = paths.filter((p) => forbidden.some((re) => re.test(p)));
- expect(leaked).toEqual([]);
+    expect(leaked).toEqual([]);
+    expect(paths.filter((p) => p.endsWith('.wasm'))).toEqual(['packages/worker/b2r/sheet.wasm']);
   });
 });

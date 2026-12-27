@@ -115,7 +115,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
             sudo systemctl restart sandstorm
           fi
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if [ -S /opt/sandstorm/var/sandstorm/socket/devmode ] &&
                curl -fsS -o /dev/null http://local.sandstorm.io:6080/; then
               exit 0
@@ -138,8 +138,11 @@ jobs:
 
       - name: Start package dependency trace
         run: |
-          sudo bash -c 'echo $$ > "$1"; exec spk dev --proc' _ "$RUNNER_TEMP/spk-dev.pid" > "$RUNNER_TEMP/spk-dev.log" 2>&1 < /dev/null &
-          for i in $(seq 1 45); do
+          # The dev process needs root, but the log belongs to the runner.
+          {
+            sudo bash -c 'echo $$ > "$1"; exec spk dev --proc' _ "$RUNNER_TEMP/spk-dev.pid"
+          } > "$RUNNER_TEMP/spk-dev.log" 2>&1 < /dev/null &
+          for _ in $(seq 1 45); do
             if grep -q 'App is now available' "$RUNNER_TEMP/spk-dev.log"; then exit 0; fi
             if [ -f "$RUNNER_TEMP/spk-dev.pid" ] && ! sudo kill -0 "$(cat "$RUNNER_TEMP/spk-dev.pid")" 2>/dev/null; then
               cat "$RUNNER_TEMP/spk-dev.log"
@@ -318,7 +321,7 @@ jobs:
         run: |
           pid="$(cat "$RUNNER_TEMP/spk-dev.pid")"
           sudo kill -INT "$pid"
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if ! sudo kill -0 "$pid" 2>/dev/null; then break; fi
             sleep 1
           done
@@ -331,13 +334,16 @@ jobs:
           from pathlib import Path
           path = Path('sandstorm-files.list')
           lines = path.read_text().splitlines()
-          excluded = ('proc/', 'run/systemd/', 'run/userdb/')
+          # pkgdef always includes assets recursively. Do not pin filenames
+          # whose Vite content hash changes on the next build.
+          excluded = ('proc/', 'run/systemd/', 'run/userdb/', 'assets/multi/assets/')
           kept = [line for line in lines if not line.lstrip('/').startswith(excluded)]
           path.write_text('\n'.join(kept) + '\n')
-          print(f'Package trace: {len(kept)} entries; removed {len(lines) - len(kept)} transient entries')
+          print(f'Package trace: {len(kept)} entries; removed {len(lines) - len(kept)} transient or redundant entries')
           PY
           grep -Fq 'run_grain.sh' sandstorm-files.list
-          grep -Fq 'packages/worker/workerd/worker/index.js' sandstorm-files.list
+          grep -Eq '^/?packages/worker/workerd/worker/index\.js$' sandstorm-files.list
+          grep -Eq '^/?packages/worker/workerd/worker/sheet\.wasm$' sandstorm-files.list
           grep -Fq 'packages/worker/workerd/sandstorm.capnp' sandstorm-files.list
           grep -Fq '@cloudflare/workerd-linux-64' sandstorm-files.list
           grep -Fq 'usr/local/bin/node' sandstorm-files.list
@@ -396,15 +402,17 @@ jobs:
       - name: Collect grain diagnostics
         if: always()
         run: |
-          sudo journalctl -u sandstorm --no-pager -n 100 > "$RUNNER_TEMP/sandstorm-journal.log" || true
-          sudo tail -n 100 /opt/sandstorm/var/log/sandstorm.log > "$RUNNER_TEMP/sandstorm-server.log" 2>&1 || true
+          { sudo journalctl -u sandstorm --no-pager -n 100; } > "$RUNNER_TEMP/sandstorm-journal.log" || true
+          { sudo tail -n 100 /opt/sandstorm/var/log/sandstorm.log; } > "$RUNNER_TEMP/sandstorm-server.log" 2>&1 || true
           : > "$RUNNER_TEMP/grain-files.log"
           : > "$RUNNER_TEMP/grain-logs.log"
           for id_file in "$RUNNER_TEMP/sandstorm-grain-id" "$RUNNER_TEMP/sandstorm-packaged-grain-id"; do
             if [ -f "$id_file" ]; then
               grain_id="$(cat "$id_file")"
-              sudo find "/opt/sandstorm/var/sandstorm/grains/$grain_id" -maxdepth 4 -type f -print >> "$RUNNER_TEMP/grain-files.log" 2>&1 || true
-              sudo find "/opt/sandstorm/var/sandstorm/grains/$grain_id" -maxdepth 4 -type f -name '*log*' -exec sh -c 'for f; do printf "=== %s ===\n" "$f"; head -n 100 "$f"; tail -n 100 "$f"; done' sh {} + >> "$RUNNER_TEMP/grain-logs.log" 2>&1 || true
+              { sudo find "/opt/sandstorm/var/sandstorm/grains/$grain_id" -maxdepth 4 -type f -print; } >> "$RUNNER_TEMP/grain-files.log" 2>&1 || true
+              {
+                sudo find "/opt/sandstorm/var/sandstorm/grains/$grain_id" -maxdepth 4 -type f -name '*log*' -exec sh -c 'for f; do printf "=== %s ===\n" "$f"; head -n 100 "$f"; tail -n 100 "$f"; done' sh {} +
+              } >> "$RUNNER_TEMP/grain-logs.log" 2>&1 || true
             fi
           done
           python3 - <<'PY'
