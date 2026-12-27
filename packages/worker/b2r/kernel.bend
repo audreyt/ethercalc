@@ -12,7 +12,7 @@ def pack(q: Nat, r: Nat) -> Nat:
     case 0n:
       Nat.add(65n, r)
     case 1n+p:
-      Nat.add(Nat.mul(Nat.add(65n, p), 256n), Nat.add(65n, r))
+      Nat.add(Nat.mul(256n, Nat.add(65n, p)), Nat.add(65n, r))
 
 def letters(+index: Nat) -> Nat:
   pack(Nat.div(index, 26n), Nat.mod(index, 26n))

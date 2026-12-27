@@ -4,43 +4,12 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+import { mutate, mutations, requiredLaws } from './b2r-obligations.mjs';
+
 const root = resolve(import.meta.dirname, '../packages/worker/b2r');
 const b2r = process.env.B2R || 'b2r';
 const inputs = ['--kernel', 'kernel.bend', '--laws', 'LAWS.bend'];
 const source = readFileSync(join(root, 'kernel.bend'), 'utf8');
-// Pin the obligations independently of the template and the prover's report.
-const requiredLaws = [
-  'span_same',
-  'span_sym',
-  'span_ge_1',
-  'span_exact',
-  'rectangle_single_cell',
-  'rectangle_sym',
-  'rectangle_ge_1',
-  'rectangle_exact',
-  'tiled_covers_first',
-  'tiled_covers_second',
-  'tiled_sym',
-  'column_ge_base',
-  'letters_lo_ascii',
-  'letters_hi_ascii_socialcalc',
-  'letters_roundtrip_1letter',
-  'letters_roundtrip_2letter',
-  'fits_at_limit',
-  'fits_unchanged',
-  'fits_excess_rejected',
-  'fits_exact_threshold',
-  'fits_all_excess_rejected',
-  'batch_bounded',
-  'batch_bounded_by_limit',
-  'batch_progress',
-  'quoted_line_is_data',
-  'open_quote_has_final_row',
-  'grid_never_above_area_budget',
-  'grid_never_above_row_cap',
-  'grid_never_above_col_cap',
-  'grid_accepts_within_caps',
-];
 const work = mkdtempSync(join(tmpdir(), 'ethercalc-laws-'));
 
 function prove(dir, kernel, expectedFailures) {
@@ -84,16 +53,9 @@ try {
     .map((match) => match[1]);
   assert.deepEqual(names, requiredLaws, 'Unexpected source law inventory');
   prove('actual', source, []);
-  const smaller = source.replace('Nat.max(span(', 'Nat.min(span(');
-  assert.notEqual(smaller, source);
-  prove('undersized-paste', smaller, ['tiled_covers_first', 'tiled_covers_second']);
-  // Counting just one row and one column still passes the old rectangle laws.
-  const undercount = source.replace(
-    'Nat.mul(span(r1, r2), span(c1, c2))',
-    'Nat.sub(Nat.add(span(r1, r2), span(c1, c2)), 1n)',
-  );
-  assert.notEqual(undercount, source);
-  prove('undercounted-rectangle', undercount, ['rectangle_exact']);
+  for (const mutation of mutations) {
+    prove(mutation.name.replaceAll(' ', '-'), mutate(source, mutation), mutation.refutes);
+  }
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

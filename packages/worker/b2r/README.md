@@ -72,6 +72,29 @@ Rattle revision in `antt.lock.json`, built with its pinned nightly and
 locked Cargo dependencies. Rust 1.94.0 builds the shipping code. Explicit
 `BEND`, `B2R` and `RUSTC` paths take precedence over local shims.
 
+### Additional b2r 0.5 verification
+
+Use a trusted local 0.5 build with adjacent-law and native comparison
+support (tested with `ae23855`), Bun 1.4.4, Clang and the Rust target above.
+Keep `B2R` on the release compiler; `B2R_VERIFY` selects only the verifier.
+Run from the repository root under Node 24.13 or later:
+
+```sh
+export B2R_VERIFY=/absolute/path/to/b2r-0.5
+export RUSTC="$(rustup which --toolchain 1.94.0 rustc)"
+vp run b2r:verify --receipt /path/to/new-receipt.json
+```
+
+Omit `--receipt` to check without saving. The command uses a private scratch
+directory and refuses an existing destination, including a symlink. It checks
+the actual `kernel.bend` and `LAWS.bend.in` bytes, core attribution without
+reader fallback, uncached AnTT proofs, the named refutations and every expected
+answer across Bend C, the Rust projection and the generated Wasm. The receipt
+identifies that comparison module, **not** the separately linked Worker
+artifact. It is not signed and the executable supplied as `B2R_VERIFY` is
+trusted. CI runs the verifier's rejection tests without fetching a development
+compiler. This additional check does not replace the pinned release checks.
+
 ## Native consumers
 
 The translator emits `wasm/kernel.rs`. `exports.rs` exposes only scalar

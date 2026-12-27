@@ -91,6 +91,7 @@
     "build:assets": "vp run build:clients && bun scripts/build-assets.ts",
     "b2r:build": "node scripts/build-b2r.mjs --write",
     "b2r:check": "node scripts/build-b2r.mjs --check",
+    "b2r:verify": "node scripts/verify-b2r.mjs",
     "b2r:parity": "bun scripts/check-sheet-parity.ts",
     "b2r:prove": "node scripts/prove-b2r.mjs",
     "b2r:native": "node scripts/build-b2r.mjs --native",

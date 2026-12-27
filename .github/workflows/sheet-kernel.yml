@@ -39,7 +39,7 @@ jobs:
           SHEET_KERNEL_BASE: ${{ github.event.pull_request.base.sha || (github.ref_type == 'branch' && github.event.before) || '' }}
         run: |
           vp install --frozen-lockfile
-          node --test scripts/check-sheet-abi.test.mjs
+          node --test scripts/check-sheet-abi.test.mjs scripts/verify-b2r.test.mjs
           vp run b2r:check
       - name: Verify source laws and both negative controls
         run: vp run b2r:prove
