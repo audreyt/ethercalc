@@ -118,6 +118,29 @@ pub fn delimiter(quoted: bool, code: u8, next: u8) -> Option<u64> {
     }
 }
 
+/// Bytes taken by a [`delimiter`] event: two for an escaped quote or CRLF,
+/// otherwise one. This and the transitions below return `None` for other tags.
+pub fn consumed(event: u64) -> Option<u64> {
+    (event <= 5).then(|| kernel::consumed(event))
+}
+
+/// Whether the scanner is inside quotes after an event.
+pub fn quoted_after(quoted: bool, event: u64) -> Option<bool> {
+    (event <= 5).then(|| kernel::quoted_after(quoted.into(), event) == 1)
+}
+
+/// Columns in the current record after an event; a new record starts with one.
+/// Also returns `None` when the count has no successor in `u64`.
+pub fn columns_after(columns: u64, event: u64) -> Option<u64> {
+    (event <= 5 && columns < u64::MAX).then(|| kernel::columns_after(columns, event))
+}
+
+/// Bytes charged to the current field after an event; a new field starts at zero.
+/// Also returns `None` when the size has no successor in `u64`.
+pub fn field_after(size: u64, event: u64) -> Option<u64> {
+    (event <= 5 && size < u64::MAX).then(|| kernel::field_after(size, event))
+}
+
 /// Whether nonempty input still needs a final record. A quoted newline is data.
 /// The last byte is ignored for empty input.
 #[must_use]

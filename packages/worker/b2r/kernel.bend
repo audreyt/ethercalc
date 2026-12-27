@@ -56,6 +56,23 @@ def delimiter(+quoted: Nat, +code: Nat, +next: Nat) -> Nat:
         choose(Nat.is_eq(next, 10n), 5n, 4n),
         choose(Nat.is_eq(code, 10n), 4n, 3n))))
 
+# One event then moves the scanner. An escaped quote and CRLF take both of
+# their bytes; every other event takes only the byte that was classified.
+def consumed(+event: Nat) -> Nat:
+  choose(Bool.or(Nat.is_eq(event, 2n), Nat.is_eq(event, 5n)), 2n, 1n)
+
+def quotedAfter(+quoted: Nat, event: Nat) -> Nat:
+  choose(Nat.is_eq(event, 1n), Nat.sub(1n, quoted), quoted)
+
+# Columns in the current record. A new record starts with one.
+def columnsAfter(+columns: Nat, +event: Nat) -> Nat:
+  choose(Nat.is_eq(event, 3n), Nat.add(columns, 1n),
+    choose(Nat.is_gt(event, 3n), 1n, columns))
+
+# Bytes charged to the current field. An escaped quote is one byte of data.
+def fieldAfter(size: Nat, event: Nat) -> Nat:
+  choose(Nat.is_le(event, 2n), Nat.add(size, 1n), 0n)
+
 def finalRow(size: Nat, quoted: Nat, +last: Nat) -> Bool:
   Bool.and(Nat.is_gt(size, 0n),
     Bool.or(Nat.is_eq(quoted, 1n),

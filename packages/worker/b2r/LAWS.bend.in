@@ -267,3 +267,48 @@ law workbook_merge_excess_named:
   for hc: {Nat.is_le(cells, cellCap) == True{} : Bool}
   for hm: {Nat.is_gt(merged, cellCap) == True{} : Bool}
   {K.workbookRefusal(cells, merged, text, grid, cellCap, textCap, gridCap) == 2n : Nat}
+
+# Text transitions, composed with the classifier for every byte and lookahead.
+# The host passes zero past the end, so the scanner cannot step over it.
+law text_end_consumes_one:
+  for +quoted: Nat
+  for +code: Nat
+  {K.consumed(K.delimiter(quoted, code, 0n)) == 1n : Nat}
+
+law text_only_quotes_change_state:
+  for +quoted: Nat
+  for +code: Nat
+  for +next: Nat
+  for h: {Nat.is_eq(code, 34n) == False{} : Bool}
+  {K.quotedAfter(quoted, K.delimiter(quoted, code, next)) == quoted : Nat}
+
+# Quoted separators and line endings cannot widen or end the record.
+law text_quoted_keeps_columns:
+  for +columns: Nat
+  for +code: Nat
+  for +next: Nat
+  {K.columnsAfter(columns, K.delimiter(1n, code, next)) == columns : Nat}
+
+# Nor can they escape the field budget. An escaped pair is charged once.
+law text_quoted_charges_one:
+  for +size: Nat
+  for +code: Nat
+  for +next: Nat
+  {K.fieldAfter(size, K.delimiter(1n, code, next)) == Nat.add(size, 1n) : Nat}
+
+# The scanner samples two successive counts per event. Their difference
+# decides whether to carry the count; the remainder is the increment.
+# This justifies using those two samples for every count, not just 0..2.
+law text_columns_table_exact:
+  for +n: Nat
+  for +e: Nat
+  {K.columnsAfter(n, e) == Nat.add(
+    Nat.mul(n, Nat.sub(K.columnsAfter(2n, e), K.columnsAfter(1n, e))),
+    Nat.sub(K.columnsAfter(1n, e), Nat.sub(K.columnsAfter(2n, e), K.columnsAfter(1n, e)))) : Nat}
+
+law text_field_table_exact:
+  for +n: Nat
+  for +e: Nat
+  {K.fieldAfter(n, e) == Nat.add(
+    Nat.mul(n, Nat.sub(K.fieldAfter(1n, e), K.fieldAfter(0n, e))),
+    K.fieldAfter(0n, e)) : Nat}

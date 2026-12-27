@@ -45,6 +45,12 @@ export const requiredLaws = [
   'repeated_blank_rows_not_free',
   'workbook_accepts_exactly',
   'workbook_merge_excess_named',
+  'text_end_consumes_one',
+  'text_only_quotes_change_state',
+  'text_quoted_keeps_columns',
+  'text_quoted_charges_one',
+  'text_columns_table_exact',
+  'text_field_table_exact',
 ];
 
 // The first refuted law is the target given to b2r. We require the others too.

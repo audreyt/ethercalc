@@ -24,6 +24,10 @@ export!(charge(spent, work, cap));
 export!(high_water(previous, size));
 export!(batch_end(start, total, limit));
 export!(delimiter(quoted, code, next));
+export!(consumed(event));
+export!(quoted_after(quoted, event));
+export!(columns_after(columns, event));
+export!(field_after(size, event));
 export!(final_row(size, quoted, last));
 export!(repeated(spent, rows, cols));
 

@@ -145,6 +145,35 @@ fn import_events_only_for_special_bytes() {
 }
 
 #[test]
+fn import_events_move_the_scanner() {
+    for (event, bytes, toggles, columns, field) in [
+        (0, 1, false, 7, 10), // quoted content
+        (1, 1, true, 7, 10),  // opening or closing quote
+        (2, 2, false, 7, 10), // escaped quote
+        (3, 1, false, 8, 0),  // field
+        (4, 1, false, 1, 0),  // LF or bare CR
+        (5, 2, false, 1, 0),  // CRLF
+    ] {
+        assert_eq!(sheet::consumed(event), Some(bytes));
+        assert_eq!(sheet::quoted_after(false, event), Some(toggles));
+        assert_eq!(sheet::quoted_after(true, event), Some(!toggles));
+        assert_eq!(sheet::columns_after(7, event), Some(columns));
+        assert_eq!(sheet::field_after(9, event), Some(field));
+    }
+    for event in [6, u64::MAX] {
+        assert_eq!(sheet::consumed(event), None);
+        assert_eq!(sheet::quoted_after(true, event), None);
+        assert_eq!(sheet::columns_after(1, event), None);
+        assert_eq!(sheet::field_after(0, event), None);
+    }
+    let max = u64::MAX;
+    assert_eq!(sheet::columns_after(max - 1, 3), Some(max));
+    assert_eq!(sheet::columns_after(max, 3), None);
+    assert_eq!(sheet::field_after(max - 1, 0), Some(max));
+    assert_eq!(sheet::field_after(max, 0), None);
+}
+
+#[test]
 fn final_row_counts_quoted_newlines_but_not_empty_input() {
     assert!(sheet::final_row(2, true, b'\n'));
     assert!(!sheet::final_row(2, false, b'\n'));

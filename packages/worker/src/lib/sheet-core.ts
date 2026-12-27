@@ -23,6 +23,33 @@ function saturated(n: number, cap: number): number {
   const refused = integer(cap, 0, 0xffff_fffe) + 1;
   return integer(Math.min(n, refused), 0, refused);
 }
+const count = (n: number): number => integer(n, 0, 0xffff_ffff);
+const textEvent = (n: number): number => integer(n, 0, 5);
+
+/** The next count carries over or restarts from zero, then may grow by one. */
+export interface CountStep {
+  readonly carries: boolean;
+  readonly grows: boolean;
+}
+
+/** What one delimiter event does to the text scanner. */
+export interface TextStep {
+  readonly consumed: number;
+  readonly fromUnquoted: boolean;
+  readonly fromQuoted: boolean;
+  readonly columns: CountStep;
+  readonly field: CountStep;
+}
+
+// AnTT proves that these two samples reconstruct every count for both rules
+// (text_columns_table_exact and text_field_table_exact). Check at runtime
+// that each coefficient is a bit before the scanner relies on it.
+function countStep(after: (count: number) => number, from: number): CountStep {
+  const first = after(from);
+  const carried = integer(after(from + 1) - first, 0, 1);
+  const grown = integer(first - carried * from, 0, 1);
+  return { carries: carried === 1, grows: grown === 1 };
+}
 
 /** The only Worker view of the scalar ABI. No memory or storage operations. */
 export const core = {
@@ -117,8 +144,38 @@ export const core = {
     return wasm.delimiter(Number(quoted), text.charCodeAt(at), text.charCodeAt(at + 1) || 0);
   },
 
+  // Transitions for one delimiter event. Each result must be a possible
+  // successor of the original value, or the scan and its budgets stop.
+  consumed(event: number): number {
+    return integer(wasm.consumed(textEvent(event)), 1, 2);
+  },
+
+  quotedAfter(quoted: boolean, event: number): boolean {
+    return integer(wasm.quoted_after(Number(quoted), textEvent(event)), 0, 1) === 1;
+  },
+
+  columnsAfter(columns: number, event: number): number {
+    return integer(wasm.columns_after(count(columns), textEvent(event)), 1, columns + 1);
+  },
+
+  fieldAfter(size: number, event: number): number {
+    return integer(wasm.field_after(count(size), textEvent(event)), 0, size + 1);
+  },
+
+  // All of the above, indexed by event. Reading them once per import keeps
+  // the scan at one kernel call per delimiter.
+  textSteps(): readonly TextStep[] {
+    return [0, 1, 2, 3, 4, 5].map((event) => ({
+      consumed: core.consumed(event),
+      fromUnquoted: core.quotedAfter(false, event),
+      fromQuoted: core.quotedAfter(true, event),
+      columns: countStep((columns) => core.columnsAfter(columns, event), 1),
+      field: countStep((size) => core.fieldAfter(size, event), 0),
+    }));
+  },
+
   finalRow(bytes: Uint8Array, quoted: boolean): boolean {
-    const event = wasm.final_row(integer(bytes.length, 0, 0xffff_ffff), Number(quoted), bytes.at(-1) ?? 0);
+    const event = wasm.final_row(count(bytes.length), Number(quoted), bytes.at(-1) ?? 0);
     return integer(event, 0, 1) === 1;
   },
 };

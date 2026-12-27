@@ -59,6 +59,16 @@ export function checkSheet(core, reference) {
       expect('finalRow', [2, quoted, ch], Boolean(quoted || (ch !== 10 && ch !== 13)));
     }
   }
+  // Event, bytes taken, quote toggled, columns after 7, field bytes after 9.
+  for (const [event, bytes, toggled, columns, field] of [
+    [0, 1, 0, 7, 10], [1, 1, 1, 7, 10], [2, 2, 0, 7, 10], [3, 1, 0, 8, 0], [4, 1, 0, 1, 0], [5, 2, 0, 1, 0],
+  ]) {
+    expect('consumed', [event], bytes);
+    expect('quotedAfter', [0, event], toggled);
+    expect('quotedAfter', [1, event], 1 - toggled);
+    expect('columnsAfter', [7, event], columns);
+    expect('fieldAfter', [9, event], field);
+  }
   expect('finalRow', [0, 0, 0], false);
   for (const size of [99999, 100000, 100001]) {
     expect('gridFits', [size, 2, 1048576, 702, 200000], size <= 100000);

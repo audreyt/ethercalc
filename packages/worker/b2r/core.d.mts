@@ -12,6 +12,10 @@ export declare const core: {
   readonly high_water: (previous: number, size: number) => number;
   readonly fits: (previous: number, proposed: number, cap: number) => number;
   readonly delimiter: (quoted: number, code: number, next: number) => number;
+  readonly consumed: (event: number) => number;
+  readonly quoted_after: (quoted: number, event: number) => number;
+  readonly columns_after: (columns: number, event: number) => number;
+  readonly field_after: (size: number, event: number) => number;
   readonly final_row: (size: number, quoted: number, last: number) => number;
   readonly grid_fits: (rows: number, cols: number, rowCap: number, colCap: number, areaCap: number) => number;
   readonly repeated: (spent: number, rows: number, cols: number) => number;
