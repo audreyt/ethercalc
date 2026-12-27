@@ -18,7 +18,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "socialcalc": "^3.1.0"
+    "socialcalc": "3.3.3"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.18.0",

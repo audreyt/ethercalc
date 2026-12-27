@@ -25,7 +25,7 @@ describe('workbook iframe cleanup', () => {
 });
 
 describe('patchSocialCalcRuntime', () => {
-  test('3.1.0: applies the guarded runtime transform', () => {
+  test('3.3: applies the guarded runtime transform', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
       'utf8',
@@ -60,6 +60,12 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).toContain("s.replace(/\\r\\n?|[\\n\\u2028\\u2029]/g, '\\\\n')");
     expect(patched).toContain('SocialCalc.ExecAtSaveLineStart(boundaryregex, str)');
     expect(patched).not.toContain('boundaryregex.exec(str)');
+    expect(patched).not.toContain('lastregex.exec(str)');
+    expect(patched).toContain('SocialCalc.ExecAtSaveLineStart(lastregex, str)');
+    expect(patched).toContain('SC.SpillMutationCells = function');
+    expect(patched).toContain('SC.Pivot.ChargeSource = function');
+    expect(patched).toContain('FormulaMut.SpendArraySteps = function');
+    expect(patched).not.toContain('new RegExp(pattern, flags)');
     expect(patched).not.toContain('coordToCol');
     expect(patched).not.toContain('coordToRow');
     expect(patched).toContain('stylestr = SocialCalc.SafeCellStyle(stylestr);');
@@ -95,7 +101,7 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).toContain('Object.prototype.hasOwnProperty.call(typelookup, type1)');
   });
 
-  test('3.1.0: rejects a changed render path', () => {
+  test('3.3: rejects a changed render path', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
       'utf8',
@@ -104,7 +110,7 @@ describe('patchSocialCalcRuntime', () => {
     expect(() => patchSocialCalcRuntime(changed)).toThrow(/number format literal/);
   });
 
-  test('3.1.0: rejects a changed hidden column scan', () => {
+  test('3.3: rejects a changed hidden column scan', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
       'utf8',

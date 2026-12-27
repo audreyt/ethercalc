@@ -1,3 +1,8 @@
+# 2026.12.27.0
+
+- Use dynamic arrays, pivot tables and data validation in the browser and on the server with SocialCalc 3.3.3.
+- Read the [storage upgrade guide](docs/migration/SOCIALCALC_33.md) before switching writers. A 3.1 writer can lose data after a 3.3 save.
+
 # 2026.11.24.1
 
 - Hardened spreadsheet imports, exports, formula processing, and session handling.

@@ -353,6 +353,24 @@ describe('RoomDO (integration via DO namespace)', () => {
     expect(((await cellResAfterViewOnly.json()) as { datavalue?: number } | null)?.datavalue).toBe(999);
   });
 
+  it('discards partial edits when the data-validation budget runs out', async () => {
+    const { stub } = getStub('validation-budget');
+    const command = (body: string) => stub.fetch('https://do/_do/commands', { method: 'POST', body });
+    const snapshot = async () => (await stub.fetch('https://do/_do/snapshot')).text();
+    const rule = JSON.stringify({
+      kind: 'list', sourceRange: 'B1:B1000', mode: 'reject', allowBlank: false,
+    }).replaceAll(':', '\\c');
+    expect((await command(`set B1 value n 1\nset A1:A1100 validation ${rule}`)).status).toBe(202);
+    const before = await snapshot();
+    expect(before).toContain(':validation:');
+    expect((await command('set C1 text t partial\nset A1:A1100 value n 1')).status).toBe(413);
+    expect(await snapshot()).toBe(before);
+    expect((await command('set A1 value n 1')).status).toBe(202);
+    const after = await snapshot();
+    expect(after).toContain('cell:A1:v:1:validation:');
+    expect(after).not.toContain('partial');
+  });
+
   it('legacy oversized sheet (>200k cells) loads, allows non-growing edits, and rejects area-expanding edits', async () => {
     const { stub } = getStub('oversized-legacy-room');
 

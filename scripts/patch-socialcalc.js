@@ -1,3 +1,7 @@
+import { patchText } from './socialcalc-text.js';
+import { patchRecords } from './socialcalc-records.js';
+import { patchArrays } from './socialcalc-arrays.js';
+
 function replaceOnce(source, original, replacement, label) {
   const first = source.indexOf(original);
   if (first < 0 || source.indexOf(original, first + original.length) >= 0) {
@@ -228,13 +232,15 @@ export function patchSocialCalc(source) {
       'saved cell value type',
     );
   }
-  for (const [start, end] of [
-    ["} else if (attrib == 'text') {", "} else if (attrib == 'formula') {"],
-    ["} else if (attrib == 'constant') {", "} else if (attrib == 'empty') {"],
+  // 3.3 also branches on 'text' to validate a proposed value. Only the
+  // assignment branch parses the value type into pos, not dvPos.
+  for (const [attrib, end] of [
+    ['text', "} else if (attrib == 'formula') {"],
+    ['constant', "} else if (attrib == 'empty') {"],
   ]) {
     result = replaceInSection(
       result,
-      start,
+      `} else if (attrib == '${attrib}') {\n                pos = rest.indexOf(' ');`,
       end,
       '                cell.valuetype = rest.substring(0, pos);',
       '                cell.valuetype = SocialCalc.SafeValueType(rest.substring(0, pos));',
@@ -533,6 +539,32 @@ export function patchSocialCalc(source) {
     6,
     'save part boundary',
   );
+  if (result.includes('WorkbookRoot.DecodeWorkbookSave = function')) {
+    result = replaceInSection(
+      result,
+      'WorkbookRoot.DecodeWorkbookSave = function',
+      'WorkbookRoot.LoadWorkbookSave = function',
+      '    const boundary = mpmatch[1];',
+      "    const boundary = mpmatch[1].replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');",
+      'workbook boundary',
+    );
+    for (const [variable, count] of [['boundaryregex', 3], ['lastregex', 1]]) {
+      result = replaceEvery(
+        result,
+        `${variable}.exec(str)`,
+        `SocialCalc.ExecAtSaveLineStart(${variable}, str)`,
+        count,
+        'workbook part boundary',
+      );
+    }
+  }
+  // Both parts of the upstream pivot fix are required: full saves and range copies.
+  const pivotAnchor = '(cell.pivotrows && cell.datatype == null)';
+  if (result.includes('SC.Pivot.RefreshPivot = function') &&
+      (!result.includes(`cell.datatype == 't' || ${pivotAnchor}`) ||
+       !result.includes(`cell.spillowner || cell.pivotowner || ${pivotAnchor}`))) {
+    throw new Error('SocialCalc pivot anchor serialization changed');
+  }
   // Bound FormatNumber.format_definitions cache size.
   result = replaceOnce(
     result,
@@ -552,14 +584,20 @@ export function patchSocialCalc(source) {
 `,
     'number format cache limit',
   );
-  // Leave untokenizable formulas untouched in coordinate rewriters.
+  // 3.3 delegates the three rewriters to a Bend kernel. Stop on an error
+  // token before conversion to the kernel list, not in the printer.
+  const kernelRewrite = result.includes('const FormulaRefKernel = (function () {');
+  const parse = kernelRewrite
+    ? '    const parseinfo = SocialCalc.Formula.ParseFormulaIntoTokens(formula);\n'
+    : '    const parseinfo = scf.ParseFormulaIntoTokens(formula);\n';
   for (const name of ['OffsetFormulaCoords', 'AdjustFormulaCoords', 'ReplaceFormulaCoords']) {
     result = replaceInSection(
       result,
       `FormulaRefRoot.${name} = function`,
-      '    return updatedformula;',
-      '    const parseinfo = scf.ParseFormulaIntoTokens(formula);\n',
-      '    const parseinfo = scf.ParseFormulaIntoTokens(formula);\n    if (parseinfo.some((token) => token.type === tokentype.error)) return formula;\n',
+      kernelRewrite ? ' = toKernelList(' : '    return updatedformula;',
+      parse,
+      parse + (kernelRewrite ? '    const tokentype = SocialCalc.Formula.TokenType;\n' : '') +
+        '    if (parseinfo.some((token) => token.type === tokentype.error)) return formula;\n',
       'formula coordinate rewrite',
     );
   }
@@ -1000,5 +1038,33 @@ export function patchSocialCalc(source) {
 `,
     'lookup finite offset',
   );
+  if (kernelRewrite) {
+    const guards = { replaceOnce, replaceInSection, replaceEvery };
+    result = patchText(result, guards);
+    result = patchRecords(result, guards);
+    result = patchArrays(result, guards);
+    // RecalcCheckCell already clears stale errors before dependency ordering.
+    // A successful evaluation must not erase a cycle found during that pass.
+    result = replaceInSection(
+      result,
+      'SC.RecalcTimerRoutine = function',
+      'SC.RecalcCheckCell = function',
+      '      if (eresult.error) cell.errors = eresult.error;\n      else delete cell.errors;',
+      '      if (eresult.error) cell.errors = eresult.error;',
+      'dependency ordering errors',
+    );
+    result = replaceInSection(
+      result,
+      'SC.CondFmtValueCounts = function',
+      'SC.CondFmtCompare = function',
+      '      var parsed = SocialCalc.ParseRange(range);',
+      `      var parsed = SocialCalc.RecordRange(range);
+      if (!parsed) return new Map();
+      var area = (parsed.cr2.row - parsed.cr1.row + 1) * (parsed.cr2.col - parsed.cr1.col + 1);
+      if (area > 200000) return new Map();
+      if (SocialCalc.ChargeFormatCells) SocialCalc.ChargeFormatCells(area);`,
+      'conditional format counts',
+    );
+  }
   return result;
 }

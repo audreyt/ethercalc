@@ -1,6 +1,11 @@
-import { ShimNode, withHtmlLimit } from './dom-shim';
+import { HtmlSizeError, ShimNode, withHtmlLimit } from './dom-shim';
 import { createSocialCalcFactory } from './socialcalc.bundled';
-import { installFormulaLimits } from './formula-limits';
+import {
+  installFormulaLimits,
+  FormatLimitError,
+  CommandWorkLimitError,
+  withSharedRecalcBudget,
+} from './formula-limits';
 
 export { HtmlSizeError } from './dom-shim';
 export { withSharedRecalcBudget } from './formula-limits';
@@ -227,9 +232,11 @@ export class HeadlessSpreadsheet {
 
   /**
    * Run a command batch and recalculate. Returns false when refused because of
-   * the formula text it rewrites/leaves (`MAX_SHEET_FORMULA_CHARS`) or the cell
-   * text it serializes (`MAX_BATCH_SERIALIZED_CHARS`); callers that persist the
-   * sheet must discard it rather than saving partial changes.
+   * the formula text it rewrites/leaves (`MAX_SHEET_FORMULA_CHARS`), the cell
+   * text it serializes (`MAX_BATCH_SERIALIZED_CHARS`) or the work its
+   * validation, filter and pivot checks take (one recalculation's budget);
+   * callers that persist the sheet must discard it rather than saving partial
+   * changes.
    */
   executeCommand(cmdstr: string, saveundo = false): boolean {
     const trimmed = cmdstr.replace(/\n\n+/g, '\n');
@@ -242,28 +249,30 @@ export class HeadlessSpreadsheet {
     const restoreRewriters = this.#limitFormulaRewrites();
     const endBatch = this.#limitBatchText();
     let withinLimits: boolean;
-    let aborted = false;
+    let completed: boolean;
     let failures = 0;
     let firstError = '';
     try {
-      while (!parse.EOF()) {
-        try {
-          this.#SC.ExecuteSheetCommand(sheet, parse, saveundo);
-        } catch (e) {
-          if (e instanceof FormulaTextLimitError) {
-            aborted = true;
-            break;
+      completed = withSharedRecalcBudget(this.#SC, () => {
+        while (!parse.EOF()) {
+          try {
+            this.#SC.ExecuteSheetCommand(sheet, parse, saveundo);
+          } catch (e) {
+            if (e instanceof FormulaTextLimitError || e instanceof CommandWorkLimitError) {
+              return false;
+            }
+            if (failures === 0) firstError = errorExcerpt(e);
+            failures += 1;
           }
-          if (failures === 0) firstError = errorExcerpt(e);
-          failures += 1;
+          parse.NextLine();
         }
-        parse.NextLine();
-      }
+        return true;
+      });
     } finally {
       restoreRewriters();
       withinLimits = endBatch();
     }
-    if (aborted) return false;
+    if (!completed) return false;
     if (failures > 1) firstError += ` (first of ${failures} failed lines)`;
     if (failures > 0) console.error('Error in ExecuteSheetCommand:', firstError);
     if (this.#formulaChars() > formulaLimit) return false;
@@ -300,7 +309,14 @@ export class HeadlessSpreadsheet {
    * with `HtmlSizeError` once the markup passes that many characters.
    */
   createSheetHTML(limit = Number.POSITIVE_INFINITY): string {
-    return withHtmlLimit(limit, () => this.#ss.CreateSheetHTML());
+    try {
+      return withSharedRecalcBudget(this.#SC, () =>
+        withHtmlLimit(limit, () => this.#ss.CreateSheetHTML()),
+      );
+    } catch (error) {
+      if (error instanceof FormatLimitError) throw new HtmlSizeError();
+      throw error;
+    }
   }
   exportCSV(): string { return this.#SC.ConvertSaveToOtherFormat(this.#ss.CreateSheetSave(), 'csv'); }
   exportCells(): Record<string, unknown> { return this.#ss.sheet.cells; }
