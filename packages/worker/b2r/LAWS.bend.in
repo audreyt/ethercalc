@@ -61,6 +61,13 @@ law tiled_sym:
   for +c: Nat
   for +d: Nat
   {K.tiled(a, b, c, d) == K.tiled(c, d, a, b) : Nat}
+# Covering both is not enough: charging one more would still cover them.
+law tiled_exact:
+  for +a: Nat
+  for +b: Nat
+  for +c: Nat
+  for +d: Nat
+  {K.tiled(a, b, c, d) == Nat.max(K.span(a, b), K.span(c, d)) : Nat}
 
 # Round-tripping the integer is insufficient: both bytes must spell letters.
 law column_ge_base:
@@ -195,6 +202,47 @@ law paste_charge_excess_refused:
   for +remaining: Nat
   for h: {Nat.is_gt(Nat.mul(rows, cols), remaining) == True{} : Bool}
   {K.pasteCharge(rows, cols, remaining) == 0n : Nat}
+
+# An admitted paste costs the product of the two axis maxima, no more or less.
+# The premise stays on one line: b2r 0.5 cannot read a broken one in its core.
+law paste_cost_exact:
+  for +r1: Nat
+  for +r2: Nat
+  for +fromR1: Nat
+  for +fromR2: Nat
+  for +c1: Nat
+  for +c2: Nat
+  for +fromC1: Nat
+  for +fromC2: Nat
+  for +remaining: Nat
+  for h: {Nat.is_le(Nat.mul(Nat.max(K.span(r1, r2), K.span(fromR1, fromR2)), Nat.max(K.span(c1, c2), K.span(fromC1, fromC2))), remaining) == True{} : Bool}
+  {K.pasteCharge(K.tiled(r1, r2, fromR1, fromR2), K.tiled(c1, c2, fromC1, fromC2), remaining) == Nat.mul(
+    Nat.max(K.span(r1, r2), K.span(fromR1, fromR2)),
+    Nat.max(K.span(c1, c2), K.span(fromC1, fromC2))) : Nat}
+
+# A row of n cells pasted over a column of n cells writes all n by n.
+# Either range may have been selected backwards.
+law paste_row_over_column_square:
+  for +n: Nat
+  for +r1: Nat
+  for +r2: Nat
+  for +col: Nat
+  for +fromRow: Nat
+  for +fromC1: Nat
+  for +fromC2: Nat
+  for +remaining: Nat
+  for hr: {K.span(r1, r2) == n : Nat}
+  for hc: {K.span(fromC1, fromC2) == n : Nat}
+  for h: {Nat.is_le(Nat.mul(n, n), remaining) == True{} : Bool}
+  {K.pasteCharge(K.tiled(r1, r2, fromRow, fromRow), K.tiled(col, col, fromC1, fromC2), remaining) == Nat.mul(n, n) : Nat}
+
+# It runs forward from the first corner, not the smaller one: a destination
+# selected backwards from last + k to last ends k past where it started.
+law paste_reversed_from_first_corner:
+  for +last: Nat
+  for +k: Nat
+  for +from: Nat
+  {K.pasteEnd(Nat.add(last, k), K.tiled(Nat.add(last, k), last, from, from)) == Nat.add(Nat.add(last, k), k) : Nat}
 
 # Within budget the total grows by exactly the work. Two charges in a row
 # equal one charge of their sum, from any starting total, so splitting a

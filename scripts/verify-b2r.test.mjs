@@ -9,6 +9,7 @@ import {
 } from './verify-b2r.mjs';
 
 import { mutate, mutations, requiredLaws } from './b2r-obligations.mjs';
+import { checkSequences } from './check-b2r-sequences.mjs';
 
 const source = new URL('../packages/worker/b2r/', import.meta.url);
 const kernel = readFileSync(new URL('kernel.bend', source), 'utf8');
@@ -98,6 +99,50 @@ test('refuses missing, renamed and duplicate source laws', () => {
   assert.throws(() => sourceLaws(`${laws}\nlaw span_same:\n`), /Duplicate source law/);
 });
 
+test('a sequence proof is bound to the imported shipping kernel, not just the two entry points', () => {
+  const model = readFileSync(new URL('sequences.bend', source), 'utf8');
+  const goals = readFileSync(new URL('Sequences.bend.in', source), 'utf8');
+  const inputs = { 'sequences.bend': model, 'LAWS.bend': goals, 'kernel.bend': kernel };
+  const receipt = fixture(goals);
+  receipt.translation.sourceInputs.kernel = { path: 'sequences.bend', sha256: sha256(model) };
+  receipt.translation.bendInputs = { 'sequences.bend': sha256(model), 'LAWS.bend': sha256(goals),
+    'kernel.bend': sha256(kernel) };
+  const readBack = receipt.readBack;
+  readBack.checkedBy = Object.fromEntries(Object.keys(readBack.checkedBy).map(name => [`kernel_${name}`, 'core']));
+  checkSequences(receipt, inputs);
+  const other = { ...inputs, 'kernel.bend': mutate(kernel, mutations[0]) };
+  assert.throws(() => checkSequences(receipt, other), /Wrong sequence inputs/);
+  readBack.checkedBy.kernel_repeated = 'reader';
+  assert.throws(() => checkSequences(receipt, inputs), /Read-back of kernel_repeated/);
+});
+
+test('controls both sides of the paste cost, its refusal and blank ODS rows', () => {
+  assert.deepEqual(mutations.map(({ name }) => name), [
+    'undersized paste', 'undercounted rectangle', 'overcharged paste',
+    'undercharged excess paste', 'refused paste at the exact budget', 'free blank ODS rows',
+  ]);
+  for (const { name, refutes } of mutations) {
+    assert.deepEqual(refutes.filter((law) => !requiredLaws.includes(law)), [], name);
+  }
+});
+
+test('refuses a proof merely not found in place of any expected refutation', () => {
+  for (const [i, { name, refutes }] of mutations.entries()) {
+    for (const law of refutes) {
+      const moved = fixture();
+      const result = moved.mutations.results[i];
+      result.notFound = result.refuted.filter((row) => row.name === law)
+        .map((row) => ({ ...row, status: 'not found' }));
+      result.refuted = result.refuted.filter((row) => row.name !== law);
+      assert.throws(() => checkReceipt(moved, kernel, laws), new RegExp(`${name}: wrong refutations`));
+
+      const relabeled = fixture();
+      relabeled.mutations.results[i].refuted.find((row) => row.name === law).status = 'not found';
+      assert.throws(() => checkReceipt(relabeled, kernel, laws), new RegExp(`${name}: ${law}`));
+    }
+  }
+});
+
 test('refuses a receipt with any section missing', () => {
   for (const key of Object.keys(fixture()).filter((name) => name !== 'version')) {
     const receipt = fixture();
@@ -132,12 +177,15 @@ for (const [violation, change, reason] of [
   ['a client proof standing in', (r) => { r.coverage[0].proof = { file: 'x.antt' }; }, /span_same/],
   ['no requested mutations', (r) => { r.mutations = null; }, /null/],
   ['another mutation plan', (r) => { r.mutations.planSha256 = sha256(''); }, /another mutation plan/],
-  ['a missing mutation', (r) => { r.mutations.results.pop(); }, /undercounted rectangle/],
+  ['a missing mutation', (r) => { r.mutations.results.pop(); }, /free blank ODS rows/],
   ['a different changed kernel', (r) => { r.mutations.results[0].kernelSha256 = sha256(kernel); }, /changed kernel/],
   ['a mutation without a changed spec', (r) => {
     r.mutations.results[0].specSha256 = r.translation.files['specs/Lib.antt'];
   }, /unchanged spec/],
-  ['one named law not refuted', (r) => { r.mutations.results[0].refuted.pop(); }, /tiled_covers_second/],
+  ['one named law not refuted', (r) => { r.mutations.results[0].refuted.splice(1, 1); }, /tiled_covers_second/],
+  ['another law not found', (r) => { r.mutations.results[2].notFound = [{ name: 'span_same' }]; }, /notFound/],
+  ['another law rejected', (r) => { r.mutations.results[2].rejected = [{ name: 'span_same' }]; }, /rejected/],
+  ['another law blocked', (r) => { r.mutations.results[2].blocked = [{ name: 'span_same' }]; }, /blocked/],
   ['a refutation without a counterexample', (r) => {
     r.mutations.results[1].refuted[0].detail = 'proof not found';
   }, /no counterexample/],
@@ -168,7 +216,7 @@ assert.deepEqual(args, ['verify', 'kernel.bend', '--laws', 'LAWS.bend', '--proof
   '--require-core', '--compare', 'native,wasm,rust', '--cases', 'cases.json',
   '--mutations', 'mutants', '--receipt', 'receipt.json']);
 assert.equal(JSON.parse(readFileSync('cases.json')).length, 776);
-assert.equal(JSON.parse(readFileSync('mutants/mutations.json')).mutations.length, 2);
+assert.equal(JSON.parse(readFileSync('mutants/mutations.json')).mutations.length, 6);
 if (process.env.BEHAVIOR !== 'silent') copyFileSync(process.env.RECEIPT, 'receipt.json');
 if (process.env.BEHAVIOR === 'fail') process.exitCode = 1;
 `;

@@ -112,17 +112,15 @@ export function sourceLaws(laws) {
 
 const digest = /^[0-9a-f]{64}$/;
 
-/** Throw unless a receipt establishes every requested check for these exact inputs. */
-export function checkReceipt(receipt, kernel, laws) {
-  const names = sourceLaws(laws);
-  const functions = [...kernel.matchAll(/^def (\w+)\(/gm)].map((match) => match[1]);
+/** Shared proof checks for both the scalar module and the list models. */
+export function checkProof(receipt, kernel, laws, names, functions) {
   assert.equal(receipt.format, 'b2r-assurance-v1');
   assert.equal(receipt.status, 'passed');
   assert.match(receipt.locks.bend, digest);
   assert.match(receipt.locks.antt, digest);
   assert.match(receipt.version, /^0\.5\./, 'Expected a b2r 0.5 receipt');
 
-  const { translation, readBack, antt, coverage, comparison, wasm } = receipt;
+  const { translation, readBack, antt, coverage } = receipt;
   assert.equal(translation.status, 'matches-fresh-translation');
   assert.equal(translation.sourceInputs.kernel.sha256, sha256(kernel), 'Receipt is for another kernel');
   assert.equal(translation.sourceInputs.laws.sha256, sha256(laws), 'Receipt is for other laws');
@@ -157,6 +155,14 @@ export function checkReceipt(receipt, kernel, laws) {
     assert.equal(coverage[i].readBack, 'core', law.name);
     assert.equal(coverage[i].proof, 'generated', law.name);
   }
+}
+
+/** Throw unless a receipt establishes every requested check for these exact inputs. */
+export function checkReceipt(receipt, kernel, laws) {
+  const names = sourceLaws(laws);
+  const functions = [...kernel.matchAll(/^def (\w+)\(/gm)].map((match) => match[1]);
+  checkProof(receipt, kernel, laws, names, functions);
+  const { translation, comparison, wasm } = receipt;
 
   // Each wrong rule must be the one we asked for, and fail by counterexample.
   assert.equal(receipt.mutations.planSha256, sha256(planJson), 'Receipt is for another mutation plan');
@@ -169,6 +175,10 @@ export function checkReceipt(receipt, kernel, laws) {
     assert.notEqual(result.specSha256, translation.files['specs/Lib.antt'], `${mutation.name}: unchanged spec`);
     assert.deepEqual(result.refuted.map(({ name }) => name).sort(), mutation.refutes.toSorted(),
       `${mutation.name}: wrong refutations`);
+    // b2r omits these when empty. A law it could not decide is not a refutation.
+    for (const gap of ['rejected', 'notFound', 'blocked']) {
+      assert.equal(result[gap], undefined, `${mutation.name}: ${gap}`);
+    }
     for (const name of mutation.refutes) {
       const law = result.refuted.find((row) => row.name === name);
       assert.equal(law?.status, 'refuted', `${mutation.name}: ${name}`);
@@ -211,7 +221,7 @@ function main() {
     writeFileSync(join(work, 'cases.json'), casesJson);
     mkdirSync(join(work, 'mutants'));
     writeFileSync(join(work, 'mutants/mutations.json'), planJson);
-    const command = process.env.B2R_VERIFY || 'b2r';
+    const command = process.env.B2R_VERIFY || process.env.B2R || 'b2r';
     const result = spawnSync(command, [
       'verify', 'kernel.bend', '--laws', 'LAWS.bend', '--proof', 'antt', '--require-core',
       '--compare', 'native,wasm,rust', '--cases', 'cases.json', '--mutations', 'mutants',

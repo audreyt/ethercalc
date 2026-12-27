@@ -29,7 +29,7 @@ function prove(dir, kernel, expectedFailures) {
   if (!expectedFailures.length) {
     assert.equal(report.source.checkedLaws, true);
   } else {
-    // b2r 0.3 cannot certify all law statements on a refutation. Match
+    // A refutation leaves checkedLaws false. Match
     // every byte against the source-checked positive run instead.
     const artifact = (run, part) => readFileSync(join(work, run, part, 'Lib.antt'));
     assert.deepEqual(artifact(dir, 'proofs'), artifact('actual', 'proofs'));

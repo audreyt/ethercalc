@@ -14,6 +14,7 @@ export const requiredLaws = [
   'tiled_covers_first',
   'tiled_covers_second',
   'tiled_sym',
+  'tiled_exact',
   'column_ge_base',
   'letters_lo_ascii',
   'letters_hi_ascii_socialcalc',
@@ -37,6 +38,9 @@ export const requiredLaws = [
   'paste_charge_bounded',
   'paste_charge_exact_within_budget',
   'paste_charge_excess_refused',
+  'paste_cost_exact',
+  'paste_row_over_column_square',
+  'paste_reversed_from_first_corner',
   'charge_exact_within_budget',
   'charge_split',
   'charge_refusal_is_final',
@@ -53,19 +57,53 @@ export const requiredLaws = [
   'text_field_table_exact',
 ];
 
-// The first refuted law is the target given to b2r. We require the others too.
+// The first refuted law is the target given to b2r. We require the others too,
+// and every law not listed must still be proved.
 export const mutations = [
   {
     name: 'undersized paste',
     find: 'Nat.max(span(',
     replace: 'Nat.min(span(',
-    refutes: ['tiled_covers_first', 'tiled_covers_second'],
+    refutes: [
+      'tiled_covers_first', 'tiled_covers_second', 'tiled_exact',
+      'paste_cost_exact', 'paste_row_over_column_square', 'paste_reversed_from_first_corner',
+    ],
   },
   {
     name: 'undercounted rectangle',
     find: 'Nat.mul(span(r1, r2), span(c1, c2))',
     replace: 'Nat.sub(Nat.add(span(r1, r2), span(c1, c2)), 1n)',
     refutes: ['rectangle_exact'],
+  },
+  {
+    // Still covers both ranges, so only the exact laws can notice.
+    name: 'overcharged paste',
+    find: 'Nat.max(span(a, b), span(c, d))',
+    replace: 'Nat.add(1n, Nat.max(span(a, b), span(c, d)))',
+    refutes: [
+      'tiled_exact',
+      'paste_cost_exact', 'paste_row_over_column_square', 'paste_reversed_from_first_corner',
+    ],
+  },
+  {
+    // Charges whatever is left for a paste it should refuse. Keep the call to
+    // choose: b2r:prove requires the emitted proofs to stay the same.
+    name: 'undercharged excess paste',
+    find: 'def admit(+work: Nat, remaining: Nat) -> Nat:\n  choose(Nat.is_le(work, remaining), work, 0n)',
+    replace: 'def admit(+work: Nat, +remaining: Nat) -> Nat:\n  choose(Nat.is_le(work, remaining), work, remaining)',
+    refutes: ['paste_charge_excess_refused'],
+  },
+  {
+    name: 'refused paste at the exact budget',
+    find: 'Nat.is_le(work, remaining)',
+    replace: 'Nat.is_lt(work, remaining)',
+    refutes: ['paste_charge_exact_within_budget', 'paste_cost_exact', 'paste_row_over_column_square'],
+  },
+  {
+    name: 'free blank ODS rows',
+    find: 'Nat.mul(rows, Nat.max(1n, cols))',
+    replace: 'Nat.mul(rows, cols)',
+    refutes: ['repeated_blank_rows_not_free'],
   },
 ];
 
