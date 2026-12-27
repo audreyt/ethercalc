@@ -6,18 +6,32 @@ with the original SocialCalc daily development log (2007–2010) preserved
 verbatim at the bottom.
 
 EtherCalc bundles SocialCalc from the audreyt/socialcalc fork; see
-../socialcalc/Changes.txt for SocialCalc library release notes (v3.0.x–3.1.x).
+../socialcalc/Changes.txt for SocialCalc library release notes.
 
 
 ==============================================================================
 Unreleased
 ==============================================================================
 
+==============================================================================
+0.20261227.0 — 2026-12-27
+==============================================================================
+
+SocialCalc 3.3.3
+- The browser and headless engine now support dynamic arrays, pivots and
+  validation rules. REGEXMATCH, REGEXEXTRACT and REGEXREPLACE accept only
+  nonempty literal patterns with metacharacters escaped. Unsupported
+  patterns and capture references in replacements return #VALUE!.
+- Do not mix writers with 3.1 or return to an unguarded 3.1 writer. See
+  docs/migration/SOCIALCALC_33.md before upgrading a saved room.
+
 Reliability
 - Keep the saved sheet authoritative if validation fails after an edit.
 - Include the sheet kernel when packaging standalone workerd and Sandstorm,
   even after a Vite build.
 - Use pagehide for workbook iframe cleanup on browsers that block unload.
+- Check the Worker sheet kernel against its source, native implementation
+  and independent TypeScript rules before publishing.
 
 ==============================================================================
 0.20261124.1 — 2026-11-24

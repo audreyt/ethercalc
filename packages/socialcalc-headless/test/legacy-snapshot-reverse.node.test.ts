@@ -149,7 +149,7 @@ function hydrate(factory: Factory, snapshot: string): {
   };
 }
 
-describe('reverse snapshot compat: 3.1.0-written save → genuine SocialCalc 3.0.8', () => {
+describe('reverse snapshot compat: ordinary saves from the current engine → genuine SocialCalc 3.0.8', () => {
   let tmpDir = '';
   let factory308: Factory;
 
@@ -197,9 +197,9 @@ describe('reverse snapshot compat: 3.1.0-written save → genuine SocialCalc 3.0
     expect(typeof SC.EscapeUntrustedHtml).toBe('undefined');
   });
 
-  it('parses a 3.1.0 reserialised oracle save (edit/audit parts + optional tvf:undefined)', () => {
+  it('parses a reserialised oracle save (edit/audit parts + optional tvf:undefined)', () => {
     const rewritten = createSpreadsheet({ snapshot: LEGACY_ORACLE_SCSAVE }).createSpreadsheetSave();
-    // Sanity: 3.1.0 rewrite still carries the cell and the expanded envelope.
+    // The rewrite still carries the cell and the expanded envelope.
     expect(rewritten).toContain('part:edit');
     expect(rewritten).toContain('part:audit');
     expect(rewritten).toContain('cell:A1:t:oracle');
@@ -211,7 +211,7 @@ describe('reverse snapshot compat: 3.1.0-written save → genuine SocialCalc 3.0
     expect(loaded.csv).toBe('oracle\n');
   });
 
-  it('parses a realistic multi-cell 3.1.0 save with formulas', () => {
+  it('parses a realistic multi-cell save with legacy formulas', () => {
     const ss = createSpreadsheet();
     ss.executeCommand(
       [
@@ -224,13 +224,13 @@ describe('reverse snapshot compat: 3.1.0-written save → genuine SocialCalc 3.0
         'recalc',
       ].join('\n'),
     );
-    const save310 = ss.createSpreadsheetSave();
-    expect(save310).toContain('part:edit');
-    expect(save310).toContain('cell:B3:vtf:n:147:B1*B2');
+    const save = ss.createSpreadsheetSave();
+    expect(save).toContain('part:edit');
+    expect(save).toContain('cell:B3:vtf:n:147:B1*B2');
     // Realistic sheets must not emit the literal token "undefined".
-    expect(save310.includes('undefined')).toBe(false);
+    expect(save.includes('undefined')).toBe(false);
 
-    const loaded = hydrate(factory308, save310);
+    const loaded = hydrate(factory308, save);
     expect(loaded.err).toBeNull();
     expect(loaded.cells.A1?.datavalue).toBe('hello');
     expect(loaded.cells.B1?.datavalue).toBe(42);
@@ -275,10 +275,10 @@ describe('tvf:undefined serialisation characterisation', () => {
     }
   });
 
-  it('is a dangling-index artifact of the oracle fixture, not a general 3.1.0 write bug', () => {
+  it('is a dangling-index artifact of the oracle fixture, not a general write bug', () => {
     // (a) Loading the oracle fixture (sheet:…:tvf:1 with NO valueformat:1:… line)
     // leaves defaulttextvalueformat=1 while valueformats[1] is missing.
-    // Both 3.0.8 and 3.1.0 then stringify that hole as the literal "undefined".
+    // Both 3.0.8 and the current engine stringify that hole as the literal "undefined".
     const afterLegacy = createSpreadsheet({ snapshot: LEGACY_ORACLE_SCSAVE }).createSpreadsheetSave();
     expect(afterLegacy).toContain('tvf:undefined');
     expect(afterLegacy).toContain('valueformat:1:undefined');
@@ -289,7 +289,7 @@ describe('tvf:undefined serialisation characterisation', () => {
     expect(from308.save).toContain('tvf:undefined');
     expect(from308.save).toContain('valueformat:1:undefined');
 
-    // (b) Native 3.1.0 creates (no pre-seeded dangling tvf index) do not emit it.
+    // (b) New sheets (no pre-seeded dangling tvf index) do not emit it.
     const native = createSpreadsheet();
     native.executeCommand('set A1 text t oracle\nrecalc');
     const nativeSave = native.createSpreadsheetSave();

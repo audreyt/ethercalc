@@ -72,6 +72,7 @@ type DecodedRange = {
 };
 
 type FormulaApi = {
+  SpendArraySteps?: (steps: number) => void;
   FunctionList: Record<string, FormulaEntry>;
   PushOperand: (operand: FormulaStack, type: string, value: unknown) => void;
   OperandValueAndType: (sheet: unknown, operand: FormulaStack) => FormulaOperand;
@@ -132,8 +133,28 @@ type FormulaApi = {
   DDBFunction: FormulaFunction;
 };
 
+type ValidationRule = {
+  values?: unknown;
+  formula?: unknown;
+  bound1?: unknown;
+  bound2?: unknown;
+};
+
+type ValidationApi = {
+  DecodeRule: (encoded: unknown) => ValidationRule | null;
+  EvaluateRule: (sheet: unknown, rule: ValidationRule, raw: string) => string;
+  ResolveListValues: (sheet: unknown, rule: ValidationRule) => string[];
+};
+
+type CellPosition = { row: number; col: number };
+
 type SocialCalcFormulaHost = {
   Formula?: FormulaApi;
+  DataValidation?: ValidationApi;
+  ChargeRecordSteps?: (steps: number) => void;
+  ChargeFormatCells?: (cells: number) => void;
+  CondFmtRuleMatches?: (sheet: unknown, rule: { formula?: string }, cell: unknown, coord: string) => boolean;
+  ParseRange?: (range: string) => { cr1: CellPosition; cr2: CellPosition };
   Constants?: Record<string, string>;
   crToCoord?: (column: number, row: number) => string;
   RecalcSheet?: (sheet: unknown) => unknown;
@@ -154,8 +175,16 @@ const sharedRecalcBudgets = new WeakMap<
 >();
 
 /**
- * Run synchronous `work` with every recalculation it starts on `host` drawing
- * on one shared budget (scaled by `multiplier`) instead of a fresh set each.
+ * A command ran out of work during validation, filtering or pivot refresh.
+ * Its outcome is unknown, so the caller has to discard the sheet.
+ */
+export class CommandWorkLimitError extends Error {}
+export class FormatLimitError extends Error {}
+
+/**
+ * Run synchronous `work` with every recalculation and data-validation check it
+ * starts on `host` drawing on one shared budget (scaled by `multiplier`)
+ * instead of a fresh set each.
  */
 export function withSharedRecalcBudget<T>(
   host: object,
@@ -330,6 +359,15 @@ export function installFormulaLimits(rawHost: unknown): void {
   let unorderedFormulas = new WeakSet<object>();
   let matchBudget: number | null = null;
 
+  // A formula can hide a refusal (`ISERROR(...)`), and a validation rule in
+  // `warn` mode lets its error through, so note that one happened.
+  let budgetRefused = false;
+  const overBudget = (amount: number, budget: number | null): boolean => {
+    if (budget === null || amount <= budget) return false;
+    budgetRefused = true;
+    return true;
+  };
+
   const captureBudgets = (): BudgetSnapshot => ({
     text: textBudget,
     range: rangeStepBudget,
@@ -483,13 +521,13 @@ export function installFormulaLimits(rawHost: unknown): void {
   const rangeBudgetExhausted = new Error(LIMIT_ERROR);
   const spendRangeSteps = (steps: number): void => {
     if (rangeStepBudget === null) return;
-    if (steps > rangeStepBudget) throw rangeBudgetExhausted;
+    if (overBudget(steps, rangeStepBudget)) throw rangeBudgetExhausted;
     rangeStepBudget -= steps;
   };
   const spendTextSteps = (value: unknown): void => {
     if (typeof value !== 'string' || textReadBudget === null) return;
     const steps = Math.floor(value.length / FORMULA_TEXT_CHARS_PER_RANGE_STEP);
-    if (textReadBudget < steps) throw rangeBudgetExhausted;
+    if (overBudget(steps, textReadBudget)) throw rangeBudgetExhausted;
     textReadBudget -= steps;
   };
 
@@ -581,7 +619,7 @@ export function installFormulaLimits(rawHost: unknown): void {
     // Replacing a result no longer than the limit error itself would save
     // nothing, so numbers and short errors survive an exhausted budget.
     if (length <= LIMIT_ERROR_RESULT_CHARS) return result;
-    if (length > textBudget) return limitError();
+    if (overBudget(length, textBudget)) return limitError();
     textBudget -= length;
     return result;
   };
@@ -619,7 +657,7 @@ export function installFormulaLimits(rawHost: unknown): void {
     const parameters = kept[coordKey];
     const chars =
       ioTextLength(parameters) - (parameters === previous ? charged : 0);
-    if (!ioListRefused && chars <= textBudget) {
+    if (!ioListRefused && !overBudget(chars, textBudget)) {
       textBudget -= Math.max(0, chars);
       return error;
     }
@@ -636,7 +674,7 @@ export function installFormulaLimits(rawHost: unknown): void {
     const list = originalGetStandardizedList.call(formula, sheet, parameter);
     let chars = 0;
     for (const item of list) chars += item.length + SELECT_OPTION_MARKUP_CHARS;
-    ioListRefused = textBudget !== null && chars > textBudget;
+    ioListRefused = overBudget(chars, textBudget);
     return ioListRefused ? [] : list;
   };
 
@@ -681,7 +719,7 @@ export function installFormulaLimits(rawHost: unknown): void {
       const known = values.get(entry);
       if (known) return { ...known };
       if (nameBudget !== null) {
-        if (definition.length > nameBudget) return limitError('e#NUM!');
+        if (overBudget(definition.length, nameBudget)) return limitError('e#NUM!');
         nameBudget -= definition.length;
       }
       const result = boundedName(
@@ -707,7 +745,7 @@ export function installFormulaLimits(rawHost: unknown): void {
     if (!range) return limitError('e#REF!');
     if (!rangeIsAllowed(formula, rangeValue)) return limitError('e#NUM!');
     if (rangeStepBudget !== null) {
-      if (rangeStepBudget < 1) return limitError('e#NUM!');
+      if (overBudget(1, rangeStepBudget)) return limitError('e#NUM!');
       rangeStepBudget -= 1;
     }
 
@@ -803,7 +841,7 @@ export function installFormulaLimits(rawHost: unknown): void {
       if (
         !Number.isSafeInteger(count) ||
         count > Math.floor(MAX_FORMULA_TEXT_CHARS / rawText.length) ||
-        (textBudget !== null && resultLength > textBudget)
+        overBudget(resultLength, textBudget)
       ) {
         formula.PushOperand(operand, 'e#VALUE!', 0);
         return;
@@ -867,10 +905,11 @@ export function installFormulaLimits(rawHost: unknown): void {
     // The upstream loop never advances for an empty search string. Treat it
     // as a no-op, matching spreadsheet users' least-surprising expectation.
     if (oldText.length === 0) {
+      const refused = overBudget(fullText.length, textBudget);
       formula.PushOperand(
         operand,
-        textBudget !== null && fullText.length > textBudget ? 'e#VALUE!' : 't',
-        textBudget !== null && fullText.length > textBudget ? 0 : fullText,
+        refused ? 'e#VALUE!' : 't',
+        refused ? 0 : fullText,
       );
       return;
     }
@@ -902,7 +941,7 @@ export function installFormulaLimits(rawHost: unknown): void {
     if (
       !Number.isSafeInteger(resultLength) ||
       resultLength > MAX_FORMULA_TEXT_CHARS ||
-      (textBudget !== null && resultLength > textBudget)
+      overBudget(resultLength, textBudget)
     ) {
       formula.PushOperand(operand, 'e#VALUE!', 0);
       return;
@@ -961,7 +1000,7 @@ export function installFormulaLimits(rawHost: unknown): void {
       const next = String(value.value);
       if (
         next.length > MAX_FORMULA_TEXT_CHARS - result.length ||
-        (textBudget !== null && next.length > textBudget - result.length)
+        overBudget(result.length + next.length, textBudget)
       ) {
         formula.PushOperand(operand, 'e#VALUE!', 0);
         return;
@@ -1224,7 +1263,7 @@ export function installFormulaLimits(rawHost: unknown): void {
     if (
       !Number.isSafeInteger(iterations) ||
       iterations > MAX_FORMULA_ITERATIONS ||
-      (iterationBudget !== null && iterations > iterationBudget)
+      overBudget(iterations, iterationBudget)
     ) {
       formula.PushOperand(operand, 'e#NUM!', 0);
       return;
@@ -1263,11 +1302,117 @@ export function installFormulaLimits(rawHost: unknown): void {
     const steps = (text.length + 1) * (pattern.length + 1);
     if (
       steps > MAX_FORMULA_RECALC_MATCH_STEPS ||
-      (matchBudget !== null && steps > matchBudget)
+      overBudget(steps, matchBudget)
     ) {
       return false;
     }
     if (matchBudget !== null) matchBudget -= steps;
     return originalWildcardMatch.call(formula, text, pattern);
   };
+
+  // Validation and formatting call the evaluator separately for each cell.
+  // Charge their array work across calls as well as within each invocation.
+  const spendArray = formula.SpendArraySteps;
+  if (spendArray) {
+    formula.SpendArraySteps = (steps) => {
+      if (budgetIsShared && !recalcInProgress()) spendRangeSteps(steps);
+      spendArray.call(formula, steps);
+    };
+  }
+
+  // A static HTML export may evaluate the same conditional formula once per
+  // displayed cell. Keep one budget across the render, including duplicate
+  // counts from ranges that the evaluator never sees.
+  const matches = host.CondFmtRuleMatches;
+  if (matches) {
+    host.ChargeFormatCells = (cells) => {
+      if (rangeStepBudget === null) return;
+      if (overBudget(cells, rangeStepBudget)) throw new FormatLimitError();
+      rangeStepBudget -= cells;
+    };
+    host.CondFmtRuleMatches = (sheet, rule, cell, coord) => {
+      if (!budgetIsShared) return matches.call(host, sheet, rule, cell, coord);
+      const chars = textLength(rule.formula);
+      if (overBudget(chars, nameBudget)) throw new FormatLimitError();
+      nameBudget! -= chars;
+      budgetRefused = false;
+      const matched = matches.call(host, sheet, rule, cell, coord);
+      if (budgetRefused) throw new FormatLimitError();
+      return matched;
+    };
+  }
+
+  // Commands check a proposed value against its cell's validation rule before
+  // any recalculation starts, once per cell they write. Charge those checks
+  // to the budgets too: a command batch shares one set, and a check outside a
+  // batch (the page's editor) gets its own.
+  const validation = host.DataValidation;
+  if (!validation) return;
+
+  // A command can trigger multiple independent passes before RecalcSheet.
+  // Their local budgets alone would start afresh on every refresh.
+  host.ChargeRecordSteps = (steps) => {
+    if (!budgetIsShared || recalcInProgress() || rangeStepBudget === null) return;
+    if (overBudget(steps, rangeStepBudget)) throw new CommandWorkLimitError(LIMIT_ERROR);
+    rangeStepBudget -= steps;
+  };
+
+  const originalDecodeRule = validation.DecodeRule;
+  validation.DecodeRule = (encoded) => {
+    if (budgetIsShared) {
+      try {
+        spendTextSteps(encoded);
+      } catch {
+        throw new CommandWorkLimitError(LIMIT_ERROR);
+      }
+    }
+    return originalDecodeRule.call(validation, encoded);
+  };
+
+  // A list rule walks its source range without the formula evaluator.
+  const originalResolveListValues = validation.ResolveListValues;
+  validation.ResolveListValues = (sheet, rule) => {
+    const parseRange = host.ParseRange!;
+    host.ParseRange = (text) => {
+      const range = parseRange.call(host, text);
+      const columns = Math.max(0, range.cr2.col - range.cr1.col + 1);
+      const rows = Math.max(0, range.cr2.row - range.cr1.row + 1);
+      if (columns * rows > MAX_FORMULA_RANGE_CELLS) {
+        return { cr1: range.cr1, cr2: { row: 0, col: 0 } };
+      }
+      spendRangeSteps(columns * rows);
+      return range;
+    };
+    try {
+      const values = originalResolveListValues.call(validation, sheet, rule);
+      // The rule's own values were charged when it was decoded.
+      if (values !== rule.values) values.forEach(spendTextSteps);
+      return values;
+    } finally {
+      host.ParseRange = parseRange;
+    }
+  };
+
+  const originalEvaluateRule = validation.EvaluateRule;
+  validation.EvaluateRule = (sheet, rule, raw) =>
+    withRecalcBudget(false, null, 1, () => {
+      budgetRefused = false;
+      let outcome = 'reject';
+      try {
+        spendTextSteps(raw);
+        // Every check parses the rule's formulas again, like a formula name.
+        const formulaChars =
+          textLength(rule.formula) +
+          textLength(rule.bound1) +
+          textLength(rule.bound2);
+        if (overBudget(formulaChars, nameBudget)) throw rangeBudgetExhausted;
+        nameBudget! -= formulaChars;
+        outcome = originalEvaluateRule.call(validation, sheet, rule, raw);
+      } catch (error) {
+        if (error !== rangeBudgetExhausted) throw error;
+      }
+      if (!budgetRefused) return outcome;
+      if (budgetIsShared) throw new CommandWorkLimitError(LIMIT_ERROR);
+      return 'reject';
+    });
 }

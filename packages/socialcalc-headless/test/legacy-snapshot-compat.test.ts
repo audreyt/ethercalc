@@ -40,11 +40,11 @@ const LEGACY_ORACLE_SCSAVE = [
 ].join('\n');
 
 describe('legacy pre-3.1.0 snapshot → createSocialCalcFactory()', () => {
-  it('exposes the 3.1.0 factory used by production loadSocialCalc()', () => {
+  it('exposes the bundled factory used by production loadSocialCalc()', () => {
     const factoryNs = createSocialCalcFactory() as unknown as Record<string, unknown>;
     expect(typeof factoryNs).toBe('object');
     expect(typeof factoryNs.SpreadsheetControl).toBe('function');
-    // Marker that the bundled runtime is the 3.1.0 security model, not 3.0.x.
+    // The bundled runtime retains the security model introduced in 3.1.0.
     expect(typeof factoryNs.EscapeUntrustedHtml).toBe('function');
 
     const viaLoader = loadSocialCalc();

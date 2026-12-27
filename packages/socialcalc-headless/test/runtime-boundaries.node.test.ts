@@ -451,6 +451,52 @@ describe('SocialCalc runtime boundaries', () => {
     expect(plain.createSheetHTML(100_000).length).toBeLessThan(100_000);
   });
 
+  it('exports a static table without duplicating private unformatted values in grid labels', () => {
+    const sheet = createSpreadsheet();
+    sheet.executeCommand('set A1 text t first');
+    const table = sheet.createSheetHTML();
+    expect(table).toContain('>first</td>');
+    expect(table).not.toContain('aria-label="A1: first"');
+    expect(table).not.toContain('role="grid"');
+  });
+
+  it('treats workbook boundaries literally and only after a line feed', () => {
+    const decode = loadSocialCalc().DecodeWorkbookSave;
+    if (typeof decode !== 'function') throw new Error('Missing workbook reader');
+    const parts = [
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/mixed; boundary=b.1',
+      '--b.1', 'Content-type: text/plain', '',
+      'sheet:One:visible:yes', 'sheet:Two:visible:yes',
+      '--b.1', 'Content-type: text/plain', '',
+      'first\u2028--b.1', '--bx1', 'more',
+      '--b.1', 'Content-type: text/plain', '',
+      'second\u2029--b.1--', '--bx1--', 'last', '--b.1--', '',
+    ];
+    expect(decode(parts.join('\n'))).toMatchObject({
+      sheetTexts: ['first\u2028--b.1\n--bx1\nmore\n', 'second\u2029--b.1--\n--bx1--\nlast\n'],
+    });
+  });
+
+  it('keeps the cycle reported by ordering until the named range is fixed', () => {
+    const sheet = createSpreadsheet();
+    sheet.executeCommand('set A1 value n 1\nname define N =A1:A2\nset F1 formula SUM(N)');
+    sheet.executeCommand('name define N =A1:I2\nrecalc');
+    expect(sheet.exportCell('F1')).toMatchObject({ errors: 'Circular reference to F1' });
+    sheet.executeCommand('name define N =A1:A2\nrecalc');
+    expect(sheet.exportCell('F1')).not.toHaveProperty('errors');
+    expect(sheet.exportCell('F1')).toMatchObject({ datavalue: 1 });
+  });
+
+  it('shares a formula budget across conditional formats in a static export', () => {
+    const sheet = createSpreadsheet();
+    const fields = ['A1\\cA1100', 'formula', '', '', '', 'SUM($B$1\\c$B$1000)>0', ...Array(8).fill(0)];
+    sheet.executeCommand(`set B1:B1000 value n 1\nset A1100 value n 1\ncondfmt add 1 ${fields.join('\t')}`);
+    expect(() => sheet.createSheetHTML()).toThrow(HtmlSizeError);
+    sheet.executeCommand('condfmt delete 1');
+    expect(sheet.createSheetHTML()).toContain('id="cell_A1100"');
+  });
+
   it('ignores malformed saved cell coordinates without affecting other sheets', () => {
     const seed = createSpreadsheet().createSpreadsheetSave();
     const incoming = seed.replace('sheet:c:1:r:1\n', 'sheet:c:1:r:1\ncell:__proto__:e:foreign\n');

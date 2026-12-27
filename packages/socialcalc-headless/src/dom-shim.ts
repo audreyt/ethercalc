@@ -54,7 +54,7 @@ export class HtmlSizeError extends Error {
 // Serialization is synchronous, so one module-level allowance is enough: it
 // is set for the duration of a single `withHtmlLimit` call and unlimited
 // outside of it.
-let htmlCharsLeft = Infinity;
+let htmlCharsLeft: number | undefined;
 
 /**
  * Run a synchronous render whose nodes may serialize to about `limit`
@@ -65,11 +65,12 @@ let htmlCharsLeft = Infinity;
  * instead of building the whole string first.
  */
 export function withHtmlLimit<T>(limit: number, render: () => T): T {
+  const previous = htmlCharsLeft;
   htmlCharsLeft = limit;
   try {
     return render();
   } finally {
-    htmlCharsLeft = Infinity;
+    htmlCharsLeft = previous;
   }
 }
 
@@ -148,8 +149,10 @@ export class ShimNode {
       .join('');
     // Charge this node before its children are serialized, so an over-size
     // render stops at the first node past the allowance.
-    htmlCharsLeft -= 2 * this.tag.length + 5 + attrStr.length + (this.text ?? this.raw).length;
-    if (htmlCharsLeft < 0) throw new HtmlSizeError();
+    if (htmlCharsLeft !== undefined) {
+      htmlCharsLeft -= 2 * this.tag.length + 5 + attrStr.length + (this.text ?? this.raw).length;
+      if (htmlCharsLeft < 0) throw new HtmlSizeError();
+    }
     return `<${this.tag}${attrStr}>${this.innerHTML}</${this.tag}>`;
   }
 
@@ -160,6 +163,12 @@ export class ShimNode {
   }
 
   setAttribute(name: string, value: string): void {
+    // HTML export is a native, static table, not the editable ARIA grid.
+    // The editor's labels include the unformatted value even when the
+    // displayed text is masked. Keep them only in the interactive client.
+    if (htmlCharsLeft !== undefined &&
+        (this.tag === 'td' || this.tag === 'tr' || this.tag === 'table') &&
+        (name === 'role' || name.startsWith('aria-'))) return;
     this.attrs[name] = String(value);
   }
 
