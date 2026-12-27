@@ -41,8 +41,14 @@ jobs:
           vp install --frozen-lockfile
           node --test scripts/check-sheet-abi.test.mjs scripts/verify-b2r.test.mjs
           vp run b2r:check
-      - name: Verify source laws and both negative controls
+      - name: Check the standalone laws and exact mutant refutations
         run: vp run b2r:prove
+      - name: Require core read-back, uncached proofs and three backends
+        run: |
+          vp run b2r:verify
+          vp run b2r:sequences
+      - name: Check Mathlib visit counts and the SocialCalc grid bridge
+        run: vp run b2r:mathlib
       - name: Link and exercise the checked native library
         run: vp run b2r:native
       - name: Compare the Worker with independent TypeScript rules

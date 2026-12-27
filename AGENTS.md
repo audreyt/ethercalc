@@ -62,7 +62,8 @@ vp run @ethercalc/oracle-harness#replay --target http://127.0.0.1:8787
 vp run @ethercalc/worker#test         # workers-pool + node unit tests
 vp run b2r:parity                     # no Bend toolchain required
 vp run b2r:check && vp run b2r:prove && vp run b2r:native  # pinned tools: packages/worker/b2r/README.md
-B2R_VERIFY=/path/to/b2r-0.5 vp run b2r:verify  # extra strict check; never selects the release compiler
+vp run b2r:verify && vp run b2r:sequences     # 0.5.0: strict core, three backends, list induction
+vp run b2r:mathlib                     # isolated B2R; checks SocialCalc grid and merge costs
 
 vp run verify:dafny                       # LemmaScript Dafny VCs (needs dafny)
 vp run verify:lean                        # Lean gen + non-empty + fresh smoke
@@ -73,7 +74,8 @@ vp run verify:context && vp run verify:request   # Leanstral pack (sibling ../so
 
 Typecheck → node tests (100% coverage) → workers-pool → Playwright e2e →
 `wrangler deploy --dry-run` → self-host smoke → conditional `mutation-gate`.
-Parallel: `sheet-kernel-integrity` (rebuild, ABI, AnTT, native and parity)
+Parallel: `sheet-kernel-integrity` (rebuild, ABI, zero-axiom AnTT,
+separate AnTT Mathlib project, native and parity)
 and LemmaScript Dafny check + Lean gen smoke
 (`.github/workflows/lemmascript.yml`). Nightly: full Stryker matrix + oracle
 replay against legacy docker + staging dry-run (`.github/workflows/nightly.yml`).

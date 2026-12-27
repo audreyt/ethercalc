@@ -16,14 +16,19 @@ expired challenges and revocations, independently of the sheet engine.
 
 ## Rebuild and verify
 
-From the repository root, with Bend 2.0.41, b2r 0.3.0 (`b2r setup --antt`),
-Rust 1.94.0 including `wasm32-unknown-unknown` and the project toolchain:
+From the repository root, with Bend 2.0.41, bend2rattle 0.5.0, Node 24.13+
+and Rust 1.94.0 including `wasm32-unknown-unknown`. Use the isolated
+toolchain below for CI parity. The normal `b2r setup --antt` cache alone
+does not include the full AnTT Mathlib tree.
 
 ```sh
 vp run b2r:build    # update sheet.wasm after reviewing a kernel / ABI change
 node --test scripts/check-sheet-abi.test.mjs scripts/verify-b2r.test.mjs
 vp run b2r:check    # regenerate in scratch; compare bytes and both call paths
-vp run b2r:prove    # prove source laws, then reject two deliberate faults
+vp run b2r:prove    # prove source laws, then reject six deliberate faults
+vp run b2r:verify   # strict core, counterexamples and three backends
+vp run b2r:sequences # zero-axiom list and counting laws
+vp run b2r:mathlib  # isolated B2R only, separate trust policy below
 vp run b2r:native   # also link and run a native Rust consumer
 vp run b2r:parity   # compare public Worker behavior to the pre-port TS rules
 vp run build:assets
@@ -49,7 +54,7 @@ one trust boundary. Never accept a binary-only diff or regenerate the
 tracked file in the verification job.
 
 To reproduce the isolated tool installation on an x86-64 Linux or arm64
-macOS builder with a C toolchain, `zstd`, `xz`, `curl` and `shasum`:
+macOS builder with Clang, `zstd`, `xz`, `curl` and `shasum`:
 
 ```sh
 (
@@ -60,9 +65,13 @@ macOS builder with a C toolchain, `zstd`, `xz`, `curl` and `shasum`:
   GITHUB_PATH="$scratch/path" RUNNER_TEMP="$scratch" bash scripts/install-b2r-toolchain.sh
   IFS= read -r tools < "$scratch/path"
   export B2R="$tools/b2r" BEND="$tools/bend" RUSTC="$scratch/rust/bin/rustc"
+  unset B2R_VERIFY
   export SHEET_KERNEL_BASE="$(git merge-base HEAD origin/main)"
   vp run b2r:check
   vp run b2r:prove
+  vp run b2r:verify
+  vp run b2r:sequences
+  vp run b2r:mathlib
   vp run b2r:native
 )
 ```
@@ -73,16 +82,13 @@ Rattle revision in `antt.lock.json`, built with its pinned nightly and
 locked Cargo dependencies. Rust 1.94.0 builds the shipping code. Explicit
 `BEND`, `B2R` and `RUSTC` paths take precedence over local shims.
 
-### Additional b2r 0.5 verification
+### Strict verification
 
-Use a trusted local 0.5 build with the binary product guard, adjacent-law
-and native comparison fixes (`41ffafa`), Bun 1.4.4, Clang and the Rust target above.
-Keep `B2R` on the release compiler; `B2R_VERIFY` selects only the verifier.
-Run from the repository root under Node 24.13 or later:
+CI builds and verifies with the same npm archive and its own Bun 1.4.4.
+For a local comparison `B2R_VERIFY` can override `B2R` for `b2r:verify`
+and `b2r:sequences` only. To keep a scalar verification receipt:
 
 ```sh
-export B2R_VERIFY=/absolute/path/to/b2r-0.5
-export RUSTC="$(rustup which --toolchain 1.94.0 rustc)"
 vp run b2r:verify --receipt /path/to/new-receipt.json
 ```
 
@@ -92,25 +98,72 @@ the actual `kernel.bend` and `LAWS.bend.in` bytes, core attribution without
 reader fallback, uncached AnTT proofs, the named refutations and every expected
 answer across Bend C, the Rust projection and the generated Wasm. The receipt
 identifies that comparison module, **not** the separately linked Worker
-artifact. It is not signed and the executable supplied as `B2R_VERIFY` is
-trusted. CI runs the verifier's rejection tests without fetching a development
-compiler. This additional check does not replace the pinned release checks.
+artifact. It is not signed: the verifier executable is trusted. The
+independent byte-for-byte rebuild and static ABI checks remain mandatory.
 
 The fixture includes every two-letter and single-letter column and at least
 one case for each exported source function. For the original 30-law kernel
-the single comparison contained 726 cases; the expanded 48-law kernel has
-776. The two deliberate changes share their targets and counterexample
+the single comparison contained 726 cases; the expanded 52-law kernel has
+776. The six deliberate changes share their targets and counterexample
 requirements with `b2r:prove` via `scripts/b2r-obligations.mjs`. The large
 comparison and the original operand order in `pack` are intentional: do
 not split the vector or rewrite the source inside the verification script.
 
-With the same `B2R_VERIFY` and `RUSTC`, run `node scripts/bench-sheet-abi.mjs`
+With `B2R_VERIFY="$B2R"` and `RUSTC` set, run `node scripts/bench-sheet-abi.mjs`
 to compare the production rectangle call with generated scalar, stock and
 batch calls. The benchmark checks answers and dispatch before timing. Compare
 the **object-to-columns** lane, not just the prebuilt column vectors, with
 the Worker: workbook merges arrive as endpoint objects. Prepared vectors
 can win while the full conversion loses. Do not switch the production ABI
 on that evidence alone.
+
+### Sequence models and AnTT Mathlib
+
+`sequences.bend` imports the shipping kernel, not the other way round.
+`Sequences.bend.in` supplies nine open goals. The receipt must name the
+exact bytes of all three files. The fold sums costs in order and caps the
+result at `cap + 1`, even for an empty list with an oversized starting
+total. This does not allow commands to be reordered: a resize can change
+the next charge. Other goals check the high-water mark, explicit cell
+visits, runs of ODS rows with different widths, and column counts while
+quoted. They model preclassified inputs, not a parser or a storage transaction.
+
+`b2r:mathlib` checks an **AnTT** project, not a Lean build. It uses the
+full Rattle archive pinned by the installer and the dependency builder
+`setupAnTTDeps` shipped in that exact b2r package. It downloads only the
+two `kernel.bend` files from SocialCalc commit
+`f53ebcd160615463cedd9bb2dbc53f043335e00c`. For offline runs set
+`SOCIALCALC_SOURCE` to a checkout with the same bytes. Both paths check
+the two SHA-256 digests. These are proof inputs, not a change to the
+SocialCalc package used by the Worker.
+
+The check emits `ec`, `shape` and `spill` with strict core read-back,
+mounts their actual `specs/Lib.antt`, and passes `--kernel` for each
+crate to check it against a fresh translation. It does not ask Mathlib
+to certify the projects' separate Bend law files.
+
+* `Grid.antt` compares `gridFits` with `plan_rect` and `plan_rect_status`
+  for positive dimensions and **common** row, column and area caps. The
+  SocialCalc functions take column cap first. At a valid one-based anchor
+  `(x,y)`, the remaining rectangle has `R + 1 - y` rows and `C + 1 - x`
+  columns; the area cap is unchanged. This says nothing about differing
+  default caps, invalid anchors, JS conversions or spill ownership.
+* `Merge.antt` indexes occurrences by e.g. `(sheet index, merge index)`.
+  The sum of the generated rectangle charges counts `(occurrence, cell)`
+  pairs exactly. On one sheet, `A1:B2` twice plus `B2:C3` costs 12 visits
+  but covers only 7 cells. The union cannot be larger than the charge and
+  is equal for pairwise disjoint ranges. Use a separate union per sheet
+  when counting distinct workbook positions.
+
+Only this separate project permits `Prim.Axiom.ac`, `Prim.Axiom.lem`
+and `coded.Choice.eps`, with native `nat`. The JSON report separates
+allowed, used and reached axioms and lists native operations. The checked
+project hash covers `antt-project.json` and every `.antt` source, not
+dependencies. When changing a theorem review its statement and the
+changed project, then update `projectHash` in `scripts/check-b2r-mathlib.mjs`
+using the digest reported by `--expect-sha256`. Do not skip the pin.
+The negative control changes the area test from `≤` to `<`, translates
+again and requires a rejection in the grid proof itself.
 
 ## Native consumers
 
@@ -129,7 +182,9 @@ not an npm payload. Use the same rustc and target to link it.
   before committing either. `advanceBudget` keeps separate range and
   whole-sheet totals. A charge beyond the cap saturates at `cap + 1`;
   shrinking dimensions cannot refund work. `charge_split` proves the
-  two-step arithmetic, not a theorem about parsing arbitrary commands.
+  two-step arithmetic. `tiled_exact` rules out charging an extra cell
+  even when both ranges are covered. A row of N cells pasted over a
+  column of N cells costs N² if admitted.
 * The text scanner finds delimiters in JS and carries state across them.
   It reads a six-event transition table from the kernel once per import.
   `text_columns_table_exact` and `text_field_table_exact` prove the two
@@ -144,11 +199,13 @@ not an npm payload. Use the same rustc and target to link it.
 ## Where the guarantees stop
 
 `LAWS.bend.in` is input to AnTT, not a Bend proof. `b2r:prove` refuses
-holes, axioms, cached proofs and changes to the 48 required law names.
+holes, axioms, cached proofs and changes to the 52 required law names.
 Natural-number primitives are trusted. Changing the paste rule to the
 smaller span must refute both coverage claims. Counting just one row and
-one column of a rectangle must refute `rectangle_exact`. Both variants
-must preserve the exact emitted law statements. Arithmetic
+one column of a rectangle must refute `rectangle_exact`. Other controls
+overcharge a paste, accept partial work, refuse an exact fit or make
+repeated blank rows free. All must preserve the emitted law statements.
+Failure to find a proof is not a counterexample. Arithmetic
 round-trip alone is insufficient for columns: at zero-based index 702
 the two-byte trick would round-trip an invalid first letter, so the host
 uses it only through ZZ and the laws also check the ASCII bounds.

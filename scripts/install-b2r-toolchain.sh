@@ -42,8 +42,8 @@ fetch() {
 
 fetch "https://registry.npmjs.org/@oven/bun-$bun/-/bun-$bun-1.4.4.tgz" "$bun_sha"
 tar -xzf build/archive --strip-components=2 package/bin/bun
-fetch https://registry.npmjs.org/bend2rattle/-/bend2rattle-0.3.0.tgz \
-  127762d10fe177daca2fd55923d970118d7daee897954bbafd8e503a7a7f7356
+fetch https://registry.npmjs.org/bend2rattle/-/bend2rattle-0.5.0.tgz \
+  ffa030a573ee3ae4360364c39962ff60f2a3208b8fb6f5161903676a1020349c
 tar -xzf build/archive
 
 # b2r keys its compiler cache by lock file digest. Its normal setup omits
@@ -101,7 +101,7 @@ SH
 chmod 700 bin/bend
 ln -s bend bin/b2r
 
-[[ $(bin/bend version) == 'bend 2.0.41' && $(bin/b2r --version) == '0.3.0' ]]
+[[ $(bin/bend version) == 'bend 2.0.41' && $(bin/b2r --version) == '0.5.0' ]]
 printf 'import Base\n\ndef identity(value: Nat) -> Nat:\n  value\n' > tmp/smoke.bend
 bin/bend tmp/smoke.bend --verdict
 bin/b2r --structural --kernel tmp/smoke.bend --out tmp/out
