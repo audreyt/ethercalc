@@ -1,0 +1,21 @@
+{
+  "name": "sheet",
+  "mounts": {
+    "ec": "../ec",
+    "shape": "../shape",
+    "spill": "../spill",
+    "mathlib": "../antt/mathlib",
+    "coded": "../antt/mathlib/coded",
+    "std": "../antt/lib",
+    "native": "../antt/lib/native",
+    "reals": "../antt/lib/reals",
+    "reals_classical": "../antt/lib/reals-classical",
+    "solver": "../antt/lib/solver",
+    "Rattle.core.specs": "../rattlecore",
+    "RattleGenerated": "../rattlegenerated",
+    "RattleIntegers": "../rattleintegers",
+    "RattleIeee": "../rattleieee"
+  },
+  "native-extensions": ["nat"],
+  "axioms": ["Prim.Axiom.ac", "Prim.Axiom.lem", "coded.Choice.eps"]
+}

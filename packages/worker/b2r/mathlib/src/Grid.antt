@@ -1,0 +1,44 @@
+-- A sheet refuses a rectangle that is too large in three places: when EtherCalc imports it, and when SocialCalc shapes an array or
+-- spills one. Here the three rules are one rule. The names ec, shape and spill are the translations of ../../kernel.bend and of
+-- SocialCalc's core/array-shape and core/spill-pivot; none of their definitions is repeated here.
+-- EtherCalc names its caps row first, SocialCalc column first. R rows, C columns and A cells are the caps throughout.
+from RattleGenerated.Prelude use true
+use ec as E
+from mathlib.Instances.Data use all_data
+from mathlib.Prelude.Base use ℕ, ◌+◌, ◌-◌, ◌↔◌, ◌≡◌, ◌≤◌
+from mathlib.SolverAdapter.Steps.Omega use all_arith
+use shape as H
+use spill as P
+
+-- What an import admits is what an array may have as its shape, and the shape is the one asked for.
+pub import_iff_shape : (h w R C A : ℕ)
+    → 1 ≤ h
+    → 1 ≤ w
+    → (E.gridFits h w R C A ≡ true) ↔ (H.plan_rect h w C R A ≡ H.DimOk h w)
+unfolding E.gridFits H.plan_rect H.plan_rect_positive H.plan_rect_bounds H.plan_rect_cells
+import_iff_shape h w R C A p q = (λ k. grind all_arith, λ k. grind all_arith)
+
+-- A spill at (x, y), column first and counted from 1, has the rest of the sheet for its rows and columns. The cap on cells
+-- does not shrink with it.
+pub spill_iff_import : (x y h w R C A : ℕ)
+    → 1 ≤ x
+    → x ≤ C
+    → 1 ≤ y
+    → y ≤ R
+    → 1 ≤ h
+    → 1 ≤ w
+    → (P.plan_rect_status x y h w C R A ≡ P.RectOk)
+      ↔ (E.gridFits h w (R + 1 - y) (C + 1 - x) A ≡ true)
+unfolding E.gridFits P.plan_rect_status P.plan_rect_status_shape P.plan_rect_status_bounds
+    P.plan_rect_status_budget P.rect_within_budget
+spill_iff_import x y h w R C A a b c d p q = (λ k. grind all_arith, λ k. grind all_arith)
+
+-- From the first cell the whole sheet is left. This holds for caps of zero too, where no cell is in range.
+pub shape_iff_spill : (h w R C A : ℕ)
+    → 1 ≤ h
+    → 1 ≤ w
+    → (H.plan_rect h w C R A ≡ H.DimOk h w) ↔ (P.plan_rect_status 1 1 h w C R A ≡ P.RectOk)
+unfolding H.plan_rect H.plan_rect_positive H.plan_rect_bounds H.plan_rect_cells P.plan_rect_status
+    P.plan_rect_status_shape P.plan_rect_status_bounds P.plan_rect_status_budget
+    P.rect_within_budget
+shape_iff_spill h w R C A p q = (λ k. grind all_arith, λ k. grind all_arith)

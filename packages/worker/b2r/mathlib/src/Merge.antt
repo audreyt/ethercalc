@@ -1,0 +1,57 @@
+-- What the merge budget charges, against real sets of cells. `rectangle` is the
+-- generated spec of kernel.bend. Occurrences are indexed, so a merge that is
+-- listed twice is visited twice, while the union has each cell once.
+
+from ec use rectangle, span
+from mathlib.Algebra.BigOperators.Group.Finset.Defs use ∑∈
+from mathlib.Data.Finset.Card use ♯◌
+from mathlib.Data.Finset.Defs use Finset
+from mathlib.Data.Finset.Prod use ◌×ˢᶠ◌
+from mathlib.Data.Set.Pairwise.Basic use PairwiseDisjoint
+from mathlib.Instances.Parts.Algebra use basics, lattices, semirings
+from mathlib.Instances.Parts.Data use finsets, naturals, pairs
+from mathlib.Order.Interval.Finset.Defs use ⟦⟦◌，◌⟧⟧ᶠ
+from mathlib.Prelude.Base use Coded, refl, subst, sym, ℕ, ◌∙◌, ◌≡◌, ◌≤◌, ⟦◌⟧
+from mathlib.SolverAdapter.Steps.Omega use all_arith
+mod Finset where
+  pub from mathlib.Algebra.BigOperators.Group.Finset.Basic.Finset use
+      card-bi_union, card-bi_union-le, sum_congr
+  pub from mathlib.Algebra.BigOperators.Group.Finset.Sigma.Finset use card-sigma
+  pub from mathlib.Data.Finset.Prod.Finset use card-product
+  pub from mathlib.Data.Finset.Sigma.Finset use sigma
+  pub from mathlib.Data.Finset.Union.Finset use bi_union
+mod Nat where
+  pub from mathlib.Order.Interval.Finset.Nat.Nat use card-u_icc
+
+-- Both corners are included, and either may come first.
+abbrev pub cells : ℕ → ℕ → ℕ → ℕ → Finset (ℕ × ℕ)
+cells r1 c1 r2 c2 = ⟦⟦ r1 ， r2 ⟧⟧ᶠ ×ˢᶠ ⟦⟦ c1 ， c2 ⟧⟧ᶠ
+
+pub card_interval : (a b : ℕ) → ♯ ⟦⟦ a ， b ⟧⟧ᶠ ≡ span a b
+card_interval a b = rw Nat.card-u_icc (omega all_arith)
+
+pub card_cells : (r1 c1 r2 c2 : ℕ) → ♯ (cells r1 c1 r2 c2) ≡ rectangle r1 c1 r2 c2
+unfolding rectangle
+card_cells r1 c1 r2 c2 = rw (Finset.card-product, card_interval r1 r2, card_interval c1 c2) refl
+
+mod _ {ℓ} {ι : Type ℓ} ⦃cι : Coded ι⦄ (s : Finset ι) (r1 c1 r2 c2 : ι → ℕ) where
+  abbrev pub area : ι → Finset (ℕ × ℕ)
+  area i = cells (r1 i) (c1 i) (r2 i) (c2 i)
+
+  abbrev pub charged : ℕ
+  charged = ∑∈ s λ i. rectangle (r1 i) (c1 i) (r2 i) (c2 i)
+
+  pub charged_eq_areas : ∑∈ s (λ i. ♯ (area i)) ≡ charged
+  charged_eq_areas = Finset.sum_congr refl λ i _. card_cells (r1 i) (c1 i) (r2 i) (c2 i)
+
+  -- The charge counts exactly the (occurrence, cell) visits.
+  pub charged_eq_visits : charged ≡ ♯ (Finset.sigma s area)
+  charged_eq_visits = sym (Finset.card-sigma s area ∙ charged_eq_areas)
+
+  -- Overlaps can only make the charge larger than the cells covered.
+  pub covered_le_charged : ♯ (Finset.bi_union s area) ≤ charged
+  covered_le_charged =
+      subst (λ n. ♯ (Finset.bi_union s area) ≤ n) charged_eq_areas Finset.card-bi_union-le
+
+  pub covered_eq_charged : PairwiseDisjoint ⟦ s ⟧ area → ♯ (Finset.bi_union s area) ≡ charged
+  covered_eq_charged h = Finset.card-bi_union h ∙ charged_eq_areas
