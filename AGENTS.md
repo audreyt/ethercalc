@@ -1,6 +1,6 @@
 # EtherCalc — Agent context
 
-> **Status:** rewrite complete · **Owner:** Audrey Tang · doc updated 2026-12-26
+> **Status:** rewrite complete · **Owner:** Audrey Tang · doc updated 2026-12-27
 >
 > Slim agent doc. Rewrite ultraplan + per-session history archived in
 > [`docs/historic/REWRITE_ULTRAPLAN.md`](./docs/historic/REWRITE_ULTRAPLAN.md) (§14).
@@ -62,6 +62,7 @@ vp run @ethercalc/oracle-harness#replay --target http://127.0.0.1:8787
 vp run @ethercalc/worker#test         # workers-pool + node unit tests
 vp run b2r:parity                     # no Bend toolchain required
 vp run b2r:check && vp run b2r:prove && vp run b2r:native  # pinned tools: packages/worker/b2r/README.md
+B2R_VERIFY=/path/to/b2r-0.5 vp run b2r:verify  # extra strict check; never selects the release compiler
 
 vp run verify:dafny                       # LemmaScript Dafny VCs (needs dafny)
 vp run verify:lean                        # Lean gen + non-empty + fresh smoke

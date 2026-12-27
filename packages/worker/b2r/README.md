@@ -6,8 +6,9 @@ decision. `command-limits.ts` asks it before authorizing the work.
 The host still parses commands and handles transactions.
 
 The same module handles A1 arithmetic, inclusive ranges, merged-cell work,
-legacy sheet and snapshot growth, and delimited text import events and
-dimensions. It never receives cell text, room names, credentials or storage
+legacy sheet and snapshot growth, command budgets, repeated rows, workbook
+limits and delimited text transitions. It receives scalars (including
+delimiter and lookahead codes), never cell strings, credentials or storage
 handles. The Worker uses only `src/lib/sheet-core.ts` to interpret its
 numeric exports. Storage batching stays in TypeScript: AuthDO uses it for
 expired challenges and revocations, independently of the sheet engine.
@@ -20,7 +21,7 @@ Rust 1.94.0 including `wasm32-unknown-unknown` and the project toolchain:
 
 ```sh
 vp run b2r:build    # update sheet.wasm after reviewing a kernel / ABI change
-node --test scripts/check-sheet-abi.test.mjs  # checkout-only ABI fault fixtures
+node --test scripts/check-sheet-abi.test.mjs scripts/verify-b2r.test.mjs
 vp run b2r:check    # regenerate in scratch; compare bytes and both call paths
 vp run b2r:prove    # prove source laws, then reject two deliberate faults
 vp run b2r:native   # also link and run a native Rust consumer
@@ -95,6 +96,14 @@ artifact. It is not signed and the executable supplied as `B2R_VERIFY` is
 trusted. CI runs the verifier's rejection tests without fetching a development
 compiler. This additional check does not replace the pinned release checks.
 
+The fixture includes every two-letter and single-letter column and at least
+one case for each exported source function. For the original 30-law kernel
+the single comparison contained 726 cases; the expanded 48-law kernel has
+776. The two deliberate changes share their targets and counterexample
+requirements with `b2r:prove` via `scripts/b2r-obligations.mjs`. The large
+comparison and the original operand order in `pack` are intentional: do
+not split the vector or rewrite the source inside the verification script.
+
 With the same `B2R_VERIFY` and `RUSTC`, run `node scripts/bench-sheet-abi.mjs`
 to compare the production rectangle call with generated scalar, stock and
 batch calls. The benchmark checks answers and dispatch before timing. Compare
@@ -114,10 +123,28 @@ See `native.rs` for calls; callers still enforce sheet-specific policy.
 `packages/worker/dist/libethercalc_core.rlib` is local to the build host,
 not an npm payload. Use the same rustc and target to link it.
 
+## What is checked at each boundary
+
+* `planPaste` computes proposed dimensions and the entire range charge
+  before committing either. `advanceBudget` keeps separate range and
+  whole-sheet totals. A charge beyond the cap saturates at `cap + 1`;
+  shrinking dimensions cannot refund work. `charge_split` proves the
+  two-step arithmetic, not a theorem about parsing arbitrary commands.
+* The text scanner finds delimiters in JS and carries state across them.
+  It reads a six-event transition table from the kernel once per import.
+  `text_columns_table_exact` and `text_field_table_exact` prove the two
+  samples reconstruct the count for every natural input. Byte-boundary
+  comparisons exercise the actual scanner against a resumable test reader.
+  The Worker still checks the field limit before it clears a field.
+* A repeated blank row costs one position per repetition. Overlapping
+  merges each count in full. Workbook admission checks cumulative cells,
+  merged positions, text and grid extent in that order. The host validates
+  coordinates, decodes the archive and maps refusals to API errors.
+
 ## Where the guarantees stop
 
 `LAWS.bend.in` is input to AnTT, not a Bend proof. `b2r:prove` refuses
-holes, axioms, cached proofs and changes to the 30 required law names.
+holes, axioms, cached proofs and changes to the 48 required law names.
 Natural-number primitives are trusted. Changing the paste rule to the
 smaller span must refute both coverage claims. Counting just one row and
 one column of a rectangle must refute `rectangle_exact`. Both variants
