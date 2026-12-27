@@ -150,6 +150,8 @@ Per-package `stryker.conf.json`. Key settings:
 
 - **testRunner**: `vitest` + explicit `plugins: ["@stryker-mutator/vitest-runner"]` (bun workspaces don't hoist the plugin to cwd's `node_modules` in a way `stryker` picks up without the explicit reference).
 - **coverageAnalysis**: `perTest` — only re-runs the tests that cover each mutated region.
+- **Worker mutation test order**: `packages/worker/test/stryker.config.ts` inherits the Node test config and reorders only the specs Stryker selects. It tries the target's own contract first (including `lib-<name>` and `<name>-handler`), other selected specs next, and broad `room.node.test.ts` / `routes-*` consumers last. `room.node.test.ts` goes first for `room.ts` itself. Ordinary Node and coverage runs keep their usual order.
+  For a fresh full Worker measurement, run `vp run @ethercalc/worker#mutation` in a disposable worktree. PR CI selects packages with `src/` changes; nightly runs the full package matrix. A focused run does not establish a new Worker score or runtime.
 - **thresholds**: per-package, ratcheted to the measured floor. See the "Ratcheting the baseline" section above for the workflow and the table below for current values:
 
   | Package          | break | low (+3) | high (+8) |
