@@ -1,3 +1,4 @@
+// not Bend: existing OOXML/ODF DOM canonicalizer; date1904, sheet-link, cell-type, whitespace and optional-entry policies delegate to ./xlsx-policy/kernel.mjs.
 /**
  * ZIP-archive canonicalization for xlsx/ods matchers.
  *
@@ -44,6 +45,11 @@ import { unzipSync } from 'fflate';
 import { DOMParser } from 'linkedom';
 
 import { HtmlParseError, normalizeDomNode } from './html-canonical.ts';
+import xlsxPolicyKernel, {
+  type CellTypeKind,
+  type Date1904Kind,
+  type EntryKind,
+} from './xlsx-policy/kernel.mjs';
 
 /** xlsx volatile element names keyed by path-within-zip. */
 export const VOLATILE_XLSX_DOCPROPS: Readonly<Record<string, readonly string[]>> = {
@@ -141,7 +147,7 @@ export function canonicalizeZipEntry(
       return canonicalizeWorkbookRelsXml(text, optionalPaths);
     }
     if (path === 'xl/workbook.xml') {
-      return canonicalizeXlsxWorkbookXml(text);
+      return canonicalizeXlsxWorkbookXml(text, allEntries);
     }
     if (isXlsxWorksheetPath(path)) {
       return canonicalizeXlsxWorksheetXml(text, allEntries);
@@ -179,19 +185,28 @@ export function compareZipArchives(
   const eSet = new Set(Object.keys(e.entries!));
   const aSet = new Set(Object.keys(a.entries!));
   const allPaths = [...new Set([...eSet, ...aSet])].sort();
+  const hasWorksheets = (entries: Readonly<Record<string, Uint8Array>>): boolean =>
+    Object.keys(entries).some(isXlsxWorksheetPath);
+  const resolvedSharedStrings = hasWorksheets(e.entries!) && hasWorksheets(a.entries!);
   const comparable: string[] = [];
   const eOnly: string[] = [];
   const aOnly: string[] = [];
   for (const path of allPaths) {
     const inE = eSet.has(path);
     const inA = aSet.has(path);
-    if (inE && inA) {
+    const kind: EntryKind =
+      path === 'xl/sharedStrings.xml' && resolvedSharedStrings && optionalPaths.has(path)
+        ? { $: 'EkResolvedSharedStrings' }
+        : optionalPaths.has(path)
+          ? { $: 'EkOptionalOneSided' }
+          : { $: 'EkRequired' };
+    const decision = xlsxPolicyKernel.entry_compare_decision(kind, inE, inA);
+    if (decision.$ === 'EcdCompare') {
       comparable.push(path);
-      continue;
+    } else if (decision.$ === 'EcdMissingDiff') {
+      if (inE) eOnly.push(path);
+      else aOnly.push(path);
     }
-    if (optionalPaths.has(path)) continue;
-    if (inE) eOnly.push(path);
-    else aOnly.push(path);
   }
   if (eOnly.length > 0 || aOnly.length > 0) {
     return {
@@ -255,16 +270,25 @@ export function canonicalizeWorkbookRelsXml(
   const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
   if (!de) throw new HtmlParseError('linkedom could not parse xml as a rooted document');
   const toRemove: DomElementWithAttrs[] = [];
+  const keptRels: DomElementWithAttrs[] = [];
   walk(de, (el) => {
     if (el.nodeType !== 1) return;
     const name = el.nodeName;
     if (name !== 'Relationship' && !name.endsWith(':Relationship')) return;
     const target = el.getAttribute('Target');
-    if (target && optionalTargets.has(target)) toRemove.push(el);
+    if (target && optionalTargets.has(target)) {
+      toRemove.push(el);
+      return;
+    }
     el.removeAttribute('Id');
+    keptRels.push(el);
   });
   for (const el of toRemove) el.parentNode?.removeChild(el);
   normalizeDomNode(de as unknown as Parameters<typeof normalizeDomNode>[0]);
+  keptRels.sort((a, b) => a.outerHTML.localeCompare(b.outerHTML));
+  for (const rel of keptRels) {
+    (rel.parentNode as unknown as { appendChild(n: DomElementWithAttrs): void }).appendChild(rel);
+  }
   return de.outerHTML;
 }
 
@@ -278,6 +302,7 @@ export function canonicalizeXlsxWorksheetXml(
   const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
   if (!de) throw new HtmlParseError('linkedom could not parse xml as a rooted document');
   const toRemove: DomElementWithAttrs[] = [];
+  const preservedStrings: Array<[DomElementWithAttrs, string]> = [];
   walk(de, (el) => {
     if (el.nodeType !== 1) return;
     const name = el.nodeName;
@@ -301,22 +326,47 @@ export function canonicalizeXlsxWorksheetXml(
     const t = el.getAttribute('t');
     const vEl = firstChildElement(el, 'v');
     if (!vEl) return;
+    const kind: CellTypeKind =
+      t === null
+        ? { $: 'CtkAbsent' }
+        : t === 'n'
+          ? { $: 'CtkNumeric' }
+          : t === 's'
+            ? { $: 'CtkSharedString' }
+            : t === 'str'
+              ? { $: 'CtkDirectString' }
+              : { $: 'CtkOther' };
     if (t === 's') {
       const idx = Number.parseInt(textContent(vEl), 10);
-      const resolved = sharedStrings[idx] ?? '';
-      el.removeAttribute('t');
-      setTextContent(vEl, resolved);
-      return;
+      setTextContent(vEl, sharedStrings[idx] ?? '');
     }
-    if (t === 'str') el.removeAttribute('t');
+    const act = xlsxPolicyKernel.cell_type_action(kind);
+    if (act.$ === 'CtaString') {
+      el.removeAttribute('t');
+      // Comparison-only marker: keep text distinct without retaining the wire type.
+      el.setAttribute('data-ec-string', '1');
+      vEl.removeAttribute('xml:space');
+    } else if (act.$ === 'CtaNumeric') {
+      el.removeAttribute('t');
+    }
+    if (xlsxPolicyKernel.preserve_cell_spaces(act)) {
+      preservedStrings.push([vEl, textContent(vEl)]);
+    }
   });
   for (const el of toRemove) el.parentNode?.removeChild(el);
   normalizeDomNode(de as unknown as Parameters<typeof normalizeDomNode>[0]);
+  for (const [vEl, rawValue] of preservedStrings) {
+    setTextContent(vEl, rawValue);
+  }
   return de.outerHTML;
 }
 
-/** Drop legacy-only workbook metadata that SheetJS omits. */
-export function canonicalizeXlsxWorkbookXml(raw: string): string {
+/** Normalize workbook metadata and resolve worksheet r:id links against workbook rels. */
+export function canonicalizeXlsxWorkbookXml(
+  raw: string,
+  allEntries?: Readonly<Record<string, Uint8Array>>,
+): string {
+  const relMap = parseWorkbookRelTargets(allEntries?.['xl/_rels/workbook.xml.rels']);
   const doc = new DOMParser().parseFromString(raw, 'text/xml');
   const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
   if (!de) throw new HtmlParseError('linkedom could not parse xml as a rooted document');
@@ -324,7 +374,37 @@ export function canonicalizeXlsxWorkbookXml(raw: string): string {
     if (el.nodeType !== 1) return;
     const name = el.nodeName;
     if (name === 'workbookPr' || name.endsWith(':workbookPr')) {
-      el.removeAttribute('date1904');
+      const rawDate = el.getAttribute('date1904');
+      const kind: Date1904Kind =
+        rawDate === null
+          ? { $: 'D1904Absent' }
+          : rawDate === 'false' || rawDate === '0'
+            ? { $: 'D1904False' }
+            : rawDate === 'true' || rawDate === '1'
+              ? { $: 'D1904True' }
+              : { $: 'D1904Other' };
+      const act = xlsxPolicyKernel.date1904_action(kind);
+      if (act.$ === 'D1904Drop') {
+        el.removeAttribute('date1904');
+      } else if (act.$ === 'D1904SetTrue') {
+        el.setAttribute('date1904', 'true');
+      }
+      return;
+    }
+    if (name === 'sheet' || name.endsWith(':sheet')) {
+      const ridAttr = findRelIdAttrName(el);
+      const ridVal = ridAttr ? el.getAttribute(ridAttr) : null;
+      const target = ridVal !== null && relMap !== null ? relMap.get(ridVal) : undefined;
+      const act = xlsxPolicyKernel.sheet_link_action(
+        ridVal !== null,
+        relMap !== null,
+        target !== undefined,
+      );
+      if (act.$ === 'SlaResolveTarget') {
+        el.setAttribute(ridAttr!, target!);
+      } else if (act.$ === 'SlaMarkUnresolved') {
+        el.setAttribute(ridAttr!, `__unresolved__:${ridVal}`);
+      }
     }
   });
   normalizeDomNode(de as unknown as Parameters<typeof normalizeDomNode>[0]);
@@ -487,10 +567,52 @@ function parseXlsxSharedStrings(bytes: Uint8Array | undefined): readonly string[
     if (el.nodeType !== 1) return;
     const name = el.nodeName;
     if (name !== 'si' && !name.endsWith(':si')) return;
-    const tEl = firstChildElement(el, 't');
-    out.push(tEl ? textContent(tEl) : '');
+    out.push(extractSharedStringText(el));
   });
   return out;
+}
+
+function extractSharedStringText(si: DomElementWithAttrs): string {
+  const directT = firstChildElement(si, 't');
+  if (directT) return textContent(directT);
+  let combined = '';
+  for (let i = 0; i < si.childNodes.length; i++) {
+    const child = si.childNodes[i]! as DomElementWithAttrs;
+    if (child.nodeType !== 1 || xmlLocalName(child.nodeName) !== 'r') continue;
+    const runT = firstChildElement(child, 't');
+    if (runT) combined += textContent(runT);
+  }
+  return combined;
+}
+
+function parseWorkbookRelTargets(
+  bytes: Uint8Array | undefined,
+): ReadonlyMap<string, string> | null {
+  if (!bytes) return null;
+  const text = new TextDecoder().decode(bytes);
+  const doc = new DOMParser().parseFromString(text, 'text/xml');
+  const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
+  if (!de) return new Map();
+  const map = new Map<string, string>();
+  walk(de, (el) => {
+    if (el.nodeType !== 1) return;
+    if (xmlLocalName(el.nodeName) !== 'Relationship') return;
+    const id = el.getAttribute('Id');
+    const target = el.getAttribute('Target');
+    if (id && target) {
+      map.set(id, target.replace(/^\/?(?:xl\/)?/, ''));
+    }
+  });
+  return map;
+}
+
+function findRelIdAttrName(el: DomElementWithAttrs): string | null {
+  const attrs = (el as unknown as { attributes: ArrayLike<{ name: string }> }).attributes;
+  for (let i = 0; i < attrs.length; i++) {
+    const name = attrs[i]!.name;
+    if (name === 'r:id' || name.endsWith(':id')) return name;
+  }
+  return null;
 }
 
 function firstChildElement(

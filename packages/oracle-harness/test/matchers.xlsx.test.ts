@@ -269,6 +269,7 @@ describe('zip-canonical helpers', () => {
     const out = canonicalizeZipEntry('xl/worksheets/sheet1.xml', new TextEncoder().encode(xml), {});
     expect(out).toContain('<v>x</v>');
     expect(out).not.toContain('t="str"');
+    expect(out).toContain('data-ec-string="1"');
   });
 
   it('canonicalizeXlsxWorksheetXml handles namespace-prefixed worksheet scaffolding', () => {
@@ -283,6 +284,7 @@ describe('zip-canonical helpers', () => {
     expect(out).not.toContain('ignoredErrors');
     expect(out).toContain('ref="A1"');
     expect(out).not.toContain('t="str"');
+    expect(out).toContain('data-ec-string="1"');
     expect(out).toContain('<x:v>value</x:v>');
   });
 
@@ -422,5 +424,130 @@ describe('matchXlsx', () => {
   it('fails loudly when expected is null', () => {
     const r = matchXlsx({ expectedBase64: null, actualBytes: buildBasicXlsx() });
     expect(r).toMatch(/null/);
+  });
+
+  it('catches worksheet link swaps, date1904 epoch, text-vs-number, preserved spaces and rich shared strings', () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const makeBook = (opts: {
+      date1904?: string;
+      rel1Target?: string;
+      rel2Target?: string;
+      northRid?: string;
+      southRid?: string;
+      sheet1Xml?: string;
+      sheet2Xml?: string;
+      sstXml?: string;
+      metadataXml?: string;
+    }) => {
+      const wbPr = opts.date1904 !== undefined ? `<workbookPr date1904="${opts.date1904}"/>` : '<workbookPr/>';
+      const files: Record<string, Uint8Array> = {
+        'xl/workbook.xml': enc(
+          `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${wbPr}<sheets><sheet name="North" sheetId="1" r:id="${opts.northRid ?? 'rId1'}"/><sheet name="South" sheetId="2" r:id="${opts.southRid ?? 'rId2'}"/></sheets></workbook>`,
+        ),
+        'xl/_rels/workbook.xml.rels': enc(
+          `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${opts.rel1Target ?? 'worksheets/sheet1.xml'}"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${opts.rel2Target ?? 'worksheets/sheet2.xml'}"/></Relationships>`,
+        ),
+        'xl/worksheets/sheet1.xml': enc(
+          opts.sheet1Xml ??
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="n"><v>101</v></c></row></sheetData></worksheet>',
+        ),
+        'xl/worksheets/sheet2.xml': enc(
+          opts.sheet2Xml ??
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>202</v></c></row></sheetData></worksheet>',
+        ),
+      };
+      if (opts.sstXml !== undefined) files['xl/sharedStrings.xml'] = enc(opts.sstXml);
+      if (opts.metadataXml !== undefined) files['xl/metadata.xml'] = enc(opts.metadataXml);
+      return zipSync(files);
+    };
+
+    const base = makeBook({});
+    // 1. Swapping rels targets without updating workbook.xml must be reported.
+    const swappedLinks = makeBook({ rel1Target: 'worksheets/sheet2.xml', rel2Target: 'worksheets/sheet1.xml' });
+    expect(matchXlsx({ expectedBase64: encodeBase64(base), actualBytes: swappedLinks })).toMatch(/workbook\.xml/);
+
+    // 2. Renumbering both workbook.xml and rels consistently must match.
+    const renumbered = makeBook({
+      northRid: 'rId2',
+      southRid: 'rId1',
+      rel1Target: 'worksheets/sheet2.xml',
+      rel2Target: 'worksheets/sheet1.xml',
+    });
+    expect(matchXlsx({ expectedBase64: encodeBase64(base), actualBytes: renumbered })).toBeNull();
+
+    // Unresolved r:id must be marked distinctly.
+    const dangling = makeBook({ northRid: 'rId99' });
+    expect(matchXlsx({ expectedBase64: encodeBase64(base), actualBytes: dangling })).toMatch(/__unresolved__:rId99/);
+
+    // 3. date1904 true/1 differs from false/0/absent, while true==1 and false==0==absent.
+    const d1900False = makeBook({ date1904: 'false' });
+    const d1900Zero = makeBook({ date1904: '0' });
+    const d1904True = makeBook({ date1904: 'true' });
+    const d1904One = makeBook({ date1904: '1' });
+    const dOther = makeBook({ date1904: 'maybe' });
+    expect(matchXlsx({ expectedBase64: encodeBase64(base), actualBytes: d1900False })).toBeNull();
+    expect(matchXlsx({ expectedBase64: encodeBase64(d1900False), actualBytes: d1900Zero })).toBeNull();
+    expect(matchXlsx({ expectedBase64: encodeBase64(d1904True), actualBytes: d1904One })).toBeNull();
+    expect(matchXlsx({ expectedBase64: encodeBase64(d1900False), actualBytes: d1904True })).toMatch(/date1904/);
+    expect(matchXlsx({ expectedBase64: encodeBase64(d1900False), actualBytes: dOther })).toMatch(/maybe/);
+
+    // 4. Number 42 vs text "42" and leading/trailing spaces must differ; t="b" stays intact.
+    const num42 = makeBook({
+      sheet1Xml:
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c><c r="B1" t="b"><v>1</v></c></row></sheetData></worksheet>',
+    });
+    const str42 = makeBook({
+      sheet1Xml:
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="b"><v>1</v></c></row></sheetData></worksheet>',
+      sstXml: '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>42</t></si></sst>',
+    });
+    const spaced = makeBook({
+      sheet1Xml:
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="b"><v>1</v></c></row></sheetData></worksheet>',
+      sstXml:
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t xml:space="preserve">  42  </t></si></sst>',
+    });
+    expect(matchXlsx({ expectedBase64: encodeBase64(num42), actualBytes: str42 })).toMatch(/sheet1\.xml/);
+    expect(matchXlsx({ expectedBase64: encodeBase64(str42), actualBytes: spaced })).toMatch(/sheet1\.xml/);
+
+    // 5. Rich shared strings (<si><r><t>) swap must differ; reindexed sharedStrings must match.
+    const richA = makeBook({
+      sheet1Xml:
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>',
+      sstXml:
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><t>Al</t></r><r><t>pha</t></r></si><si><r><t>Be</t></r><r><t>ta</t></r></si></sst>',
+    });
+    const richSwapped = makeBook({
+      sheet1Xml:
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="A2" t="s"><v>0</v></c></row></sheetData></worksheet>',
+      sstXml:
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><t>Al</t></r><r><t>pha</t></r></si><si><r><t>Be</t></r><r><t>ta</t></r></si></sst>',
+    });
+    const richReindexed = makeBook({
+      sheet1Xml:
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="A2" t="s"><v>0</v></c></row></sheetData></worksheet>',
+      sstXml:
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><t>Be</t></r><r><t>ta</t></r></si><si><r><t>Al</t></r><r><t>pha</t></r></si></sst>',
+    });
+    expect(matchXlsx({ expectedBase64: encodeBase64(richA), actualBytes: richSwapped })).toMatch(/sheet1\.xml/);
+    expect(matchXlsx({ expectedBase64: encodeBase64(richA), actualBytes: richReindexed })).toBeNull();
+
+    // 6. Anti-overcorrection: one-sided xl/metadata.xml is skipped, two-sided diff is caught.
+    const meta1 = makeBook({ metadataXml: '<metadata fDynamic="1"/>' });
+    const meta2 = makeBook({ metadataXml: '<metadata fDynamic="0"/>' });
+    expect(matchXlsx({ expectedBase64: encodeBase64(base), actualBytes: meta1 })).toBeNull();
+    expect(matchXlsx({ expectedBase64: encodeBase64(meta1), actualBytes: meta2 })).toMatch(/metadata\.xml/);
+
+    // 7. Edge branches: sheet without r:id, workbook without rels, empty rels, phonetic <rPh> & empty <r/>.
+    const wbNoLink = `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Bare" sheetId="1"/></sheets></workbook>`;
+    expect(canonicalizeXlsxWorkbookXml(wbNoLink)).toContain('name="Bare"');
+    const wbEmptyRels = `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" r:id="rId1"/></sheets></workbook>`;
+    expect(canonicalizeXlsxWorkbookXml(wbEmptyRels, { 'xl/_rels/workbook.xml.rels': enc('') })).toContain('__unresolved__:rId1');
+    expect(canonicalizeXlsxWorkbookXml(wbEmptyRels, { 'xl/_rels/workbook.xml.rels': enc('<Relationships><Relationship Target=only.xml/></Relationships>') })).toContain('__unresolved__:rId1');
+    const sstRichEdge = enc(
+      '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si> <r><t>Hi</t></r><r/><rPh><t>skip</t></rPh></si></sst>',
+    );
+    const wsRichEdge = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>';
+    expect(canonicalizeXlsxWorksheetXml(wsRichEdge, { 'xl/sharedStrings.xml': sstRichEdge })).toContain('<v>Hi</v>');
   });
 });
