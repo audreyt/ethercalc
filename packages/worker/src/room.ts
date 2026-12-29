@@ -1,3 +1,5 @@
+// not Bend: Durable Object storage and HTTP; title selection runs in the sheet-title core.
+import { allocateSheetTitles, cutText } from "./lib/sheet-title.ts";
 /**
  * RoomDO — one Durable Object per spreadsheet room.
  *
@@ -1973,7 +1975,7 @@ export class RoomDO implements DurableObject {
         ) {
           return plainResponse("sheets array required", 400);
         }
-        titles.push(sheet.title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH));
+        titles.push(cutText(sheet.title, MAX_MULTI_SHEET_TITLE_LENGTH));
       }
       if (titles.length > MAX_MULTI_SHEETS) {
         return plainResponse(`workbook exceeds ${MAX_MULTI_SHEETS} sheets (${titles.length})`, 413);
@@ -2028,13 +2030,13 @@ export class RoomDO implements DurableObject {
           }
           const existingLinks: string[] = [];
           const currentTitles: string[] = [];
-          for (const row of grid.slice(1)) {
+          for (const [index, row] of grid.slice(1).entries()) {
             const link = row[0];
             if (!link) continue;
             existingLinks.push(link);
             // A TOC cell can hold text of any length, so only the part within
             // the shared title limit is compared, just as the client's tabs show it.
-            currentTitles.push((row[1] ?? "").slice(0, MAX_MULTI_SHEET_TITLE_LENGTH));
+            currentTitles.push(cutText(row[1] || `Sheet${index + 1}`, MAX_MULTI_SHEET_TITLE_LENGTH));
           }
           const pendingCount = live.reduce(
             (sum, reservation) => sum + reservation.sheets.length,
@@ -2074,19 +2076,12 @@ export class RoomDO implements DurableObject {
           for (const reservation of live) {
             currentTitles.push(...reservation.sheets.map((sheet) => sheet.title));
           }
-          const taken = new Set(currentTitles.map((candidate) => candidate.toLowerCase()));
-          const sheets: ReservedSheet[] = [];
-          for (let index = 0; index < titles.length; index++) {
-            const childIndex = firstIndex + index;
-            const preferred = titles[index]!.trim() || `Sheet${childIndex}`;
-            let title = preferred;
-            if (taken.has(title.toLowerCase())) {
-              title = `${title}_${childIndex}`;
-            }
-            taken.add(title.toLowerCase());
-            const subroom = `${roomName}.${childIndex}`;
-            sheets.push({ subroom, link: `/${subroom}`, title });
-          }
+          const sheets: ReservedSheet[] = allocateSheetTitles(titles, firstIndex, currentTitles).map(
+            (title, offset) => {
+              const subroom = `${roomName}.${firstIndex + offset}`;
+              return { subroom, link: `/${subroom}`, title };
+            },
+          );
           const reservation: Reservation = {
             uid,
             createdAt: now,

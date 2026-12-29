@@ -1,0 +1,16 @@
+[
+  {"fn": "probe_first_free", "args": [0, 0], "expected": 0},
+  {"fn": "probe_first_free", "args": [1, 0], "expected": 0},
+  {"fn": "probe_first_free", "args": [1, 1], "expected": 1},
+  {"fn": "probe_first_free", "args": [2, 0], "expected": 0},
+  {"fn": "probe_first_free", "args": [2, 1], "expected": 1},
+  {"fn": "probe_first_free", "args": [2, 2], "expected": 0},
+  {"fn": "probe_first_free", "args": [2, 3], "expected": 2},
+  {"fn": "probe_first_free", "args": [4, 7], "expected": 3},
+  {"fn": "probe_first_free", "args": [4, 11], "expected": 2},
+  {"fn": "probe_first_free", "args": [4, 15], "expected": 4},
+  {"fn": "probe_first_free", "args": [8, 254], "expected": 0},
+  {"fn": "probe_first_free", "args": [8, 127], "expected": 7},
+  {"fn": "probe_first_free", "args": [20, 524287], "expected": 19},
+  {"fn": "probe_first_free", "args": [20, 1048574], "expected": 0}
+]

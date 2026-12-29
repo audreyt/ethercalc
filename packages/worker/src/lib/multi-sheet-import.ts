@@ -1,4 +1,5 @@
 // not Bend: workbook and save I/O, bounds enforced through generated kernels.
+import { allocateSheetTitles, cutText } from './sheet-title.ts';
 import bounds, { type FormulaState } from './import-bounds/kernel.mjs';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
@@ -388,24 +389,12 @@ export function enforceTextImportLimits(
   }
 }
 
-function uniqueTitle(
-  preferred: string,
-  nextIdx: number,
-  taken: ReadonlySet<string>,
-): string {
-  let title = preferred.trim() || `Sheet${nextIdx}`;
-  if (taken.has(title.toLowerCase())) {
-    title = `${title}_${nextIdx}`;
-  }
-  return title;
-}
-
 /**
  * Copy out the leading {@link MAX_MULTI_SHEET_TITLE_LENGTH} code units of a
  * title. A bare `slice` is a view in V8 and pins the whole text it came from.
  */
 function clampTitle(title: string): string {
-  return [...title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH)].join('');
+  return [...cutText(title, MAX_MULTI_SHEET_TITLE_LENGTH)].join('');
 }
 
 export function buildMultiSheetImport(
@@ -572,21 +561,11 @@ export function buildMultiSheetAppendImport(
   const startMax = getMaxSubsheetIndex(existingLinks, room);
   const firstIndex = startMax + 1;
   const saves = plan.materializeSaves(room, firstIndex);
-  const taken = new Set(existingTitles.map((t) => t.toLowerCase()));
-  const subSheets: MultiSheetAppendSheet[] = [];
-
-  for (let i = 0; i < plan.count; i++) {
-    const nextIdx = firstIndex + i;
-    const subroom = `${room}.${nextIdx}`;
-    const title = uniqueTitle(plan.preferredTitles[i]!, nextIdx, taken);
-    taken.add(title.toLowerCase());
-    subSheets.push({
-      subroom,
-      save: saves[i]!,
-      link: `/${subroom}`,
-      title,
-    });
-  }
-
-  return { subSheets };
+  const titles = allocateSheetTitles(plan.preferredTitles, firstIndex, existingTitles);
+  return {
+    subSheets: titles.map((title, offset) => {
+      const subroom = `${room}.${firstIndex + offset}`;
+      return { subroom, save: saves[offset]!, link: `/${subroom}`, title };
+    }),
+  };
 }
