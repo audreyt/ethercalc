@@ -1,3 +1,4 @@
+// not Bend: existing CLI argv adapter; numeric flag acceptance delegates to ./int-flag/kernel.mjs.
 /**
  * Legacy flag parser for `bin/ethercalc` (§13 Q6).
  *
@@ -8,6 +9,8 @@
  * or throws `CliError` with a message suitable for stderr. No process
  * interaction; the orchestrator in `index.ts` owns I/O and exit codes.
  */
+
+import intFlagKernel, { type DigitOrd } from './int-flag/kernel.mjs';
 
 /**
  * Shape of the parsed command line after legacy flag normalization.
@@ -66,6 +69,63 @@ const BOOL_FLAGS: Record<string, keyof ParsedFlags> = {
   '-h': 'help',
 };
 
+function parseNonNegativeSafeInt(flag: string, value: string | undefined): number {
+  let badChar = false;
+  let hasDigits = false;
+  let sigLen = 0;
+  let ord: DigitOrd = { $: 'DoEqual' };
+  let acc = 0;
+  if (value !== undefined) {
+    let start = 0;
+    let end = value.length;
+    while (start < end && intFlagKernel.is_ascii_space(value.charCodeAt(start))) {
+      start += 1;
+    }
+    while (end > start && intFlagKernel.is_ascii_space(value.charCodeAt(end - 1))) {
+      end -= 1;
+    }
+    for (let j = start; j < end; j += 1) {
+      const code = value.charCodeAt(j);
+      if (!intFlagKernel.is_ascii_digit(code)) {
+        badChar = true;
+        break;
+      }
+      hasDigits = true;
+      const digit = code - 48;
+      if (sigLen > 0 || digit !== 0) {
+        if (sigLen < 16) {
+          ord = intFlagKernel.step_safe_digit(ord, sigLen, digit);
+        }
+        if (sigLen < 17) {
+          sigLen += 1;
+        }
+        if (sigLen <= 16) {
+          acc = acc * 10 + digit;
+        }
+      }
+    }
+  }
+  const lenClass = intFlagKernel.classify_sig_len(sigLen);
+  const verdict = intFlagKernel.decide_int_flag(
+    value !== undefined,
+    badChar,
+    hasDigits,
+    lenClass,
+    ord,
+  );
+  switch (verdict.$) {
+    case 'IfvAccept':
+      return acc;
+    case 'IfvMissing':
+      throw new CliError(`${flag} requires a value`);
+    case 'IfvEmpty':
+    case 'IfvBadFormat':
+      throw new CliError(`${flag} expects a non-negative integer, got "${value}"`);
+    case 'IfvUnsafeInt':
+      throw new CliError(`${flag} expects a safe non-negative integer, got "${value}"`);
+  }
+}
+
 /**
  * Parse argv (minus `node` + script name) into a `ParsedFlags`.
  *
@@ -114,13 +174,7 @@ export function parseFlags(argv: readonly string[]): ParsedFlags {
     }
     if (Object.prototype.hasOwnProperty.call(NUMBER_FLAGS, flag)) {
       const value = inlineValue !== undefined ? inlineValue : argv[i + 1];
-      if (value === undefined) {
-        throw new CliError(`${flag} requires a value`);
-      }
-      const n = Number(value);
-      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
-        throw new CliError(`${flag} expects a non-negative integer, got "${value}"`);
-      }
+      const n = parseNonNegativeSafeInt(flag, value);
       const key = NUMBER_FLAGS[flag] as keyof ParsedFlags;
       (out as Record<string, unknown>)[key] = n;
       i += inlineValue !== undefined ? 1 : 2;
