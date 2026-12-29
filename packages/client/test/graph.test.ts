@@ -993,6 +993,95 @@ describe('drawHorizontalBar', () => {
     // No fillRects because values[] is empty.
     expect(ctx.calls.filter((c) => c[0] === 'fillRect')).toHaveLength(0);
   });
+
+  it('keeps all-negative, mixed, positive and all-zero horizontal bars inside canvas bounds', () => {
+    const runSeries = (vals: number[]) => {
+      const env = setupChartEnv('horizontalbar');
+      env.host.SocialCalc.rcColname = (n) => (n === 2 ? 'B' : 'A');
+      env.host.SocialCalc.ParseRange = () => ({
+        cr1: { col: 2, row: 1 },
+        cr2: { col: 2, row: vals.length },
+      });
+      env.ss.sheet.GetAssuredCell = (cr: string) =>
+        cr.startsWith('B')
+          ? { valuetype: 'n', datavalue: vals[Number(cr.slice(1)) - 1]! }
+          : { valuetype: 't', datavalue: 'L' + cr.slice(1) };
+      installGraph(env.host);
+      env.win.DoGraph!(false, false);
+      const ctx = env.doc.getElementById('myBarCanvas')!._ctx!;
+      return {
+        rects: ctx.calls.filter((c) => c[0] === 'fillRect').map((c) => c[1] as number[]),
+        moves: ctx.calls.filter((c) => c[0] === 'moveTo').map((c) => c[1] as number[]),
+      };
+    };
+
+    const pos = runSeries([30, 15, 10]);
+    expect(pos.moves).toHaveLength(0);
+    expect(pos.rects).toEqual([
+      [0, 0, 450, 129],
+      [0, 129, 225, 129],
+      [0, 258, 150, 129],
+    ]);
+
+    const neg = runSeries([-30, -15, -10]);
+    expect(neg.moves).toEqual([[450, 0]]);
+    expect(neg.rects).toEqual([
+      [0, 0, 450, 129],
+      [225, 129, 225, 129],
+      [300, 258, 150, 129],
+    ]);
+
+    const mixed = runSeries([-30, 0, 15]);
+    expect(mixed.moves).toEqual([[300, 0]]);
+    expect(mixed.rects).toEqual([
+      [0, 0, 300, 129],
+      [300, 129, 0, 129],
+      [300, 258, 150, 129],
+    ]);
+
+    const zeros = runSeries([0, 0, 0]);
+    expect(zeros.moves).toHaveLength(0);
+    expect(zeros.rects).toEqual([
+      [0, 0, 0, 129],
+      [0, 129, 0, 129],
+      [0, 258, 0, 129],
+    ]);
+  });
+
+  it('keeps dense horizontal and vertical bars positive, monotonic and within canvas bounds', () => {
+    for (const [kind, counts, limit] of [
+      ['horizontalbar', [100, 101, 501], 400],
+      ['verticalbar', [125, 126, 501], 500],
+    ] as const) {
+      for (const n of counts) {
+        const env = setupChartEnv(kind);
+        env.host.SocialCalc.rcColname = (n) => (n === 2 ? 'B' : 'A');
+        env.host.SocialCalc.ParseRange = () => ({
+          cr1: { col: 2, row: 1 },
+          cr2: { col: 2, row: n },
+        });
+        env.ss.sheet.GetAssuredCell = (cr: string) =>
+          cr.startsWith('B')
+            ? { valuetype: 'n', datavalue: 5 }
+            : { valuetype: 't', datavalue: 'L' + cr.slice(1) };
+        installGraph(env.host);
+        env.win.DoGraph!(false, false);
+        const ctx = env.doc.getElementById('myBarCanvas')!._ctx!;
+        const rects = ctx.calls.filter((c) => c[0] === 'fillRect').map((c) => c[1] as number[]);
+        expect(rects).toHaveLength(n);
+        let prev = -1;
+        for (const [x, y, w, h] of rects) {
+          const start = kind === 'horizontalbar' ? y! : x!;
+          const size = kind === 'horizontalbar' ? h! : w!;
+          expect(size).toBeGreaterThan(0);
+          expect(start).toBeGreaterThanOrEqual(0);
+          expect(start).toBeGreaterThan(prev);
+          expect(start + size).toBeLessThanOrEqual(limit + 1e-9);
+          prev = start;
+        }
+      }
+    }
+  });
 });
 
 describe('drawPieChart', () => {

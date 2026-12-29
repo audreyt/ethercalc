@@ -1,3 +1,4 @@
+// not Bend: existing Canvas/DOM chart renderer; slot layout and signed axis placement delegate to ./graph-layout/kernel.mjs.
 /**
  * Graph / chart integration — port of `src/player-graph.ls`.
  *
@@ -20,6 +21,7 @@
  */
 
 import type { SocialCalcGlobal, SpreadsheetLike } from './types.ts';
+import graphLayoutKernel, { type ValueSign } from './graph-layout/kernel.mjs';
 
 // ─── Graph plumbing types ────────────────────────────────────────────────
 
@@ -520,7 +522,10 @@ function drawVerticalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     const maxheight = canv.height - 60;
     const totalwidth = canv.width;
     palette.reset();
-    const eachwidth = Math.floor(totalwidth / (values.length || 1)) - 4 || 1;
+    const layoutMode = graphLayoutKernel.slot_mode(totalwidth, values.length);
+    const legacyStep = layoutMode.$ === 'SmLegacy'
+      ? graphLayoutKernel.legacy_bar_step(totalwidth, values.length)
+      : 0;
     const zeroLine = maxheight * ((maxval ?? 0) / (((maxval ?? 0) - (minval ?? 0)) || 1)) + 30;
     const yScale = maxheight / (((maxval ?? 0) - (minval ?? 0)) || 1);
     ctx.lineWidth = 5;
@@ -528,11 +533,13 @@ function drawVerticalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     ctx.lineTo(canv.width, zeroLine);
     ctx.stroke();
     for (let i = 0; i < values.length; i++) {
+      const barX = layoutMode.$ === 'SmLegacy' ? i * legacyStep : (i * totalwidth) / values.length;
+      const barW = layoutMode.$ === 'SmLegacy' ? legacyStep : totalwidth / values.length;
       ctx.fillStyle = '#' + palette.getBarColor();
-      ctx.fillRect(i * eachwidth, zeroLine - yScale * values[i]!, eachwidth, yScale * values[i]!);
+      ctx.fillRect(barX, zeroLine - yScale * values[i]!, barW, yScale * values[i]!);
       // Labels are pushed in lockstep with values; the `?? ''` fallback is a
       // defensive guard never triggered by collectValues.
-      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', i * eachwidth + 4, zeroLine + 16);
+      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', barX + 4, zeroLine + 16);
     }
   };
 }
@@ -551,15 +558,59 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     if (!ctx) return;
     ctx.font = '10pt bold Arial';
     palette.reset();
-    const each = Math.floor(canv.height / (values.length || 1)) - 4 || 1;
-    let max = 0;
-    for (const v of values) if (v > max) max = v;
+    const avail = canv.width - 50;
+    const layoutMode = graphLayoutKernel.slot_mode(canv.height, values.length);
+    const legacyStep = layoutMode.$ === 'SmLegacy'
+      ? graphLayoutKernel.legacy_bar_step(canv.height, values.length)
+      : 0;
+    let maxval = 0;
+    let minval = 0;
+    let hasPos = false;
+    let hasNeg = false;
+    for (const v of values) {
+      if (v > maxval) maxval = v;
+      if (v < minval) minval = v;
+      if (v > 0) hasPos = true;
+      if (v < 0) hasNeg = true;
+    }
+    const regime = graphLayoutKernel.axis_regime(hasNeg, hasPos);
+    const span = maxval - minval;
+    let zeroX = 0;
+    let xScale = 0;
+    if (regime.$ === 'ArPositiveOnly') {
+      xScale = avail / maxval;
+    } else if (regime.$ === 'ArNegativeOnly') {
+      zeroX = avail;
+      xScale = avail / -minval;
+    } else if (regime.$ === 'ArMixed') {
+      zeroX = (-minval / span) * avail;
+      xScale = avail / span;
+    }
+    if (graphLayoutKernel.show_zero_axis(regime)) {
+      ctx.beginPath();
+      ctx.moveTo(zeroX, 0);
+      ctx.lineTo(zeroX, canv.height);
+      ctx.stroke();
+    }
     for (let i = 0; i < values.length; i++) {
+      const barY = layoutMode.$ === 'SmLegacy' ? i * legacyStep : (i * canv.height) / values.length;
+      const barH = layoutMode.$ === 'SmLegacy' ? legacyStep : canv.height / values.length;
+      const v = values[i]!;
+      const sign: ValueSign = v < 0 ? { $: 'VsNeg' } : v > 0 ? { $: 'VsPos' } : { $: 'VsZero' };
+      const place = graphLayoutKernel.bar_placement(regime, sign);
+      let barX = zeroX;
+      let barW = 0;
+      if (place.$ === 'BpRightOfZero') {
+        barW = v * xScale;
+      } else if (place.$ === 'BpLeftOfZero') {
+        barW = -v * xScale;
+        barX = zeroX - barW;
+      }
       ctx.fillStyle = '#' + palette.getBarColor();
-      ctx.fillRect(0, i * each, (values[i]! / (max || 1)) * (canv.width - 50), each);
+      ctx.fillRect(barX, barY, barW, barH);
       ctx.fillStyle = '#000';
       // Labels pushed 1:1 with values — `?? ''` is defensive-only.
-      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', 4, i * each + each / 2);
+      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', 4, barY + barH / 2);
     }
   };
 }
