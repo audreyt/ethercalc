@@ -1,3 +1,4 @@
+// not Bend: React renders the existing workbook service's add and refresh results.
 import { useCallback, useReducer, useRef, type FC } from 'react';
 import { frameAwareFetch } from '@ethercalc/shared';
 import { HackFoldr } from './Foldr.ts';
@@ -42,6 +43,7 @@ export const App: FC<AppProps> = ({
   const [state, dispatch] = useReducer(reducer, foldr, createInitialState);
   const firstFocusUsed = useRef(false);
   const importQueue = useRef<Promise<void>>(Promise.resolve());
+  const notify = alertImpl ?? ((message: string) => window.alert(message));
   const onFirstFocus = useCallback(() => {
     firstFocusUsed.current = true;
   }, []);
@@ -51,6 +53,8 @@ export const App: FC<AppProps> = ({
   useTocPoll(foldr, onTocSync);
 
   const clampedIndex = Math.max(0, Math.min(state.activeIndex, foldr.lastIndex()));
+  const displayedLink = foldr.rows[clampedIndex]?.link;
+  const canDelete = () => foldr.size() > 1;
 
   const handleChange = (next: number): void => {
     dispatch({ type: 'setActive', index: next });
@@ -58,7 +62,10 @@ export const App: FC<AppProps> = ({
 
   const handleAdd = async (): Promise<void> => {
     const next = computeNextRow(foldr, index);
-    await foldr.push(next);
+    if (!(await foldr.pushChecked(next))) {
+      notify('Could not confirm the new sheet. Check the tabs before trying again.');
+      return;
+    }
     dispatch({ type: 'bumpRev+setActive', index: foldr.lastIndex() });
   };
 
@@ -80,7 +87,12 @@ export const App: FC<AppProps> = ({
   };
 
   const handleDelete = async (): Promise<void> => {
-    const current = foldr.rows[clampedIndex]!;
+    const current = foldr.rows[clampedIndex];
+    // A refresh can replace the rows before React has redrawn the tab strip.
+    if (!current || current.link !== displayedLink || !canDelete()) {
+      onTocSync();
+      return;
+    }
     const title = current.title;
     const confirmFn = confirmImpl ?? ((m) => window.confirm(m));
     if (!confirmFn(`Really delete?\n${title}`)) return;
@@ -89,7 +101,8 @@ export const App: FC<AppProps> = ({
   };
   const handleImport = (file: File): void => {
     importQueue.current = importQueue.current.then(async () => {
-      await foldr.refreshToc();
+      // A peer's changes still need to render if the upload is refused.
+      if (await foldr.refreshToc()) onTocSync();
       const ok = await appendImportedWorkbook({
         foldr,
         index,
@@ -97,13 +110,12 @@ export const App: FC<AppProps> = ({
         auth: auth ?? null,
         file,
         fetchImpl: fetchImpl ?? frameAwareFetch(globalThis),
-        alertImpl: alertImpl ?? ((message) => window.alert(message)),
+        alertImpl: notify,
       });
       if (ok) dispatch({ type: 'bumpRev+setActive', index: foldr.lastIndex() });
     });
   };
 
-  const canDelete = foldr.size() > 1;
   const navClass = [styles['nav'], isReadOnly ? styles['readonly'] : '']
     .filter(Boolean)
     .join(' ');
@@ -125,7 +137,7 @@ export const App: FC<AppProps> = ({
       />
       {isReadOnly ? null : (
         <Buttons
-          canDelete={canDelete}
+          canDelete={canDelete()}
           onAdd={handleAdd}
           onImport={handleImport}
           onRename={handleRename}
