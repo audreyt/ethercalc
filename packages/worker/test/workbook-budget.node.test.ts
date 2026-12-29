@@ -97,24 +97,42 @@ describe('workbook refusal order', () => {
   const sparse = Array.from({ length: 10 }, () => sparseSheet(200_000));
   const text: Sheet = { '!ref': 'A1', A1: { t: 's', v: 'x'.repeat(9) } };
 
-  it('charges sparse sheets for their extent, exactly', () => {
+  it('accepts sparse sheets whose combined extent is exactly the grid ceiling', () => {
     expect(refusal(sparse)).toBeNull();
+  });
+
+  it('refuses one more sparse sheet past the grid ceiling', () => {
     const error = refusal([...sparse, { '!ref': 'A1', A1: { t: 'n', v: 1 } }]);
     expect(error).toBeInstanceOf(ImportDimensionsTooLargeError);
     expect((error as ImportDimensionsTooLargeError).rows).toBe(2_000_001);
   });
 
-  it('names cells, then merges, then text, then grid positions', () => {
-    const half = Object.fromEntries(
-      Array.from({ length: 100_001 }, (_, i) => [`A${i + 1}`, { t: 'n', v: 1 }]),
+  const halfCells = (): Sheet => Object.fromEntries(
+    Array.from({ length: 100_001 }, (_, i) => [`A${i + 1}`, { t: 'n', v: 1 }]),
+  );
+
+  it('names cells before merges, text, and grid positions', () => {
+    const half = halfCells();
+    expect(refusal([half, half, merged, text, ...sparse], 8)).toEqual(
+      new ImportTooLargeError(200_002 + 1 + 1 + 20),
     );
-    const everything = [half, half, merged, text, ...sparse];
-    expect(refusal(everything, 8)).toEqual(new ImportTooLargeError(200_002 + 1 + 1 + 20));
-    expect(refusal(everything.slice(2), 8)).toEqual(new ImportTooLargeError(250_000));
-    const error = refusal(everything.slice(3), 8);
+  });
+
+  it('names merges before text and grid positions', () => {
+    expect(refusal([merged, text, ...sparse], 8)).toEqual(new ImportTooLargeError(250_000));
+  });
+
+  it('names text before grid positions', () => {
+    const error = refusal([text, ...sparse], 8);
     expect(error).toBeInstanceOf(ImportArchiveTooLargeError);
     expect(error).toMatchObject({ byteCount: 9, limit: 8 });
-    expect(refusal(everything.slice(3), 9)).toBeInstanceOf(ImportDimensionsTooLargeError);
+  });
+
+  it('names grid positions once cells, merges, and text fit', () => {
+    expect(refusal([text, ...sparse], 9)).toBeInstanceOf(ImportDimensionsTooLargeError);
+  });
+
+  it('accepts a text cell that exactly meets the text ceiling', () => {
     expect(refusal([text], 9)).toBeNull();
   });
 });
