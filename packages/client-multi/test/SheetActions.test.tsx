@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vite-plus/test';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../src/App.tsx';
 import { HackFoldr } from '../src/Foldr.ts';
+import { DEFAULT_TOC_POLL_MS } from '../src/useTocPoll.ts';
 
 function openWorkbook(fetchImpl: typeof fetch) {
   const foldr = new HackFoldr('http://localhost', { fetchImpl });
@@ -99,3 +100,35 @@ for (const peerRows of [
     expect(button.hasAttribute('disabled')).toBe(peerRows.length === 1);
   });
 }
+
+it('stays on the selected sheet while a peer moves, removes and adds tabs', async () => {
+  vi.useFakeTimers();
+  try {
+    let peerRows = [['/room.1', 'A'], ['/room.2', 'B']];
+    const { foldr } = openWorkbook(async () => Response.json([['#url', '#title'], ...peerRows]));
+    const selected = () => foldr.rows[
+      screen.getAllByRole('tab').findIndex(tab => tab.getAttribute('aria-selected') === 'true')
+    ]?.link;
+    await act(async () => {
+      // Radix selects a tab on the press, before the click.
+      fireEvent.mouseDown(screen.getByRole('tab', { name: 'B' }), { button: 0 });
+    });
+    expect(selected()).toBe('/room.2');
+
+    for (const [rows, expected] of [
+      [[['/room.2', 'B'], ['/room.1', 'A']], '/room.2'],
+      [[['/room.3', 'B'], ['/room.1', 'A'], ['/room.2', 'B']], '/room.2'],
+      [[['/room.2', 'B']], '/room.2'],
+      [[['/room.4', 'D'], ['/room.5', 'E']], '/room.4'],
+    ] as const) {
+      peerRows = rows.map(row => [...row]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DEFAULT_TOC_POLL_MS);
+      });
+      expect(foldr.links()).toEqual(rows.map(row => row[0]));
+      expect(selected()).toBe(expected);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

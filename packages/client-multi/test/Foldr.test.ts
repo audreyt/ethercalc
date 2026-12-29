@@ -1,3 +1,4 @@
+// not Bend: checks requests and parsed rows; which rows become tabs is decided in ../src/tab-strip/kernel.mjs.
 import { describe, it, expect, vi, beforeEach } from 'vite-plus/test';
 import {
   encodeSocialCalcText,
@@ -805,6 +806,27 @@ describe('HackFoldr', () => {
       ).resolves.toBe(false);
       expect(calls).toHaveLength(0);
     });
+
+    it('shows the new sheet once when a refresh lists it before the answer arrives', async () => {
+      let toc = [['#url', '#title'], ['/r.1', 'A']];
+      const f = new HackFoldr('http://x', {
+        fetchImpl: async (_url, init) => {
+          if (init?.method !== 'POST') return Response.json(toc);
+          toc = [['#url', '#title'], ['/r.1', 'A'], ['/r.2', 'B']];
+          expect(await f.refreshToc()).toBe(true);
+          return Response.json(
+            { sheet: { subroom: 'r.2', link: '/r.2', title: 'B', row: 3 } },
+            { status: 201 },
+          );
+        },
+      });
+      await f.fetch('r');
+      expect(await f.pushChecked({ link: '/r.2', title: 'B', row: 0 })).toBe(true);
+      expect(f.rows).toEqual([
+        { link: '/r.1', title: 'A', row: 2 },
+        { link: '/r.2', title: 'B', row: 3 },
+      ]);
+    });
   });
 
   describe('deleteAt()', () => {
@@ -830,6 +852,21 @@ describe('HackFoldr', () => {
       await f.deleteAt(99);
       expect(calls).toHaveLength(1);
       expect(f.rows).toHaveLength(1);
+    });
+
+    it('removes only that sheet when a refresh moves the rows meanwhile', async () => {
+      let toc = [['#url', '#title'], ['/r.1', 'A'], ['/r.2', 'B'], ['/r.3', 'C']];
+      const f = new HackFoldr('http://x', {
+        fetchImpl: async (_url, init) => {
+          if (init?.method !== 'POST') return Response.json(toc);
+          toc = [['#url', '#title'], ['/r.1', 'A'], ['', ''], ['/r.3', 'C']];
+          expect(await f.refreshToc()).toBe(true);
+          return new Response(null, { status: 202 });
+        },
+      });
+      await f.fetch('r');
+      await f.deleteAt(1);
+      expect(f.titles()).toEqual(['A', 'C']);
     });
   });
 
@@ -967,6 +1004,47 @@ describe('HackFoldr', () => {
       const parsed = parseTocBody([['#url', '#title'], ...rows], 'room');
       expect(parsed).toHaveLength(MAX_MULTI_SHEETS);
       expect(parsed[0]?.title).toHaveLength(MAX_MULTI_SHEET_TITLE_LENGTH);
+    });
+
+    it('shows every sheet below the limit, however many blank rows precede it', () => {
+      const blank = Array.from({ length: MAX_MULTI_SHEETS }, () => ['', '']);
+      expect(
+        parseTocBody(
+          [['#url', '#title'], ['/room.1', 'First'], ...blank, ['/room.2', 'Last'], ['/room.3', '']],
+          'room',
+        ),
+      ).toEqual([
+        { link: '/room.1', title: 'First', row: 2 },
+        { link: '/room.2', title: 'Last', row: MAX_MULTI_SHEETS + 3 },
+        { link: '/room.3', title: `Sheet${MAX_MULTI_SHEETS + 3}`, row: MAX_MULTI_SHEETS + 4 },
+      ]);
+    });
+
+    it('counts sheets, not rows, against the limit and still updates the sheets it shows', () => {
+      const sheet = (n: number, title: string) => [`/room.${n}`, title];
+      const full = Array.from({ length: MAX_MULTI_SHEETS - 1 }, (_, i) => sheet(i + 1, 'old'));
+      const parsed = parseTocBody(
+        [
+          ['#url', '#title'],
+          ...full,
+          ...full,
+          sheet(MAX_MULTI_SHEETS, 'fits'),
+          sheet(MAX_MULTI_SHEETS + 1, 'one too many'),
+          sheet(1, 'renamed'),
+        ],
+        'room',
+      );
+      expect(parsed.map((row) => row.link)).toEqual(
+        Array.from({ length: MAX_MULTI_SHEETS }, (_, i) => `/room.${i + 1}`),
+      );
+      expect(parsed[0]).toEqual({ link: '/room.1', title: 'renamed', row: 2 * MAX_MULTI_SHEETS + 2 });
+      expect(parsed.at(-1)?.title).toBe('fits');
+    });
+
+    it('skips rows that are not lists of cells', () => {
+      expect(parseTocBody([['#url', '#title'], null, 'x', [7, 8], ['/room.1', 5]], 'room')).toEqual([
+        { link: '/room.1', title: 'Sheet4', row: 5 },
+      ]);
     });
 
     it('encodes the complete SocialCalc text-command metacharacter set', () => {
