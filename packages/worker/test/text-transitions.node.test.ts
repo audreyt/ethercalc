@@ -95,29 +95,64 @@ function expectMeasured(input: Uint8Array, format: 'csv' | 'tsv', reader: Reader
   ]);
 }
 
+function generatedSplitInputs(separator: string): string[] {
+  let inputs = [''];
+  for (let i = 0; i < 4; i++) {
+    inputs = inputs.flatMap((text) => ['"', separator, '\r', '\n', 'x'].map((ch) => text + ch));
+  }
+  return inputs;
+}
+
+function extraSplitInput(separator: string): string {
+  return `"a""${separator}\r\n",\t\r\n"""\r"""${separator}é\r\r\n"open\r\n`;
+}
+
+function assertSplitsAgree(format: 'csv' | 'tsv', texts: readonly string[]): void {
+  for (const text of texts) {
+    const input = bytes(text);
+    const whole = resume(start(), input, format);
+    expectMeasured(input, format, whole);
+    for (let at = 0; at <= input.length; at++) {
+      const head = input.subarray(0, at);
+      const tail = input.subarray(at);
+      const paused = resume(start(), head, format);
+      // End of input at this boundary, a fresh scan after it, and their join.
+      expectMeasured(head, format, paused);
+      expectMeasured(tail, format, resume(start(), tail, format));
+      expect(finish(resume(paused, tail, format))).toEqual(finish(whole));
+    }
+  }
+}
+
+// Stryker's dry run times out at 5s. The full 626-input × every-split sweep
+// sits on that budget once the kernel is instrumented, so keep the same
+// assertions in independent chunks that each finish well under 5s.
+const SPLIT_INPUT_CHUNK = 50;
+
 describe('text import transitions', () => {
-  it.each([['csv', ','], ['tsv', '\t']] as const)('agrees with a resumable reader at every %s split', (format, separator) => {
-    let inputs = [''];
-    for (let i = 0; i < 4; i++) {
-      inputs = inputs.flatMap((text) => ['"', separator, '\r', '\n', 'x'].map((ch) => text + ch));
-    }
-    expect(inputs).toHaveLength(625);
-    inputs.push(`"a""${separator}\r\n",\t\r\n"""\r"""${separator}é\r\r\n"open\r\n`);
-    for (const text of inputs) {
-      const input = bytes(text);
-      const whole = resume(start(), input, format);
-      expectMeasured(input, format, whole);
-      for (let at = 0; at <= input.length; at++) {
-        const head = input.subarray(0, at);
-        const tail = input.subarray(at);
-        const paused = resume(start(), head, format);
-        // End of input at this boundary, a fresh scan after it, and their join.
-        expectMeasured(head, format, paused);
-        expectMeasured(tail, format, resume(start(), tail, format));
-        expect(finish(resume(paused, tail, format))).toEqual(finish(whole));
-      }
-    }
+  it.each([['csv', ','], ['tsv', '\t']] as const)('%s generated split corpus has 625 strings', (_format, separator) => {
+    expect(generatedSplitInputs(separator)).toHaveLength(625);
   });
+
+  it.each(
+    ([['csv', ','], ['tsv', '\t']] as const).flatMap(([format, separator]) => {
+      const inputs = generatedSplitInputs(separator);
+      const chunks: Array<readonly [typeof format, number, readonly string[]]> = [];
+      for (let offset = 0; offset < inputs.length; offset += SPLIT_INPUT_CHUNK) {
+        chunks.push([format, offset, inputs.slice(offset, offset + SPLIT_INPUT_CHUNK)]);
+      }
+      return chunks;
+    }),
+  )('agrees with a resumable reader at every %s split (inputs from %i)', (format, _offset, chunk) => {
+    assertSplitsAgree(format, chunk);
+  });
+
+  it.each([['csv', ','], ['tsv', '\t']] as const)(
+    'agrees with a resumable reader at every %s split (mixed extra input)',
+    (format, separator) => {
+      assertSplitsAgree(format, [extraSplitInput(separator)]);
+    },
+  );
 
   it('rejects data hidden behind escaped quotes and quoted CRLF exactly', () => {
     // Opening quote, a, escaped pair, comma, CR, LF, closing quote: seven bytes charged.

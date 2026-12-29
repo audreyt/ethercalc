@@ -1921,6 +1921,50 @@ describe('RoomDO (unit, direct construction)', () => {
     });
   });
 
+  it('cell JSON omits the default unlocked:false and keeps unlocked:true', async () => {
+    // SocialCalc 3.3.3 stamps `unlocked: false` on every cell. Legacy
+    // `/cells` JSON left that default out; emit the flag only when true.
+    const locked = {
+      coord: 'A1',
+      datavalue: 'oracle',
+      datatype: 't',
+      displaystring: 'oracle',
+      formula: '',
+      readonly: false,
+      unlocked: false,
+      valuetype: 't',
+    };
+    const unlocked = { ...locked, coord: 'B1', unlocked: true };
+    const lockedJson = {
+      coord: 'A1',
+      datavalue: 'oracle',
+      datatype: 't',
+      displaystring: 'oracle',
+      formula: '',
+      readonly: false,
+      valuetype: 't',
+    };
+    const unlockedJson = { ...lockedJson, coord: 'B1', unlocked: true };
+
+    mockExportCells.mockReturnValueOnce({ A1: locked, B1: unlocked });
+    const all = await room.fetch(new Request('https://do/_do/cells'));
+    expect(all.headers.get('Content-Type')).toContain('application/json');
+    const allBody = (await all.json()) as Record<string, Record<string, unknown>>;
+    expect(allBody).toEqual({ A1: lockedJson, B1: unlockedJson });
+    expect(allBody.A1).not.toHaveProperty('unlocked');
+    expect(allBody.B1?.unlocked).toBe(true);
+
+    mockExportCell.mockReturnValueOnce(locked);
+    const oneLocked = await room.fetch(new Request('https://do/_do/cells/A1'));
+    const lockedBody = (await oneLocked.json()) as Record<string, unknown>;
+    expect(lockedBody).toEqual(lockedJson);
+    expect(lockedBody).not.toHaveProperty('unlocked');
+
+    mockExportCell.mockReturnValueOnce(unlocked);
+    const oneUnlocked = await room.fetch(new Request('https://do/_do/cells/B1'));
+    expect(await oneUnlocked.json()).toEqual(unlockedJson);
+  });
+
   it('GET /_do/cells/:cell returns null for unknown coord', async () => {
     const res = await room.fetch(new Request('https://do/_do/cells/ZZ99'));
     expect(res.status).toBe(200);

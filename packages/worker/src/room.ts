@@ -306,19 +306,24 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 /**
- * JSON for SocialCalc's live cell objects, minus `parseinfo`. The engine
- * caches every formula's parsed tokens there on recalc — one
- * `{text,type,opcode}` object (~34 bytes of JSON) per token, and a token can
- * be a single character — so emitting it makes the response a large multiple
- * of the save that the command/sheet/snapshot limits bound. It is
- * recalculation state, not cell data: never saved, absent until this
- * instance recalculates, and rebuilt from `formula` on demand.
+ * JSON for SocialCalc's live cell objects, minus `parseinfo` and the default
+ * `unlocked: false`. The engine caches every formula's parsed tokens as
+ * `parseinfo` on recalc — one `{text,type,opcode}` object (~34 bytes of JSON)
+ * per token, and a token can be a single character — so emitting it makes
+ * the response a large multiple of the save that the command/sheet/snapshot
+ * limits bound. It is recalculation state, not cell data: never saved,
+ * absent until this instance recalculates, and rebuilt from `formula` on
+ * demand. SocialCalc 3.3.3 stamps `unlocked: false` on every cell; legacy
+ * JSON omitted that default, so keep emitting the flag only when a cell is
+ * actually unlocked.
  */
 function cellsJsonResponse(body: unknown): Response {
   return new Response(
-    JSON.stringify(body, (key, value: unknown) =>
-      key === "parseinfo" ? undefined : value,
-    ),
+    JSON.stringify(body, (key, value: unknown) => {
+      if (key === "parseinfo") return undefined;
+      if (key === "unlocked" && value === false) return undefined;
+      return value;
+    }),
     { headers: { "Content-Type": APP_JSON } },
   );
 }
