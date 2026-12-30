@@ -84,3 +84,23 @@ law negative_only_shows_zero_axis:
 
 law mixed_shows_zero_axis:
   {K.show_zero_axis(K.ArMixed{}) == True{} : Bool}
+
+law values_that_fit_keep_one_pixel_per_unit:
+  {K.plot_scale(False{}, False{}) == K.PsPixels{} : K.PlotScale}
+
+law negative_values_are_fitted:
+  for +too_high: Bool
+  {K.plot_scale(True{}, too_high) == K.PsFitted{} : K.PlotScale}
+
+law high_values_are_fitted:
+  for +has_neg: Bool
+  {K.plot_scale(has_neg, True{}) == K.PsFitted{} : K.PlotScale}
+
+law negative_value_gets_a_slice:
+  {K.pie_slice(K.VsNeg{}) == True{} : Bool}
+
+law positive_value_gets_a_slice:
+  {K.pie_slice(K.VsPos{}) == True{} : Bool}
+
+law zero_gets_no_slice:
+  {K.pie_slice(K.VsZero{}) == False{} : Bool}

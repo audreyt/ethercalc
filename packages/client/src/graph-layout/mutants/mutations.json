@@ -84,6 +84,42 @@
       "find": "case ArPositiveOnly{}: False{}",
       "replace": "case ArPositiveOnly{}: True{}",
       "expect": {"law": "positive_only_hides_extra_zero_axis"}
+    },
+    {
+      "name": "fitting charts are stretched",
+      "find": "    case False{}:\n      match too_high:\n        case True{}: PsFitted{}\n        case False{}: PsPixels{}",
+      "replace": "    case False{}:\n      match too_high:\n        case True{}: PsFitted{}\n        case False{}: PsFitted{}",
+      "expect": {"law": "values_that_fit_keep_one_pixel_per_unit"}
+    },
+    {
+      "name": "negative values leave the plot",
+      "find": "    case True{}: PsFitted{}\n    case False{}:\n      match too_high:",
+      "replace": "    case True{}: PsPixels{}\n    case False{}:\n      match too_high:",
+      "expect": {"law": "negative_values_are_fitted"}
+    },
+    {
+      "name": "high values leave the canvas",
+      "find": "      match too_high:\n        case True{}: PsFitted{}",
+      "replace": "      match too_high:\n        case True{}: PsPixels{}",
+      "expect": {"law": "high_values_are_fitted"}
+    },
+    {
+      "name": "negative values get no slice",
+      "find": "    case VsNeg{}: True{}",
+      "replace": "    case VsNeg{}: False{}",
+      "expect": {"law": "negative_value_gets_a_slice"}
+    },
+    {
+      "name": "positive values get no slice",
+      "find": "    case VsPos{}: True{}",
+      "replace": "    case VsPos{}: False{}",
+      "expect": {"law": "positive_value_gets_a_slice"}
+    },
+    {
+      "name": "zero gets a slice",
+      "find": "    case VsZero{}: False{}",
+      "replace": "    case VsZero{}: True{}",
+      "expect": {"law": "zero_gets_no_slice"}
     }
   ]
 }

@@ -1,4 +1,4 @@
-// not Bend: existing Canvas/DOM chart renderer; slot layout and signed axis placement delegate to ./graph-layout/kernel.mjs.
+// not Bend: existing Canvas/DOM chart renderer; slot layout, signed axis placement, plot scale and pie slices are decided in ./graph-layout/kernel.mjs.
 /**
  * Graph / chart integration — port of `src/player-graph.ls`.
  *
@@ -425,7 +425,8 @@ function applyPaletteConstants(SocialCalc: SocialCalcGlobal): void {
 }
 
 // ─── Chart drawing functions ─────────────────────────────────────────────
-// The bodies below port the canvas-math from the legacy file verbatim.
+// The bodies below port the canvas-math from the legacy file, except where the
+// layout decisions of ./graph-layout replace it.
 
 type Palette = ReturnType<typeof makePalette>;
 
@@ -469,6 +470,10 @@ function collectValues(
     }
   }
   return { values, labels, byrow, nitems };
+}
+
+function signOf(value: number): ValueSign {
+  return { $: value < 0 ? 'VsNeg' : value > 0 ? 'VsPos' : 'VsZero' };
 }
 
 /** Render chart help without dynamic HTML or CSP-blocked inline handlers. */
@@ -596,8 +601,7 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
       const barY = layoutMode.$ === 'SmLegacy' ? i * legacyStep : (i * canv.height) / values.length;
       const barH = layoutMode.$ === 'SmLegacy' ? legacyStep : canv.height / values.length;
       const v = values[i]!;
-      const sign: ValueSign = v < 0 ? { $: 'VsNeg' } : v > 0 ? { $: 'VsPos' } : { $: 'VsZero' };
-      const place = graphLayoutKernel.bar_placement(regime, sign);
+      const place = graphLayoutKernel.bar_placement(regime, signOf(v));
       let barX = zeroX;
       let barW = 0;
       if (place.$ === 'BpRightOfZero') {
@@ -619,7 +623,8 @@ function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
   return (spreadsheet, range, gview) => {
     if (!range) return;
     const { values, labels } = collectValues(host, spreadsheet, range);
-    const total = values.reduce((a, b) => a + b, 0);
+    // Slices show size, as in Excel: signed ones would overlap or turn backwards.
+    const total = values.reduce((sum, v) => sum + Math.abs(v), 0);
     gview.innerHTML = '<canvas id="myCanvas" width="500px" height="400px"></canvas>';
     const canv = host.doc.getElementById('myCanvas') as HTMLCanvasElement | null;
     if (!canv) return;
@@ -631,11 +636,12 @@ function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
     const rad = centerY - 50;
     let last = 0;
     for (let i = 0; i < values.length; i++) {
-      if (!Number(values[i])) continue;
+      const v = values[i]!;
+      if (!graphLayoutKernel.pie_slice(signOf(v))) continue;
       ctx.beginPath();
       ctx.moveTo(centerX, centerY);
       ctx.fillStyle = palette.getDrawColor();
-      const arc = 2 * Math.PI * (values[i]! / (total || 1));
+      const arc = 2 * Math.PI * (Math.abs(v) / total);
       ctx.arc(centerX, centerY, rad, last, last + arc, false);
       ctx.closePath();
       ctx.fill();
@@ -647,6 +653,36 @@ function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
   };
 }
 
+/**
+ * Heights on the canvas for the values of a line or scatter chart. If some are
+ * negative, draws a line at zero, which is then above the bottom margin.
+ */
+function plotHeights(
+  canv: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  values: readonly number[],
+): number[] {
+  let low = 0;
+  let high = 0;
+  for (const v of values) {
+    if (v < low) low = v;
+    if (v > high) high = v;
+  }
+  const top = 20;
+  const bottom = canv.height - 20;
+  const plotScale = graphLayoutKernel.plot_scale(low < 0, high > bottom);
+  const yScale = plotScale.$ === 'PsFitted' ? (bottom - top) / (high - low) : 1;
+  const zeroY = bottom + low * yScale;
+  if (graphLayoutKernel.show_zero_axis(graphLayoutKernel.axis_regime(low < 0, high > 0))) {
+    ctx.strokeStyle = '#000';
+    ctx.beginPath();
+    ctx.moveTo(20, zeroY);
+    ctx.lineTo(canv.width - 20, zeroY);
+    ctx.stroke();
+  }
+  return values.map((v) => zeroY - v * yScale);
+}
+
 function drawLineChart(host: GraphHost, palette: Palette): GraphDrawFn {
   return (spreadsheet, range, gview) => {
     if (!range) return;
@@ -656,12 +692,13 @@ function drawLineChart(host: GraphHost, palette: Palette): GraphDrawFn {
     if (!canv) return;
     const ctx = canv.getContext('2d') as CanvasRenderingContext2D | null;
     if (!ctx) return;
+    const heights = plotHeights(canv, ctx, values);
     ctx.strokeStyle = palette.getDrawColor();
     ctx.beginPath();
     const w = (canv.width - 40) / (values.length || 1);
-    for (let i = 0; i < values.length; i++) {
-      if (i === 0) ctx.moveTo(20, canv.height - values[i]! - 20);
-      else ctx.lineTo(20 + i * w, canv.height - values[i]! - 20);
+    for (const [i, y] of heights.entries()) {
+      if (i === 0) ctx.moveTo(20, y);
+      else ctx.lineTo(20 + i * w, y);
     }
     ctx.stroke();
   };
@@ -678,9 +715,9 @@ function drawScatterChart(host: GraphHost, palette: Palette): GraphDrawFn {
     if (!ctx) return;
     ctx.fillStyle = palette.getDrawColor();
     const w = (canv.width - 40) / (values.length || 1);
-    for (let i = 0; i < values.length; i++) {
+    for (const [i, y] of plotHeights(canv, ctx, values).entries()) {
       ctx.beginPath();
-      ctx.arc(20 + i * w, canv.height - values[i]! - 20, 5, 0, 2 * Math.PI, false);
+      ctx.arc(20 + i * w, y, 5, 0, 2 * Math.PI, false);
       ctx.fill();
     }
   };

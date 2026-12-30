@@ -33,3 +33,12 @@ def L.positive_only_places_pos_right_of_zero(): {==}
 def L.positive_only_hides_extra_zero_axis(): {==}
 def L.negative_only_shows_zero_axis(): {==}
 def L.mixed_shows_zero_axis(): {==}
+def L.values_that_fit_keep_one_pixel_per_unit(): {==}
+def L.negative_values_are_fitted(too_high): {==}
+def L.high_values_are_fitted(has_neg):
+  match has_neg:
+    case True{}: {==}
+    case False{}: {==}
+def L.negative_value_gets_a_slice(): {==}
+def L.positive_value_gets_a_slice(): {==}
+def L.zero_gets_no_slice(): {==}

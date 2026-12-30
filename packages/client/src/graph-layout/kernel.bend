@@ -77,6 +77,27 @@ def show_zero_axis(regime: AxisRegime) -> Bool:
     case ArNegativeOnly{}: True{}
     case ArMixed{}: True{}
 
+# Line and scatter charts draw one pixel per unit from the bottom margin while
+# every value is on the canvas that way, else the whole range between margins.
+type PlotScale is Data:
+  PsPixels{}
+  PsFitted{}
+
+def plot_scale(has_neg: Bool, too_high: Bool) -> PlotScale:
+  match has_neg:
+    case True{}: PsFitted{}
+    case False{}:
+      match too_high:
+        case True{}: PsFitted{}
+        case False{}: PsPixels{}
+
+# A pie shows sizes: a negative value gets a slice of its size, zero gets none.
+def pie_slice(sign: ValueSign) -> Bool:
+  match sign:
+    case VsNeg{}: True{}
+    case VsZero{}: False{}
+    case VsPos{}: True{}
+
 def enc_slot(s: SlotMode) -> Nat:
   match s:
     case SmEmpty{}: 0n
@@ -116,3 +137,14 @@ def probe_bar_placement(has_neg: Bool, has_pos: Bool, sign_code: Nat) -> Nat:
 
 def probe_show_zero_axis(has_neg: Bool, has_pos: Bool) -> Bool:
   show_zero_axis(axis_regime(has_neg, has_pos))
+
+def enc_scale(s: PlotScale) -> Nat:
+  match s:
+    case PsPixels{}: 0n
+    case PsFitted{}: 1n
+
+def probe_plot_scale(has_neg: Bool, too_high: Bool) -> Nat:
+  enc_scale(plot_scale(has_neg, too_high))
+
+def probe_pie_slice(sign_code: Nat) -> Bool:
+  pie_slice(decode_sign(sign_code))

@@ -1,3 +1,4 @@
+// not Bend: checks what the chart code draws on a recorded canvas; the layout decisions are proved in ../src/graph-layout.
 /**
  * Tests for `src/graph.ts`. The chart drawing code never runs in a real
  * browser from these tests — instead we wire a fake `doc`/`canvas`/`ctx`
@@ -860,6 +861,23 @@ function setupChartEnv(gtype: string): ReturnType<typeof makeGraphEnv> {
   return env;
 }
 
+/** Everything a chart of the cells B1, B2, … holding `vals` draws on its canvas. */
+function drawSeries(gtype: string, canvas: string, vals: number[]) {
+  const env = setupChartEnv(gtype);
+  env.host.SocialCalc.rcColname = (n) => (n === 2 ? 'B' : 'A');
+  env.host.SocialCalc.ParseRange = () => ({
+    cr1: { col: 2, row: 1 },
+    cr2: { col: 2, row: vals.length },
+  });
+  env.ss.sheet.GetAssuredCell = (cr: string) =>
+    cr.startsWith('B')
+      ? { valuetype: 'n', datavalue: vals[Number(cr.slice(1)) - 1]! }
+      : { valuetype: 't', datavalue: 'L' + cr.slice(1) };
+  installGraph(env.host);
+  env.win.DoGraph!(false, false);
+  return env.doc.getElementById(canvas)!._ctx!.calls;
+}
+
 describe('drawVerticalBar', () => {
   it('help path writes help HTML', () => {
     const env = setupChartEnv('verticalbar');
@@ -1131,6 +1149,27 @@ describe('drawPieChart', () => {
       pie.func(env.ss, null, gview, 'piechart', false, false),
     ).not.toThrow();
   });
+
+  it('sizes slices by magnitude, so mixed and zero-sum values share one full turn', () => {
+    for (const vals of [[1, 3], [-1, -3], [5, -3], [5, -5, 10, -10], [2, 0, -2]]) {
+      const size = vals.reduce((sum, v) => sum + Math.abs(v), 0);
+      const slices = vals.flatMap((v, i) => (v === 0 ? [] : [{ v, label: `L${i + 1}` }]));
+      const calls = drawSeries('piechart', 'myCanvas', vals);
+      const arcs = calls.filter((c) => c[0] === 'arc').map((c) => c[1] as number[]);
+      expect(arcs).toHaveLength(slices.length);
+      let turned = 0;
+      for (const [i, { v }] of slices.entries()) {
+        const [x, y, radius, from, to] = arcs[i]!;
+        expect([x, y, radius]).toEqual([250, 200, 150]);
+        expect(from).toBeCloseTo(turned, 10);
+        turned += (2 * Math.PI * Math.abs(v)) / size;
+        expect(to).toBeCloseTo(turned, 10);
+      }
+      expect(turned).toBeCloseTo(2 * Math.PI, 10);
+      const texts = calls.filter((c) => c[0] === 'fillText').map((c) => (c[1] as unknown[])[0]);
+      expect(texts).toEqual(slices.map(({ label }) => label));
+    }
+  });
 });
 
 describe('drawLineChart', () => {
@@ -1200,6 +1239,56 @@ describe('drawScatterChart', () => {
     const gview = makeFakeElement('div', 'gv');
     expect(() => scatter(env.ss, null, gview, 'scatterchart', false, false)).not.toThrow();
   });
+});
+
+describe('line and scatter charts', () => {
+  /** Heights of the points, and of the line at zero if there is one. */
+  function plot(gtype: string, vals: number[]): { points: number[][]; zero: number[][] } {
+    const path = (calls: ReturnType<typeof drawSeries>) =>
+      calls.filter((c) => c[0] === 'moveTo' || c[0] === 'lineTo').map((c) => c[1] as number[]);
+    if (gtype === 'scatterchart') {
+      const calls = drawSeries(gtype, 'myScatterCanvas', vals);
+      const points = calls.filter((c) => c[0] === 'arc').map((c) => (c[1] as number[]).slice(0, 2));
+      return { points, zero: path(calls) };
+    }
+    const drawn = path(drawSeries(gtype, 'myLineCanvas', vals));
+    return { points: drawn.slice(-vals.length), zero: drawn.slice(0, -vals.length) };
+  }
+
+  for (const gtype of ['linechart', 'scatterchart']) {
+    it(`${gtype}: draws one pixel per unit while all values fit`, () => {
+      expect(plot(gtype, [0, 5.5, 380, 10])).toEqual({
+        points: [[20, 380], [135, 374.5], [250, 0], [365, 370]],
+        zero: [],
+      });
+    });
+
+    it(`${gtype}: shows negative values above the bottom margin, with a line at zero`, () => {
+      expect(plot(gtype, [-1, 0, 3, 1])).toEqual({
+        points: [[20, 380], [135, 290], [250, 20], [365, 200]],
+        zero: [[20, 290], [480, 290]],
+      });
+      expect(plot(gtype, [-100, -50])).toEqual({
+        points: [[20, 380], [250, 200]],
+        zero: [[20, 20], [480, 20]],
+      });
+    });
+
+    it(`${gtype}: scales values that would leave the canvas`, () => {
+      expect(plot(gtype, [381, 0, 190.5])).toEqual({
+        points: [[20, 20], [20 + 460 / 3, 380], [20 + (2 * 460) / 3, 200]],
+        zero: [],
+      });
+      for (const vals of [[1e6, 2e6, 1.5e6], [-5000, 1], [1e-3, -1e-3]]) {
+        for (const [x, y] of plot(gtype, vals).points) {
+          expect(x).toBeGreaterThanOrEqual(20);
+          expect(x).toBeLessThanOrEqual(480);
+          expect(y).toBeGreaterThanOrEqual(20 - 1e-9);
+          expect(y).toBeLessThanOrEqual(380 + 1e-9);
+        }
+      }
+    });
+  }
 });
 
 // ─── Chart draw fallbacks (?? / || null/0 paths) ────────────────────────
@@ -1282,7 +1371,7 @@ describe('chart draw fallbacks', () => {
     expect(ctx.calls.some((c) => c[0] === 'fillRect')).toBe(true);
   });
 
-  it('pie chart: all-zero values → every slice is skipped via `!Number(values[i])`', () => {
+  it('pie chart: all-zero values → no slices', () => {
     const env = setupChartEnv('piechart');
     env.ss.sheet.GetAssuredCell = () => ({ valuetype: 'n', datavalue: 0 });
     installGraph(env.host);
@@ -1291,7 +1380,7 @@ describe('chart draw fallbacks', () => {
     expect(ctx.calls.filter((c) => c[0] === 'arc')).toHaveLength(0);
   });
 
-  it('pie chart: mixed-sign values summing to 0 exercise `total || 1` fallback', () => {
+  it('pie chart: mixed-sign values summing to 0 still get slices', () => {
     // Use left=2 so cr1 reads column 1 (distinct from main cell at col 2).
     const env = setupChartEnv('piechart');
     const values = [5, -5, 10, -10];

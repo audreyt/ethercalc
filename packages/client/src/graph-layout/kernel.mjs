@@ -268,6 +268,28 @@ function $show_zero_axis(_regime_0) {
   }
 }
 
+function $plot_scale(_has_neg_0, _too_high_0) {
+  if (_has_neg_0) {
+    return {$: "PsFitted"};
+  } else {
+    if (_too_high_0) {
+      return {$: "PsFitted"};
+    } else {
+      return {$: "PsPixels"};
+    }
+  }
+}
+
+function $pie_slice(_sign_0) {
+  if (_sign_0.$ === "VsNeg") {
+    return true;
+  } else if (_sign_0.$ === "VsZero") {
+    return false;
+  } else {
+    return true;
+  }
+}
+
 function $enc_slot(_s_0) {
   if (_s_0.$ === "SmEmpty") {
     return 0;
@@ -328,6 +350,22 @@ function $probe_show_zero_axis(_has_neg_0, _has_pos_0) {
   return $show_zero_axis($$axis_regime(_has_neg_0, _has_pos_0));
 }
 
+function $enc_scale(_s_0) {
+  if (_s_0.$ === "PsPixels") {
+    return 0;
+  } else {
+    return 1;
+  }
+}
+
+function $probe_plot_scale(_has_neg_0, _too_high_0) {
+  return $enc_scale($$plot_scale(_has_neg_0, _too_high_0));
+}
+
+function $probe_pie_slice(_sign_code_0) {
+  return $pie_slice($$decode_sign(_sign_code_0));
+}
+
 function $Nat_is_le(_a_0, _b_0) {
   return $Cmp_is_le(cmp_new(_a_0, _b_0));
 }
@@ -368,13 +406,16 @@ const $$choose_sign = $choose_sign;
 const $$slot_mode = $slot_mode;
 const $$axis_regime = $axis_regime;
 const $$decode_sign = $decode_sign;
-const $$bar_placement = $bar_placement;export default {
+const $$bar_placement = $bar_placement;
+const $$plot_scale = $plot_scale;export default {
   "choose_slot": run_lib((a0,a1,a2) => run_loop($choose_slot(a0,a1,a2)), 3),
   "slot_mode": run_lib((a0,a1) => run_loop($slot_mode(nat_in(a0),nat_in(a1))), 2),
   "legacy_bar_step": run_lib((a0,a1) => run_loop($legacy_bar_step(nat_in(a0),nat_in(a1))), 2),
   "axis_regime": run_lib((a0,a1) => run_loop($axis_regime(a0,a1)), 2),
   "bar_placement": run_lib((a0,a1) => run_loop($bar_placement(a0,a1)), 2),
   "show_zero_axis": run_lib((a0) => run_loop($show_zero_axis(a0)), 1),
+  "plot_scale": run_lib((a0,a1) => run_loop($plot_scale(a0,a1)), 2),
+  "pie_slice": run_lib((a0) => run_loop($pie_slice(a0)), 1),
   "enc_slot": run_lib((a0) => run_loop($enc_slot(a0)), 1),
   "enc_regime": run_lib((a0) => run_loop($enc_regime(a0)), 1),
   "enc_place": run_lib((a0) => run_loop($enc_place(a0)), 1),
@@ -384,4 +425,7 @@ const $$bar_placement = $bar_placement;export default {
   "probe_axis_regime": run_lib((a0,a1) => run_loop($probe_axis_regime(a0,a1)), 2),
   "probe_bar_placement": run_lib((a0,a1,a2) => run_loop($probe_bar_placement(a0,a1,nat_in(a2))), 3),
   "probe_show_zero_axis": run_lib((a0,a1) => run_loop($probe_show_zero_axis(a0,a1)), 2),
+  "enc_scale": run_lib((a0) => run_loop($enc_scale(a0)), 1),
+  "probe_plot_scale": run_lib((a0,a1) => run_loop($probe_plot_scale(a0,a1)), 2),
+  "probe_pie_slice": run_lib((a0) => run_loop($probe_pie_slice(nat_in(a0))), 1),
 };

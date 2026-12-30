@@ -27,5 +27,12 @@
   {"fn": "probe_show_zero_axis", "args": [false, false], "expected": false},
   {"fn": "probe_show_zero_axis", "args": [false, true], "expected": false},
   {"fn": "probe_show_zero_axis", "args": [true, false], "expected": true},
-  {"fn": "probe_show_zero_axis", "args": [true, true], "expected": true}
+  {"fn": "probe_show_zero_axis", "args": [true, true], "expected": true},
+  {"fn": "probe_plot_scale", "args": [false, false], "expected": 0},
+  {"fn": "probe_plot_scale", "args": [false, true], "expected": 1},
+  {"fn": "probe_plot_scale", "args": [true, false], "expected": 1},
+  {"fn": "probe_plot_scale", "args": [true, true], "expected": 1},
+  {"fn": "probe_pie_slice", "args": [0], "expected": true},
+  {"fn": "probe_pie_slice", "args": [1], "expected": false},
+  {"fn": "probe_pie_slice", "args": [2], "expected": true}
 ]
