@@ -551,3 +551,83 @@ describe('matchXlsx', () => {
     expect(canonicalizeXlsxWorksheetXml(wsRichEdge, { 'xl/sharedStrings.xml': sstRichEdge })).toContain('<v>Hi</v>');
   });
 });
+
+describe('what the workbook comparison reads', () => {
+  const enc = (text: string) => new TextEncoder().encode(text);
+  const cell = (xml: string) =>
+    canonicalizeXlsxWorksheetXml(
+      `<worksheet><sheetData><row r="1">${xml}</row></sheetData></worksheet>`,
+    );
+  const book = (xml: string, rels?: string) =>
+    canonicalizeXlsxWorkbookXml(
+      `<workbook xmlns:r="rel" xmlns:q="rel" xmlns:x="main">${xml}</workbook>`,
+      rels === undefined
+        ? undefined
+        : { 'xl/_rels/workbook.xml.rels': enc(`<Relationships>${rels}</Relationships>`) },
+    );
+  const sheet1 = '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>';
+
+  it('reads a number the same with or without t="n" and spaces around it', () => {
+    expect(cell('<c t="n"><v>1</v></c>')).toBe(cell('<c><v>1</v></c>'));
+    expect(cell('<c><v> 1 </v></c>')).toBe(cell('<c><v>1</v></c>'));
+  });
+
+  it('tells a number, a text, a boolean and an error apart', () => {
+    const cells = ['', ' t="str"', ' t="b"', ' t="e"'].map((t) => cell(`<c${t}><v>1</v></c>`));
+    expect(new Set(cells).size).toBe(4);
+  });
+
+  it('keeps the spaces in a text, whether or not the file asks for it', () => {
+    const asked = cell('<c t="str"><f>B1</f><v xml:space="preserve"> a </v></c>');
+    expect(asked).toBe(cell('<c t="str"><f>B1</f><v> a </v></c>'));
+    expect(asked).toContain('<v> a </v>');
+  });
+
+  it('looks up shared strings when every element has a prefix', () => {
+    const xml =
+      '<x:worksheet xmlns:x="main"><x:c t="s"><x:v>1</x:v></x:c><x:c t="s"><x:v>2</x:v></x:c></x:worksheet>';
+    const strings = enc(
+      '<x:sst xmlns:x="main"><x:si><x:t>no</x:t></x:si><x:si><x:t>yes</x:t></x:si><x:si><x:r><x:t>ri</x:t></x:r><x:r><x:t>ch</x:t></x:r></x:si></x:sst>',
+    );
+    const out = canonicalizeXlsxWorksheetXml(xml, { 'xl/sharedStrings.xml': strings });
+    expect(out).toContain('<x:v>yes</x:v>');
+    expect(out).toContain('<x:v>rich</x:v>');
+  });
+
+  it('writes either spelling of the 1904 date system as true', () => {
+    expect(book('<workbookPr date1904="1"/>')).toContain('date1904="true"');
+  });
+
+  it('finds the worksheet behind a link, however its path is written', () => {
+    for (const root of ['', '/', 'xl/', '/xl/']) {
+      const rel = `<Relationship Id="rId1" Target="${root}worksheets/sheet1.xml"/>`;
+      expect(book('<sheet r:id="rId1"/>', rel)).toContain('r:id="worksheets/sheet1.xml"');
+    }
+  });
+
+  it('looks up the links of sheets only, whatever their prefix', () => {
+    expect(book('<x:sheet q:id="rId1"/>', sheet1)).toContain('q:id="worksheets/sheet1.xml"');
+    expect(book('<externalReference r:id="rId1"/>', sheet1)).toContain('r:id="rId1"');
+  });
+
+  it('leaves a sheet alone when it has no link or the archive lists none', () => {
+    expect(book('<sheet name="A"/>', sheet1)).toContain('<sheet name="A" />');
+    expect(book('<sheet r:id="rId1"/>')).toContain('<sheet r:id="rId1" />');
+  });
+
+  it('marks a link that no relationship with a target answers', () => {
+    const rels = '<Relationship Id="rId1"/><Other Id="rId2" Target="worksheets/sheet2.xml"/>';
+    const out = book('<sheet r:id="rId1"/><sheet r:id="rId2"/>', rels);
+    expect(out).toContain('r:id="__unresolved__:rId1"');
+    expect(out).toContain('r:id="__unresolved__:rId2"');
+  });
+
+  it('compares the shared strings themselves when no worksheet uses them', () => {
+    const archive = (text: string) =>
+      zipSync({ 'xl/sharedStrings.xml': enc(`<sst><si><t>${text}</t></si></sst>`) });
+    const compare = (a: string, b: string) =>
+      compareZipArchives(archive(a), archive(b), {}, OPTIONAL_XLSX_ZIP_ENTRIES);
+    expect(compare('a', 'a').equal).toBe(true);
+    expect(compare('a', 'b').diff).toMatch(/sharedStrings\.xml/);
+  });
+});
