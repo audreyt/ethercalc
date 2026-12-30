@@ -2459,17 +2459,17 @@ describe('actual archive expansion limit', () => {
     }
   });
 
-  it('readBoundedWorkbook reads ZIP and flat inputs with cellText disabled and enforces member read budget', () => {
-    const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
-    const OFFICE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-    const SHEET_ML = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
-
+  it('readBoundedWorkbook reads ZIP and flat inputs with cellText disabled', () => {
     const wbZip = readBoundedWorkbook(makeXlsx({ A1: { t: 'n', v: 42 } }, 'A1:A1'));
     expect(wbZip.Sheets.Sheet1?.A1?.v).toBe(42);
     const wbFlat = readBoundedWorkbook(new TextEncoder().encode('<office:document/>'));
     expect(wbFlat.SheetNames).toEqual([]);
+  });
 
-    // Custom styles numFmt is not expanded into cell .w when cellText: false.
+  it('does not expand a custom styles numFmt into cell .w when cellText is false', () => {
+    const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const OFFICE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const SHEET_ML = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
     const hugeFormat = '0"' + 'x'.repeat(50_000) + '"';
     const withCustomNumFmt = packZipMembers({
       '[Content_Types].xml':
@@ -2492,8 +2492,12 @@ describe('actual archive expansion limit', () => {
     const wbStyled = readBoundedWorkbook(withCustomNumFmt);
     expect(wbStyled.Sheets.S?.A1?.v).toBe(7);
     expect(wbStyled.Sheets.S?.A1?.w).toBeUndefined();
+  });
 
-    // Aliased sheet exceeding MAX_WORKBOOK_READ_BYTES throws ImportArchiveTooLargeError.
+  it('refuses an aliased sheet that exceeds the workbook member read budget', () => {
+    const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const OFFICE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const SHEET_ML = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
     const heavySheetXml =
       `<worksheet xmlns="${MAIN}"><sheetData><row><c><v>7</v></c></row></sheetData></worksheet>` +
       `<!--${'a'.repeat(9_500_000)}-->`;

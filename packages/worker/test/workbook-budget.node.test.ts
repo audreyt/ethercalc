@@ -58,15 +58,17 @@ function caught(run: () => unknown): unknown {
   return null;
 }
 
-/** Both workbook doors must reach the same refusal. */
-function refusal(sheets: readonly Sheet[], textLimit?: number): unknown {
+type ImportMode = 'append' | 'replace';
+
+/** One workbook door: append (`prepareAppendImportPlan`) or replace (`buildMultiSheetImport`). */
+function refusal(mode: ImportMode, sheets: readonly Sheet[], textLimit?: number): unknown {
   const read = reader(sheets);
-  const append = caught(() =>
-    prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, read, textLimit));
-  const replace = caught(() => buildMultiSheetImport(new Uint8Array(), 'room', read, 1, textLimit));
-  expect(replace).toEqual(append);
-  return append;
+  return mode === 'append'
+    ? caught(() => prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, read, textLimit))
+    : caught(() => buildMultiSheetImport(new Uint8Array(), 'room', read, 1, textLimit));
 }
+
+const IMPORT_MODES = ['append', 'replace'] as const;
 
 describe('workbook merge budget', () => {
   // The first sheet repeats one block; the second overlaps two others.
@@ -75,17 +77,20 @@ describe('workbook merge budget', () => {
 
   it('charges overlapping and repeated merges in full, up to the exact ceiling', () => {
     expect(sheets.map(visits)).toEqual([100_000, 100_000]);
-    expect(refusal(sheets.map(mergedSheet))).toBeNull();
   });
 
-  it('refuses one more merged position, on whichever sheet it lies', () => {
+  it.each(IMPORT_MODES)('accepts overlapping and repeated merges at the exact ceiling (%s)', (mode) => {
+    expect(refusal(mode, sheets.map(mergedSheet))).toBeNull();
+  });
+
+  it.each(IMPORT_MODES)('refuses one more merged position, on whichever sheet it lies (%s)', (mode) => {
     const extra = merge(5, 5, 5, 5);
     for (const over of [
       [[...sheets[0]!, extra], sheets[1]!],
       [sheets[0]!, [extra, ...sheets[1]!]],
       [...sheets, [extra]],
     ]) {
-      const error = refusal(over.map(mergedSheet));
+      const error = refusal(mode, over.map(mergedSheet));
       expect(error).toBeInstanceOf(ImportTooLargeError);
       expect((error as ImportTooLargeError).cellCount).toBe(visits(over.flat()));
     }
@@ -97,43 +102,52 @@ describe('workbook refusal order', () => {
   const sparse = Array.from({ length: 10 }, () => sparseSheet(200_000));
   const text: Sheet = { '!ref': 'A1', A1: { t: 's', v: 'x'.repeat(9) } };
 
-  it('accepts sparse sheets whose combined extent is exactly the grid ceiling', () => {
-    expect(refusal(sparse)).toBeNull();
+  it.each(IMPORT_MODES)('accepts sparse sheets whose combined extent is exactly the grid ceiling (%s)', (mode) => {
+    expect(refusal(mode, sparse)).toBeNull();
   });
 
-  it('refuses one more sparse sheet past the grid ceiling', () => {
-    const error = refusal([...sparse, { '!ref': 'A1', A1: { t: 'n', v: 1 } }]);
+  it.each(IMPORT_MODES)('refuses one more sparse sheet past the grid ceiling (%s)', (mode) => {
+    const error = refusal(mode, [...sparse, { '!ref': 'A1', A1: { t: 'n', v: 1 } }]);
     expect(error).toBeInstanceOf(ImportDimensionsTooLargeError);
     expect((error as ImportDimensionsTooLargeError).rows).toBe(2_000_001);
   });
 
-  const halfCells = (): Sheet => Object.fromEntries(
-    Array.from({ length: 100_001 }, (_, i) => [`A${i + 1}`, { t: 'n', v: 1 }]),
-  );
-
-  it('names cells before merges, text, and grid positions', () => {
+  // Building 100,001 cells is the expensive part of the cells-first fixture.
+  // Cache one sheet and reuse it so append and replace stay independent tests.
+  let cachedHalf: Sheet | undefined;
+  const halfCells = (): Sheet => {
+    cachedHalf ??= Object.fromEntries(
+      Array.from({ length: 100_001 }, (_, i) => [`A${i + 1}`, { t: 'n', v: 1 }]),
+    );
+    return cachedHalf;
+  };
+  const cellsFirstSheets = (): Sheet[] => {
     const half = halfCells();
-    expect(refusal([half, half, merged, text, ...sparse], 8)).toEqual(
+    return [half, half, merged, text, ...sparse];
+  };
+
+  it.each(IMPORT_MODES)('names cells before merges, text, and grid positions (%s)', (mode) => {
+    expect(refusal(mode, cellsFirstSheets(), 8)).toEqual(
       new ImportTooLargeError(200_002 + 1 + 1 + 20),
     );
   });
 
-  it('names merges before text and grid positions', () => {
-    expect(refusal([merged, text, ...sparse], 8)).toEqual(new ImportTooLargeError(250_000));
+  it.each(IMPORT_MODES)('names merges before text and grid positions (%s)', (mode) => {
+    expect(refusal(mode, [merged, text, ...sparse], 8)).toEqual(new ImportTooLargeError(250_000));
   });
 
-  it('names text before grid positions', () => {
-    const error = refusal([text, ...sparse], 8);
+  it.each(IMPORT_MODES)('names text before grid positions (%s)', (mode) => {
+    const error = refusal(mode, [text, ...sparse], 8);
     expect(error).toBeInstanceOf(ImportArchiveTooLargeError);
     expect(error).toMatchObject({ byteCount: 9, limit: 8 });
   });
 
-  it('names grid positions once cells, merges, and text fit', () => {
-    expect(refusal([text, ...sparse], 9)).toBeInstanceOf(ImportDimensionsTooLargeError);
+  it.each(IMPORT_MODES)('names grid positions once cells, merges, and text fit (%s)', (mode) => {
+    expect(refusal(mode, [text, ...sparse], 9)).toBeInstanceOf(ImportDimensionsTooLargeError);
   });
 
-  it('accepts a text cell that exactly meets the text ceiling', () => {
-    expect(refusal([text], 9)).toBeNull();
+  it.each(IMPORT_MODES)('accepts a text cell that exactly meets the text ceiling (%s)', (mode) => {
+    expect(refusal(mode, [text], 9)).toBeNull();
   });
 });
 
@@ -213,7 +227,8 @@ describe('workbook scalar boundary', () => {
 
   it('does not admit a workbook on an unknown tag or an undercharged run', () => {
     vi.spyOn(raw, 'workbook_refusal').mockReturnValue(5);
-    expect(refusal([sparseSheet(2)])).toBeInstanceOf(RangeError);
+    expect(refusal('append', [sparseSheet(2)])).toBeInstanceOf(RangeError);
+    expect(refusal('replace', [sparseSheet(2)])).toBeInstanceOf(RangeError);
     vi.spyOn(raw, 'repeated').mockReturnValue(0);
     const blank = '<office:document><table:table><table:table-row/></table:table></office:document>';
     expect(() => enforceActualImportArchiveLimit(new TextEncoder().encode(blank))).toThrow(RangeError);

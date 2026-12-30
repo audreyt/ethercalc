@@ -350,17 +350,28 @@ describe('buildMultiSheetImport', () => {
     );
   });
 
-  it('enforces the combined grid position limit across the whole workbook', () => {
+  it('accepts a replace import whose combined grid is exactly the workbook ceiling', () => {
     // 10 x 200,000 = MAX_WORKBOOK_GRID_POSITIONS (2,000,000) fits; 11th overflows.
     const ok = Array.from({ length: 10 }, () => sparseSheet(MAX_IMPORT_CELLS));
-    const over = Array.from({ length: 11 }, () => sparseSheet(MAX_IMPORT_CELLS));
     expect(buildMultiSheetImport(new Uint8Array(), 'grid', readSheets(ok)).subSheets).toHaveLength(10);
+    expect(MAX_WORKBOOK_GRID_POSITIONS).toBe(2_000_000);
+  });
+
+  it('accepts an append import whose combined grid is exactly the workbook ceiling', () => {
+    const ok = Array.from({ length: 10 }, () => sparseSheet(MAX_IMPORT_CELLS));
     expect(prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readSheets(ok)).count).toBe(10);
+  });
+
+  it('refuses a replace import one sparse sheet past the workbook grid ceiling', () => {
+    const over = Array.from({ length: 11 }, () => sparseSheet(MAX_IMPORT_CELLS));
     expect(() => buildMultiSheetImport(new Uint8Array(), 'grid', readSheets(over)))
       .toThrow(ImportDimensionsTooLargeError);
+  });
+
+  it('refuses an append import one sparse sheet past the workbook grid ceiling', () => {
+    const over = Array.from({ length: 11 }, () => sparseSheet(MAX_IMPORT_CELLS));
     expect(() => prepareAppendImportPlan(new Uint8Array(), 'xlsx', undefined, readSheets(over)))
       .toThrow(ImportDimensionsTooLargeError);
-    expect(MAX_WORKBOOK_GRID_POSITIONS).toBe(2_000_000);
   });
 
   it('recalculates the sheets of one workbook on one formula budget', () => {
@@ -1446,21 +1457,34 @@ describe('workbook sheets that may share one archive member', () => {
     );
   });
 
-  it('bounds repeated reads across aliased worksheet parts while allowing large unreferenced media', () => {
-    // 9.5 MiB single worksheet part: 1 sheet (~9.5 MiB read) succeeds, while
-    // 12 aliased <sheet> entries (~114 MiB total read > MAX_WORKBOOK_READ_BYTES) throw quickly.
-    const heavySheetXml =
-      `<worksheet xmlns="${MAIN}"><sheetData><row><c><v>7</v></c></row></sheetData></worksheet>` +
-      `<!--${'a'.repeat(9_500_000)}-->`;
-    const singleOk = sharedPartWorkbook(1, heavySheetXml);
+  // 9.5 MiB single worksheet part: 1 sheet (~9.5 MiB read) succeeds, while
+  // 12 aliased <sheet> entries (~114 MiB total read > MAX_WORKBOOK_READ_BYTES) throw quickly.
+  const heavySheetXml = (): string =>
+    `<worksheet xmlns="${MAIN}"><sheetData><row><c><v>7</v></c></row></sheetData></worksheet>` +
+    `<!--${'a'.repeat(9_500_000)}-->`;
+  let cachedHeavyXml: string | undefined;
+  const heavyXml = (): string => (cachedHeavyXml ??= heavySheetXml());
+  let cachedAliasedBomb: Uint8Array | undefined;
+  const aliasedBomb = (): Uint8Array => (cachedAliasedBomb ??= sharedPartWorkbook(12, heavyXml()));
+
+  it('accepts one aliased worksheet part under the workbook read budget', () => {
+    const singleOk = sharedPartWorkbook(1, heavyXml());
     expect(buildMultiSheetImport(singleOk, 'room').subSheets[0]?.save).toContain('cell:A1:v:7');
+  });
 
-    const aliasedBomb = sharedPartWorkbook(12, heavySheetXml);
+  it('refuses a replace import whose aliased worksheet parts exceed the read budget quickly', () => {
     const started = performance.now();
-    expect(() => buildMultiSheetImport(aliasedBomb, 'room')).toThrow(ImportArchiveTooLargeError);
-    expect(() => prepareAppendImportPlan(aliasedBomb, 'xlsx')).toThrow(ImportArchiveTooLargeError);
+    expect(() => buildMultiSheetImport(aliasedBomb(), 'room')).toThrow(ImportArchiveTooLargeError);
     expect(performance.now() - started).toBeLessThan(2_000);
+  });
 
+  it('refuses an append import whose aliased worksheet parts exceed the read budget quickly', () => {
+    const started = performance.now();
+    expect(() => prepareAppendImportPlan(aliasedBomb(), 'xlsx')).toThrow(ImportArchiveTooLargeError);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it('does not count a large unreferenced media part against member reads', () => {
     // An unreferenced media part > 12 MiB does not count against member reads.
     const withMedia = sharedPartWorkbook(
       6,
