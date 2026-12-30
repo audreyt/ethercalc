@@ -1,3 +1,4 @@
+// not Bend: compares real workbook files; what counts as a difference is proved in ../src/xlsx-policy.
 import { writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';

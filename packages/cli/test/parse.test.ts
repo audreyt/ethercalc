@@ -1,3 +1,4 @@
+// not Bend: parses real command lines; which numbers are accepted is proved in ../src/int-flag.
 import { describe, expect, it } from 'vite-plus/test';
 
 import { parseFlags, CliError } from '../src/parse.ts';
