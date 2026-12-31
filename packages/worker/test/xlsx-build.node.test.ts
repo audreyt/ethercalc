@@ -1147,16 +1147,21 @@ describe('ods/fods merge-work budget', () => {
     expect(() => sheetViewToBinaryWorkbook(mergedColumn(2_001), 'ods')).not.toThrow();
   });
 
-  it('shares one budget across the sheets of a multi-sheet workbook', () => {
+  it.each(['ods', 'fods'] as const)('shares one %s budget across the sheets of a multi-sheet workbook', (format) => {
     const sheets = [
       { name: 'One', view: mergedColumn(15_000) },
       { name: 'Two', view: mergedColumn(15_000) },
     ];
-    for (const format of ['ods', 'fods'] as const) {
-      expect(() => buildMultiSheetWorkbookFromSheets(sheets, format)).toThrow(
-        new ExportMergeWorkTooLargeError(2 * 15_000 * 15_000),
-      );
-    }
+    expect(() => buildMultiSheetWorkbookFromSheets(sheets, format)).toThrow(
+      new ExportMergeWorkTooLargeError(2 * 15_000 * 15_000),
+    );
+  });
+
+  it('leaves a multi-sheet xlsx workbook unbounded by the ods/fods merge budget', () => {
+    const sheets = [
+      { name: 'One', view: mergedColumn(15_000) },
+      { name: 'Two', view: mergedColumn(15_000) },
+    ];
     const wb = (XLSX as any).read(buildMultiSheetWorkbookFromSheets(sheets, 'xlsx'), {
       type: 'array',
     });

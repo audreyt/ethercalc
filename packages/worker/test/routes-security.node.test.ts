@@ -352,31 +352,33 @@ describe("exports — verdict propagation + identity threading", () => {
     expect(turnsAtChild[2]!).toBeGreaterThan(turnsAtChild[1]!);
   });
 
-  it("budgets sparse sheets by the grid the writers walk, not by stored cells", async () => {
-    const sparse = {
-      cells: {
-        A1: { datavalue: "x", valuetype: "t" },
-        A200000: { datavalue: "y", valuetype: "t" },
-      },
-    };
-    const exportWorkbook = async (sheets: number) => {
-      const { env, calls } = makeFakeRoomNamespace((call) => {
-        if (call.url.includes("/_do/csv.json")) {
-          return Response.json([
-            ["#url", "#title"],
-            ...Array.from({ length: sheets }, (_, i) => ["/book.1", `S${i}`]),
-          ]);
-        }
-        return Response.json(sparse);
-      });
-      const res = await buildApp().fetch(new Request("https://t.test/_/=book/ods"), env as never);
-      return { res, calls };
-    };
+  const sparseExportSheet = {
+    cells: {
+      A1: { datavalue: "x", valuetype: "t" },
+      A200000: { datavalue: "y", valuetype: "t" },
+    },
+  };
+  const exportSparseWorkbook = async (sheets: number) => {
+    const { env, calls } = makeFakeRoomNamespace((call) => {
+      if (call.url.includes("/_do/csv.json")) {
+        return Response.json([
+          ["#url", "#title"],
+          ...Array.from({ length: sheets }, (_, i) => ["/book.1", `S${i}`]),
+        ]);
+      }
+      return Response.json(sparseExportSheet);
+    });
+    const res = await buildApp().fetch(new Request("https://t.test/_/=book/ods"), env as never);
+    return { res, calls };
+  };
 
-    const within = await exportWorkbook(2);
+  it("accepts a sparse multi-sheet export whose walked grid stays inside the budget", async () => {
+    const within = await exportSparseWorkbook(2);
     expect(within.res.status).toBe(200);
+  });
 
-    const over = await exportWorkbook(256);
+  it("refuses a sparse multi-sheet export whose walked grid exceeds the budget", async () => {
+    const over = await exportSparseWorkbook(256);
     expect(over.res.status).toBe(413);
     expect(await over.res.text()).toBe("multi-sheet export exceeds resource limits");
     expect(over.calls).toHaveLength(4);
