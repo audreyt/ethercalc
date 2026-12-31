@@ -1472,27 +1472,18 @@ describe('workbook sheets that may share one archive member', () => {
     expect(buildMultiSheetImport(singleOk, 'room').subSheets[0]?.save).toContain('cell:A1:v:7');
   });
 
-  let replaceBombMs: number | undefined;
-  let appendBombMs: number | undefined;
-
   it('refuses a replace import whose aliased worksheet parts exceed the read budget quickly', () => {
     const started = performance.now();
     expect(() => buildMultiSheetImport(aliasedBomb(), 'room')).toThrow(ImportArchiveTooLargeError);
-    replaceBombMs = performance.now() - started;
-    expect(replaceBombMs).toBeLessThan(2_000);
+    expect(() => prepareAppendImportPlan(aliasedBomb(), 'xlsx')).toThrow(ImportArchiveTooLargeError);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it('refuses an append import whose aliased worksheet parts exceed the read budget quickly', () => {
     const started = performance.now();
     expect(() => prepareAppendImportPlan(aliasedBomb(), 'xlsx')).toThrow(ImportArchiveTooLargeError);
-    appendBombMs = performance.now() - started;
-    expect(appendBombMs).toBeLessThan(2_000);
-  });
-
-  it('refuses both import doors within the original combined read-budget window', () => {
-    expect(replaceBombMs).toBeDefined();
-    expect(appendBombMs).toBeDefined();
-    expect((replaceBombMs ?? 0) + (appendBombMs ?? 0)).toBeLessThan(2_000);
+    expect(() => buildMultiSheetImport(aliasedBomb(), 'room')).toThrow(ImportArchiveTooLargeError);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it('does not count a large unreferenced media part against member reads', () => {

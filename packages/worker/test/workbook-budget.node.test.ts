@@ -69,26 +69,19 @@ function refusal(mode: ImportMode, sheets: readonly Sheet[], textLimit?: number)
 }
 
 const IMPORT_MODES = ['append', 'replace'] as const;
-const doorOutcomes = new Map<string, { append?: unknown; replace?: unknown }>();
 
 /**
- * Run one door and, once both doors for this case have been recorded, require
- * the same full error (or the same null success) that the old combined helper
- * asserted with `expect(replace).toEqual(append)`.
+ * Compare one door with the explicit full outcome both doors must produce.
+ * Each test stays independent under Stryker perTest selection: it does not
+ * rely on a sibling test having recorded the other door.
  */
-function agreedRefusal(
-  key: string,
+function expectDoor(
   mode: ImportMode,
   sheets: readonly Sheet[],
+  expected: unknown,
   textLimit?: number,
-): unknown {
-  const pair = doorOutcomes.get(key) ?? {};
-  doorOutcomes.set(key, pair);
-  if (!(mode in pair)) pair[mode] = refusal(mode, sheets, textLimit);
-  if ('append' in pair && 'replace' in pair) {
-    expect(pair.replace).toEqual(pair.append);
-  }
-  return pair[mode];
+): void {
+  expect(refusal(mode, sheets, textLimit)).toEqual(expected);
 }
 
 describe('workbook merge budget', () => {
@@ -101,19 +94,19 @@ describe('workbook merge budget', () => {
   });
 
   it.each(IMPORT_MODES)('accepts overlapping and repeated merges at the exact ceiling (%s)', (mode) => {
-    expect(agreedRefusal('merge-ceiling', mode, sheets.map(mergedSheet))).toBeNull();
+    expectDoor(mode, sheets.map(mergedSheet), null);
   });
 
   it.each(IMPORT_MODES)('refuses one more merged position, on whichever sheet it lies (%s)', (mode) => {
     const extra = merge(5, 5, 5, 5);
-    for (const [index, over] of [
+    for (const over of [
       [[...sheets[0]!, extra], sheets[1]!],
       [sheets[0]!, [extra, ...sheets[1]!]],
       [...sheets, [extra]],
-    ].entries()) {
-      const error = agreedRefusal(`merge-over-${index}`, mode, over.map(mergedSheet));
-      expect(error).toBeInstanceOf(ImportTooLargeError);
-      expect((error as ImportTooLargeError).cellCount).toBe(visits(over.flat()));
+    ]) {
+      const expected = new ImportTooLargeError(visits(over.flat()));
+      expectDoor(mode, over.map(mergedSheet), expected);
+      expect(expected.cellCount).toBe(visits(over.flat()));
     }
   });
 });
@@ -124,13 +117,13 @@ describe('workbook refusal order', () => {
   const text: Sheet = { '!ref': 'A1', A1: { t: 's', v: 'x'.repeat(9) } };
 
   it.each(IMPORT_MODES)('accepts sparse sheets whose combined extent is exactly the grid ceiling (%s)', (mode) => {
-    expect(agreedRefusal('sparse-ceiling', mode, sparse)).toBeNull();
+    expectDoor(mode, sparse, null);
   });
 
   it.each(IMPORT_MODES)('refuses one more sparse sheet past the grid ceiling (%s)', (mode) => {
-    const error = agreedRefusal('sparse-over', mode, [...sparse, { '!ref': 'A1', A1: { t: 'n', v: 1 } }]);
-    expect(error).toBeInstanceOf(ImportDimensionsTooLargeError);
-    expect((error as ImportDimensionsTooLargeError).rows).toBe(2_000_001);
+    const expected = new ImportDimensionsTooLargeError(2_000_001, 1);
+    expectDoor(mode, [...sparse, { '!ref': 'A1', A1: { t: 'n', v: 1 } }], expected);
+    expect(expected.rows).toBe(2_000_001);
   });
 
   // Building 100,001 cells is the expensive part of the cells-first fixture.
@@ -148,31 +141,25 @@ describe('workbook refusal order', () => {
   };
 
   it.each(IMPORT_MODES)('names cells before merges, text, and grid positions (%s)', (mode) => {
-    expect(agreedRefusal('cells-first', mode, cellsFirstSheets(), 8)).toEqual(
-      new ImportTooLargeError(200_002 + 1 + 1 + 20),
-    );
+    expectDoor(mode, cellsFirstSheets(), new ImportTooLargeError(200_002 + 1 + 1 + 20), 8);
   });
 
   it.each(IMPORT_MODES)('names merges before text and grid positions (%s)', (mode) => {
-    expect(agreedRefusal('merges-first', mode, [merged, text, ...sparse], 8)).toEqual(
-      new ImportTooLargeError(250_000),
-    );
+    expectDoor(mode, [merged, text, ...sparse], new ImportTooLargeError(250_000), 8);
   });
 
   it.each(IMPORT_MODES)('names text before grid positions (%s)', (mode) => {
-    const error = agreedRefusal('text-first', mode, [text, ...sparse], 8);
-    expect(error).toBeInstanceOf(ImportArchiveTooLargeError);
-    expect(error).toMatchObject({ byteCount: 9, limit: 8 });
+    const expected = new ImportArchiveTooLargeError(9, 8);
+    expectDoor(mode, [text, ...sparse], expected, 8);
+    expect(expected).toMatchObject({ byteCount: 9, limit: 8 });
   });
 
   it.each(IMPORT_MODES)('names grid positions once cells, merges, and text fit (%s)', (mode) => {
-    expect(agreedRefusal('grid-first', mode, [text, ...sparse], 9)).toBeInstanceOf(
-      ImportDimensionsTooLargeError,
-    );
+    expectDoor(mode, [text, ...sparse], new ImportDimensionsTooLargeError(2_000_001, 1), 9);
   });
 
   it.each(IMPORT_MODES)('accepts a text cell that exactly meets the text ceiling (%s)', (mode) => {
-    expect(agreedRefusal('text-ceiling', mode, [text], 9)).toBeNull();
+    expectDoor(mode, [text], null, 9);
   });
 });
 
@@ -255,8 +242,8 @@ describe('workbook scalar boundary', () => {
     const append = refusal('append', [sparseSheet(2)]);
     const replace = refusal('replace', [sparseSheet(2)]);
     expect(replace).toEqual(append);
+    expect(append).toEqual(replace);
     expect(append).toBeInstanceOf(RangeError);
-    expect(replace).toBeInstanceOf(RangeError);
     vi.spyOn(raw, 'repeated').mockReturnValue(0);
     const blank = '<office:document><table:table><table:table-row/></table:table></office:document>';
     expect(() => enforceActualImportArchiveLimit(new TextEncoder().encode(blank))).toThrow(RangeError);
