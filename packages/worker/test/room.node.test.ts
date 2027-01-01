@@ -3851,6 +3851,38 @@ describe('RoomDO — effective parent access and trusted reads', () => {
     expect(await trusted.text()).toBe('SECRET-SAVE');
     expect(requests).toHaveLength(0);
 
+    // Chunked snapshot also skips parent lookup on trustedParentRead and emits X-EC-Source-Private on direct private reads.
+    const chunkedRecord: FakeStorageRecord = { map: new Map(), alarm: null };
+    chunkedRecord.map.set(STORAGE_KEYS.metaParent, 'parent');
+    chunkedRecord.map.set(STORAGE_KEYS.snapshotMeta, { chunks: 1, bytes: 6 });
+    chunkedRecord.map.set(snapshotChunkKey(0), 'CHUNK0');
+    chunkedRecord.map.set(STORAGE_KEYS.metaUpdatedAt, 100);
+    const chunkedRoom = new RoomDO(
+      makeState('child-chunked', chunkedRecord),
+      makeEnvWithParentAccess(
+        () => Response.json({ isPrivate: true, canRead: true, canWrite: false }),
+        requests,
+      ),
+    );
+    const trustedChunked = await chunkedRoom.fetch(
+      new Request('https://do/_do/snapshot?name=child-chunked', {
+        headers: { 'X-EC-Parent-Read': 'parent' },
+      }),
+    );
+    expect(trustedChunked.status).toBe(200);
+    expect(await trustedChunked.text()).toBe('CHUNK0');
+    expect(trustedChunked.headers.get('X-EC-Source-Private')).toBeNull();
+    expect(requests).toHaveLength(0);
+
+    const directPrivateChunked = await chunkedRoom.fetch(
+      new Request('https://do/_do/snapshot?name=child-chunked', {
+        headers: { 'X-EC-Uid': 'owner-1' },
+      }),
+    );
+    expect(directPrivateChunked.status).toBe(200);
+    expect(await directPrivateChunked.text()).toBe('CHUNK0');
+    expect(directPrivateChunked.headers.get('X-EC-Source-Private')).toBe('1');
+
     const wrong = await room.fetch(
       new Request('https://do/_do/snapshot?name=child', {
         headers: { 'X-EC-Parent-Read': 'other' },

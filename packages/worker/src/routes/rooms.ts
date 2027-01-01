@@ -92,19 +92,21 @@ async function authVerdict(res: Response): Promise<Response | null> {
  * wiping a public room is not anonymous. The RoomDO denies private
  * and parented rooms either way.
  */
-async function allowsHttpMutation(
+async function checkHttpMutation(
   c: Context<EtherCalcHonoEnv>,
   room: string,
   principal: SessionPrincipal | null,
   destructive = false,
-): Promise<boolean> {
-  if (!isValidRoomName(room)) return false;
+): Promise<{ allowed: boolean; confirmedPrivate: boolean }> {
+  if (!isValidRoomName(room)) return { allowed: false, confirmedPrivate: false };
   const supplied = c.req.query('auth') ?? '';
-  if (supplied === '0') return false;
+  if (supplied === '0') return { allowed: false, confirmedPrivate: false };
   const key = c.env.ETHERCALC_KEY;
-  if (key && await verifyAuth(key, encodeRoom(room), supplied)) return true;
-  if (!destructive && !key) return true;
-  if (!principal) return false;
+  if (key && await verifyAuth(key, encodeRoom(room), supplied)) {
+    return { allowed: true, confirmedPrivate: false };
+  }
+  if (!destructive && !key) return { allowed: true, confirmedPrivate: false };
+  if (!principal) return { allowed: false, confirmedPrivate: false };
   const res = await doFetch(
     c.env,
     room,
@@ -114,12 +116,23 @@ async function allowsHttpMutation(
     false,
   );
   const access: unknown = res.ok ? await res.json().catch(() => null) : null;
-  return access !== null &&
+  const ok =
+    access !== null &&
     typeof access === 'object' &&
     'isPrivate' in access &&
     'canWrite' in access &&
     access.isPrivate === true &&
     access.canWrite === true;
+  return { allowed: ok, confirmedPrivate: ok };
+}
+
+async function allowsHttpMutation(
+  c: Context<EtherCalcHonoEnv>,
+  room: string,
+  principal: SessionPrincipal | null,
+  destructive = false,
+): Promise<boolean> {
+  return (await checkHttpMutation(c, room, principal, destructive)).allowed;
 }
 
 async function allowsWorkbookParentMutation(
@@ -490,10 +503,14 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     const userRoom = requestedRoom(ct, bytes);
     const room = userRoom ?? generateRoomId();
     const principal = await getSessionPrincipal(c);
-    if (userRoom && !(await allowsHttpMutation(c, room, principal))) {
-      return sizedResponse('Forbidden', 403, TEXT_CT);
+    let confirmedPrivate = false;
+    if (userRoom) {
+      const mutation = await checkHttpMutation(c, room, principal);
+      if (!mutation.allowed) return sizedResponse('Forbidden', 403, TEXT_CT);
+      confirmedPrivate = mutation.confirmedPrivate;
     }
-    const isPrivate = userRoom !== undefined && (await isPrivateUpload(c, room, principal));
+    const isPrivate =
+      userRoom !== undefined && (confirmedPrivate || (await isPrivateUpload(c, room, principal)));
     let decoded: ReturnType<typeof classifyRequestBody>;
     try {
       decoded = classifyRequestBody(ct, bytes, isPrivate, room);
@@ -551,12 +568,13 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
   app.put('/_/:room', async (c) => {
     const room = c.req.param('room') ?? '';
     const principal = await getSessionPrincipal(c);
-    if (!(await allowsHttpMutation(c, room, principal))) {
+    const mutation = await checkHttpMutation(c, room, principal);
+    if (!mutation.allowed) {
       return sizedResponse('Forbidden', 403, TEXT_CT);
     }
     const bytes = await readBodyBytes(c.req.raw);
     const ct = c.req.header('content-type') ?? '';
-    const isPrivate = await isPrivateUpload(c, room, principal);
+    const isPrivate = mutation.confirmedPrivate || (await isPrivateUpload(c, room, principal));
     let decoded: ReturnType<typeof classifyRequestBody>;
     try {
       decoded = classifyRequestBody(ct, bytes, isPrivate, room);

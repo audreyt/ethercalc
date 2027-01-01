@@ -526,7 +526,7 @@ export class RoomDO implements DurableObject {
       return this.#postPitrTouch(roomName);
     }
     if (path === "/_do/snapshot") {
-      if (request.method === "GET") return this.#getSnapshot(uid);
+      if (request.method === "GET") return this.#getSnapshot(uid, trustedParentRead);
       if (request.method === "PUT") return this.#putSnapshot(request, roomName);
     }
     if (path === "/_do/log" && request.method === "GET") {
@@ -1307,12 +1307,16 @@ export class RoomDO implements DurableObject {
     return jsonResponse({ exists: true, updatedAt });
   }
 
-  async #getSnapshot(uid: string | null = null): Promise<Response> {
+  async #getSnapshot(
+    uid: string | null = null,
+    trustedParentRead = false,
+  ): Promise<Response> {
     // Fast path: single-key. Small snapshots stay materialized (they
     // fit under CF's 96 MB DO-response body ceiling with plenty of
     // headroom).
     const single = await this.#state.storage.get<string>(STORAGE_KEYS.snapshot);
     if (typeof single === "string") {
+      if (trustedParentRead) return plainResponse(single);
       const sourcePrivate = (await this.#effectiveAccess(uid)).isPrivate;
       return new Response(single, {
         status: 200,
@@ -1324,7 +1328,9 @@ export class RoomDO implements DurableObject {
     }
     const meta = await readSnapshotMeta(this.#state.storage);
     if (meta === null) return notFound();
-    const sourcePrivate = (await this.#effectiveAccess(uid)).isPrivate;
+    const sourcePrivate = trustedParentRead
+      ? null
+      : (await this.#effectiveAccess(uid)).isPrivate;
     // Chunked path: stream the reassembled save. Materializing a 148 MB
     // string into a Response body hits workerd's DO-response-size limit
     // (empirically ~96 MB on the paid plan); a streamed body bypasses
@@ -1362,10 +1368,10 @@ export class RoomDO implements DurableObject {
         i += 1;
       },
     });
-    const headers: Record<string, string> = {
-      "Content-Type": PLAIN_TEXT,
-      "X-EC-Source-Private": sourcePrivate ? "1" : "0",
-    };
+    const headers: Record<string, string> = { "Content-Type": PLAIN_TEXT };
+    if (sourcePrivate !== null) {
+      headers["X-EC-Source-Private"] = sourcePrivate ? "1" : "0";
+    }
     if (typeof meta.bytes === "number") {
       headers["Content-Length"] = String(meta.bytes);
     }
