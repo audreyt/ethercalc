@@ -510,6 +510,56 @@ export function patchSocialCalc(source) {
     "        case 'range':\n          if (range.hasrange || !TableEditorSC.IsSavedEditorRange(parts)) break;\n          range.hasrange = true;",
     'saved range',
   );
+  // Copy, cut, paste and Delete take the range, or else the cursor. An untrusted
+  // save sets neither, and no scroll position (undrawn cells would lie between
+  // the cursor and a click): the view opens on the first cell shown and keeps
+  // only the saved split. A split whose frozen part is all hidden is dropped,
+  // as FitToEditTable would start such a row pane past its end. The reset is in
+  // `finally` because a settings callback may throw on a line of the save.
+  result = replaceOnce(
+    result,
+    '  TableEditorSC.LoadEditorSettings = function (editor, str, flags) {',
+    `  TableEditorSC.ResetEditorView = function (editor) {
+    var context = editor.context;
+    var sheetobj = context.sheetobj;
+    var row = 1;
+    var col = 1;
+    while (sheetobj.rowattribs.hide[row] == 'yes') row++;
+    while (col < 702 && sheetobj.colattribs.hide[TableEditorSC.rcColname(col)] == 'yes') col++;
+    [
+      [context.rowpanes, row, ${MAX_FROZEN_ROWS}],
+      [context.colpanes, col, ${MAX_FROZEN_COLUMNS}],
+    ].forEach(function ([panes, shown, limit]) {
+      var last = panes[0].last;
+      if (panes[1] && last >= shown && last <= limit) {
+        panes[1] = { first: last + 1, last: last + 1 };
+      } else {
+        last = 1;
+        panes.length = 1;
+      }
+      panes[0] = { first: 1, last };
+    });
+    editor.ecell = { coord: TableEditorSC.crToCoord(col, row), row, col };
+    editor.range = { hasrange: false };
+    context.highlights = { [editor.ecell.coord]: 'cursor' };
+  };
+  TableEditorSC.LoadEditorSettings = function (editor, str, flags) {
+    try {
+      TableEditorSC.ParseEditorSettings(editor, str, flags);
+    } finally {
+      if (SocialCalc.Callbacks.untrustedContent) TableEditorSC.ResetEditorView(editor);
+    }
+  };
+  TableEditorSC.ParseEditorSettings = function (editor, str, flags) {`,
+    'untrusted editor settings',
+  );
+  // No form widget is drawn for untrusted content, so clicking a widget-typed cell there is a plain click.
+  result = replaceOnce(
+    result,
+    "if (clickedCell && clickedCell.valuetype.charAt(1) == 'i') {",
+    "if (!SocialCalc.Callbacks.untrustedContent && clickedCell && clickedCell.valuetype.charAt(1) == 'i') {",
+    'widget click',
+  );
   // Write all line breaks in save fields as \\n and match MIME part boundaries only at LF line starts.
   result = replaceInSection(
     result,
@@ -538,6 +588,14 @@ export function patchSocialCalc(source) {
     'searchinfo = SocialCalc.ExecAtSaveLineStart(boundaryregex, str);',
     6,
     'save part boundary',
+  );
+  // A `sendemail` command is built from cell text. Percent-encode line breaks in it the
+  // way spaces already are, so nothing after a break can run as a separate command (ANT-2026-G85KALMA).
+  result = replaceOnce(
+    result,
+    "sheet.ScheduleSheetCommands('sendemail ' + emailContents, false);",
+    "sheet.ScheduleSheetCommands(\n        'sendemail ' + emailContents.replace(/[\\n\\r\\u2028\\u2029]/g, encodeURIComponent),\n        false,\n      );",
+    'email line break escaping',
   );
   if (result.includes('WorkbookRoot.DecodeWorkbookSave = function')) {
     result = replaceInSection(
@@ -599,6 +657,189 @@ export function patchSocialCalc(source) {
       parse + (kernelRewrite ? '    const tokentype = SocialCalc.Formula.TokenType;\n' : '') +
         '    if (parseinfo.some((token) => token.type === tokentype.error)) return formula;\n',
       'formula coordinate rewrite',
+    );
+  }
+  // Copy-paste formula injection protection (ANT-2026-IA245T1H):
+  //   1. Tab copy (`ConvertSaveToOtherFormat` tab branch): strip NUL bytes,
+  //      prefix non-numeric formula triggers (and leading apostrophes before a
+  //      trigger for exact round-trip) with an apostrophe, and quote any field
+  //      containing tab, CR, LF, or a leading double-quote.
+  //   2. Tab paste (`ConvertOtherFormatToSave` tab branch): strip one leading
+  //      escape apostrophe and store as literal text (never a live formula).
+  //   3. Clipboard tab CSV (`SpreadsheetControlClipboardFormat`): neutralize
+  //      CSV formula triggers, NUL bytes, and A1 `sep=` directives.
+  result = replaceOnce(
+    result,
+    `        } else if (effectiveOutputFormat == 'tab') {
+          if (str.indexOf('\\n') != -1) {
+            if (str.indexOf('"') != -1) {
+              str = str.replace(/"/g, '""');
+            }
+            str = '"' + str + '"';
+          }
+          if (col > clipextents.cr1.col) {
+            str = '\t' + str;
+          }
+        }`,
+    `        } else if (effectiveOutputFormat == 'tab') {
+          str = str.replace(/\\0[\\s\\S]{0,4095}/g, function (slice) {
+            return slice.split('\\0').join('');
+          });
+          var tabLead = str.replace(/^'+/, '').replace(/^[\\s\\uFEFF\\u0000-\\u001F]+/, '');
+          if (
+            /^[=+\\-@]/.test(tabLead) &&
+            !/^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?$/.test(tabLead.trim())
+          ) {
+            str = "'" + str;
+          }
+          if (/[\\t\\r\\n]/.test(str) || str.charAt(0) == '"') {
+            if (str.indexOf('"') != -1) {
+              str = str.replace(/"/g, '""');
+            }
+            str = '"' + str + '"';
+          }
+          if (col > clipextents.cr1.col) {
+            str = '\t' + str;
+          }
+        }`,
+    'tab clipboard quoting and formula neutralization',
+  );
+  result = replaceInSection(
+    result,
+    'SC.ConvertOtherFormatToSave = function',
+    'SC.SetConvertedCell = function',
+    `    var AddCell = function () {
+      col++;
+      if (col > maxc) maxc = col;
+      cr = SocialCalc.crToCoord(col, row);
+      SocialCalc.SetConvertedCell(sheet, cr, value, decimalChar);
+      value = '';
+    };`,
+    `    var AddCell = function () {
+      col++;
+      if (col > maxc) maxc = col;
+      cr = SocialCalc.crToCoord(col, row);
+      if (effectiveFormat == 'tab' && typeof value == 'string' && value.charAt(0) == "'") {
+        var unescaped = value.substring(1);
+        var lead = unescaped.replace(/^'+/, '').replace(/^[\\s\\uFEFF\\u0000-\\u001F]+/, '');
+        if (
+          /^[=+\\-@]/.test(lead) &&
+          !/^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?$/.test(lead.trim())
+        ) {
+          var literalCell = sheet.GetAssuredCell(cr);
+          literalCell.datatype = 't';
+          literalCell.valuetype = SocialCalc.Constants.textdatadefaulttype;
+          literalCell.datavalue = unescaped;
+          value = '';
+          return;
+        }
+      }
+      SocialCalc.SetConvertedCell(sheet, cr, value, decimalChar);
+      value = '';
+    };`,
+    'tab clipboard literal-text unescape',
+  );
+  result = replaceOnce(
+    result,
+    `  SpreadsheetControlSC.SpreadsheetControlClipboardFormat = function (which) {
+    var s = SocialCalc.GetSpreadsheetControlObject();
+    var clipele = document.getElementById(s.idPrefix + 'clipboardtext');
+    clipele.value = SocialCalc.ConvertSaveToOtherFormat(
+      SpreadsheetControlSC.Clipboard.clipboard,
+      which,
+    );
+  };`,
+    `  SpreadsheetControlSC.NeutralizeClipboardCsv = function (csv) {
+    var nulSlice = /\\0[\\s\\S]{0,4095}/g;
+    var numRe = /^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?$/;
+    var leadRe = /^[\\s\\uFEFF]*[=+\\-@]/;
+    var innerRe = /([;|\\t\\r\\n])([\\uFEFF]*[=+\\-@][^;|\\t\\r\\n]*)/g;
+    var bomRe = /^\\uFEFF+/;
+    var sepRe = /^[\\s\\uFEFF]*sep=/i;
+    var rows = [];
+    var row = [];
+    var field = '';
+    var inQuote = false;
+    for (var i = 0; i < csv.length; i++) {
+      var ch = csv.charAt(i);
+      if (inQuote) {
+        if (ch == '"') {
+          if (i + 1 < csv.length && csv.charAt(i + 1) == '"') {
+            field += '"';
+            i++;
+          } else {
+            inQuote = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch == '"' && field == '') {
+        inQuote = true;
+      } else if (ch == ',') {
+        row.push(field);
+        field = '';
+      } else if (ch == '\\r' || ch == '\\n') {
+        if (ch == '\\r' && i + 1 < csv.length && csv.charAt(i + 1) == '\\n') i++;
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+    if (field != '' || row.length > 0) {
+      row.push(field);
+      rows.push(row);
+    }
+    var defang = function (val, isA1) {
+      var text = val.replace(nulSlice, function (sl) { return sl.split('\\0').join(''); });
+      var safe = text.replace(innerRe, function (m, sp, rest) {
+        var vis = rest.replace(bomRe, '');
+        return numRe.test(vis) ? m : sp + "'" + rest;
+      });
+      var trimmed = safe.replace(bomRe, '');
+      if ((leadRe.test(safe) && !numRe.test(trimmed)) || (isA1 && sepRe.test(safe))) {
+        safe = "'" + safe;
+      }
+      if (/[,"\\r\\n]/.test(safe)) {
+        safe = '"' + safe.replace(/"/g, '""') + '"';
+      }
+      return safe;
+    };
+    return rows.map(function (r, ri) {
+      return r.map(function (c, ci) { return defang(c, ri === 0 && ci === 0); }).join(',');
+    }).join('\\n') + (csv.endsWith('\\n') ? '\\n' : '');
+  };
+  SpreadsheetControlSC.SpreadsheetControlClipboardFormat = function (which) {
+    var s = SocialCalc.GetSpreadsheetControlObject();
+    var clipele = document.getElementById(s.idPrefix + 'clipboardtext');
+    var out = SocialCalc.ConvertSaveToOtherFormat(
+      SpreadsheetControlSC.Clipboard.clipboard,
+      which,
+    );
+    if (which == 'csv' || which == 'csv-excel') {
+      out = SpreadsheetControlSC.NeutralizeClipboardCsv(out);
+    }
+    clipele.value = out;
+  };`,
+    'clipboard csv neutralization',
+  );
+  // Every room in the isolate draws from the same Math.random() sequence, and that
+  // sequence can be reconstructed from its outputs: take RAND's 53 bits from the CSPRNG.
+  result = replaceOnce(
+    result,
+    '        result.value = Math.random();',
+    `        var random = crypto.getRandomValues(new Uint32Array(2));
+        result.value = (random[0] * 0x200000 + (random[1] >>> 11)) / 0x20000000000000;`,
+    'RAND source',
+  );
+  if (result.includes("Math.floor(Math.random() * 1e6).toString(36)")) {
+    result = replaceOnce(
+      result,
+      "Math.floor(Math.random() * 1e6).toString(36)",
+      "(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).toString(36)",
+      'chart id random source',
     );
   }
   // Drop unbounded coordToCol / coordToRow lookup cache.
@@ -821,6 +1062,49 @@ export function patchSocialCalc(source) {
       SocialCalc.CtrlSEditorDone('socialcalc-editbox', whichpart);
     };`,
     'part editor button',
+  );
+  // ExecuteCommand treats its whole argument as a template (%C, %N = newline, ...).
+  // Text taken from the sheet is spliced in with `%` spelled %P, the last expansion.
+  result = replaceOnce(
+    result,
+    '  SpreadsheetControlSC.SpreadsheetControlExecuteCommand = function',
+    `  SpreadsheetControlSC.EscapeCommandText = function (text) {
+    return String(text).replace(/%/g, '%P');
+  };
+  SpreadsheetControlSC.SpreadsheetControlExecuteCommand = function`,
+    'command text escape',
+  );
+  for (const [original, replacement] of [
+    [
+      "        spreadsheet.ExecuteCommand('set %C color ' +",
+      "        color = SocialCalc.EscapeCommandText(color);\n        bgcolor = SocialCalc.EscapeCommandText(bgcolor);\n        spreadsheet.ExecuteCommand('set %C color ' +",
+    ],
+    [
+      "        SocialCalc.encodeForSave(document.getElementById(s.idPrefix + 'commenttext').value),",
+      "        SocialCalc.EscapeCommandText(\n          SocialCalc.encodeForSave(document.getElementById(s.idPrefix + 'commenttext').value),\n        ),",
+    ],
+    [
+      "      s.ExecuteCommand(\n        'name define ' +",
+      "      s.ExecuteCommand(SocialCalc.EscapeCommandText(\n        'name define ' +",
+    ],
+    [
+      "          document.getElementById(s.idPrefix + 'namesdesc').value,\n      );",
+      "          document.getElementById(s.idPrefix + 'namesdesc').value,\n      ));",
+    ],
+    [
+      "s.ExecuteCommand('name delete ' + name);",
+      "s.ExecuteCommand(SocialCalc.EscapeCommandText('name delete ' + name));",
+    ],
+  ]) {
+    result = replaceOnce(result, original, replacement, 'command text');
+  }
+  // A saved sort range goes through decodeFromSave and may carry a real newline,
+  // which no escape removes: only a plain cell:cell range is allowed to sort.
+  result = replaceOnce(
+    result,
+    "        if (sortrange == 'A1:A1') return;\n",
+    "        if (sortrange == 'A1:A1') return;\n        if (!/^\\$?[A-Za-z]+\\$?[1-9][0-9]*:\\$?[A-Za-z]+\\$?[1-9][0-9]*$/.test(sortrange)) return;\n",
+    'sort range',
   );
   // Replace RegExp sinks in TestCriteria, SELECT, and save boundary decoding.
   result = replaceInSection(

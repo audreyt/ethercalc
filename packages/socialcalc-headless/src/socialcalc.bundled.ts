@@ -9186,7 +9186,17 @@ More comments yet to come...
             str = ',' + str;
           }
         } else if (effectiveOutputFormat == 'tab') {
-          if (str.indexOf('\n') != -1) {
+          str = str.replace(/\0[\s\S]{0,4095}/g, function (slice) {
+            return slice.split('\0').join('');
+          });
+          var tabLead = str.replace(/^'+/, '').replace(/^[\s\uFEFF\u0000-\u001F]+/, '');
+          if (
+            /^[=+\-@]/.test(tabLead) &&
+            !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(tabLead.trim())
+          ) {
+            str = "'" + str;
+          }
+          if (/[\t\r\n]/.test(str) || str.charAt(0) == '"') {
             if (str.indexOf('"') != -1) {
               str = str.replace(/"/g, '""');
             }
@@ -9554,6 +9564,21 @@ More comments yet to come...
       col++;
       if (col > maxc) maxc = col;
       cr = SocialCalc.crToCoord(col, row);
+      if (effectiveFormat == 'tab' && typeof value == 'string' && value.charAt(0) == "'") {
+        var unescaped = value.substring(1);
+        var lead = unescaped.replace(/^'+/, '').replace(/^[\s\uFEFF\u0000-\u001F]+/, '');
+        if (
+          /^[=+\-@]/.test(lead) &&
+          !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(lead.trim())
+        ) {
+          var literalCell = sheet.GetAssuredCell(cr);
+          literalCell.datatype = 't';
+          literalCell.valuetype = SocialCalc.Constants.textdatadefaulttype;
+          literalCell.datavalue = unescaped;
+          value = '';
+          return;
+        }
+      }
       SocialCalc.SetConvertedCell(sheet, cr, value, decimalChar);
       value = '';
     };
@@ -10955,7 +10980,7 @@ More comments yet to come...
       ];
       editor.EditorScheduleSheetCommands(commands.join('\n'), true, false);
     } else {
-      const id = 'chart' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+      const id = 'chart' + Date.now().toString(36) + (crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).toString(36);
       const anchor = editor.ecell?.coord || 'A1';
       const commands = [
         'chart create ' +
@@ -12659,7 +12684,38 @@ More comments yet to come...
       TableEditorSC.SavedEditorSpan(parts[4], parts[5], 702);
     return cells >= 1 && cells <= 200000;
   };
+  TableEditorSC.ResetEditorView = function (editor) {
+    var context = editor.context;
+    var sheetobj = context.sheetobj;
+    var row = 1;
+    var col = 1;
+    while (sheetobj.rowattribs.hide[row] == 'yes') row++;
+    while (col < 702 && sheetobj.colattribs.hide[TableEditorSC.rcColname(col)] == 'yes') col++;
+    [
+      [context.rowpanes, row, 200],
+      [context.colpanes, col, 50],
+    ].forEach(function ([panes, shown, limit]) {
+      var last = panes[0].last;
+      if (panes[1] && last >= shown && last <= limit) {
+        panes[1] = { first: last + 1, last: last + 1 };
+      } else {
+        last = 1;
+        panes.length = 1;
+      }
+      panes[0] = { first: 1, last };
+    });
+    editor.ecell = { coord: TableEditorSC.crToCoord(col, row), row, col };
+    editor.range = { hasrange: false };
+    context.highlights = { [editor.ecell.coord]: 'cursor' };
+  };
   TableEditorSC.LoadEditorSettings = function (editor, str, flags) {
+    try {
+      TableEditorSC.ParseEditorSettings(editor, str, flags);
+    } finally {
+      if (SocialCalc.Callbacks.untrustedContent) TableEditorSC.ResetEditorView(editor);
+    }
+  };
+  TableEditorSC.ParseEditorSettings = function (editor, str, flags) {
     var lines = str.split(/\r\n|\n/);
     var parts = [];
     var line, i, cr, row, col, coord, setting;
@@ -13208,7 +13264,7 @@ More comments yet to come...
       return;
     }
     var clickedCell = editor.context.sheetobj.cells[coord];
-    if (clickedCell && clickedCell.valuetype.charAt(1) == 'i') {
+    if (!SocialCalc.Callbacks.untrustedContent && clickedCell && clickedCell.valuetype.charAt(1) == 'i') {
       var formula_name = clickedCell.valuetype.substring(2);
       var widget_id = formula_name + '_' + coord;
       if (target && widget_id == target.id)
@@ -25824,7 +25880,8 @@ More comments yet to come...
         break;
       case 'RAND':
         result.type = 'n';
-        result.value = Math.random();
+        var random = crypto.getRandomValues(new Uint32Array(2));
+        result.value = (random[0] * 0x200000 + (random[1] >>> 11)) / 0x20000000000000;
         SocialCalc.Formula.FreshnessInfo.volatile.RAND = true;
         break;
     }
@@ -27580,7 +27637,10 @@ More comments yet to come...
         ' ' +
         parameterValues[toAddressParamOffset + 2][bodyRangeIndex];
       setStatusBarMessage = true;
-      sheet.ScheduleSheetCommands('sendemail ' + emailContents, false);
+      sheet.ScheduleSheetCommands(
+        'sendemail ' + emailContents.replace(/[\n\r\u2028\u2029]/g, encodeURIComponent),
+        false,
+      );
       emailContentsList.push([
         parameterValues[toAddressParamOffset][toaddressRangeIndex],
         parameterValues[toAddressParamOffset + 1][subjectsRangeIndex],
@@ -35610,6 +35670,7 @@ not governed by the terms of the CPAL.
           sortrange = spreadsheet.sortrange;
         }
         if (sortrange == 'A1:A1') return;
+        if (!/^\$?[A-Za-z]+\$?[1-9][0-9]*:\$?[A-Za-z]+\$?[1-9][0-9]*$/.test(sortrange)) return;
         str = 'sort ' + sortrange + ' ';
         sele = document.getElementById(spreadsheet.idPrefix + 'majorsort');
         rele = document.getElementById(spreadsheet.idPrefix + 'majorsortup');
@@ -35698,6 +35759,8 @@ not governed by the terms of the CPAL.
         if (color == defaultbgcolor) color = '';
         bgcolor = cell.bgcolor ? sheet.colors[cell.bgcolor] : defaultbgcolor;
         if (bgcolor == defaultcolor) bgcolor = '';
+        color = SocialCalc.EscapeCommandText(color);
+        bgcolor = SocialCalc.EscapeCommandText(bgcolor);
         spreadsheet.ExecuteCommand('set %C color ' + bgcolor + '%Nset %C bgcolor ' + color, '');
         break;
       case 'pasteclipboard':
@@ -35748,6 +35811,9 @@ not governed by the terms of the CPAL.
   SpreadsheetControlSC.SpreadsheetCmdSLookup = {
     borderon: '1px solid rgb(0,0,0)',
     borderoff: '',
+  };
+  SpreadsheetControlSC.EscapeCommandText = function (text) {
+    return String(text).replace(/%/g, '%P');
   };
   SpreadsheetControlSC.SpreadsheetControlExecuteCommand = function (obj, combostr, sstr) {
     var spreadsheet = SocialCalc.GetSpreadsheetControlObject();
@@ -36736,7 +36802,9 @@ not governed by the terms of the CPAL.
     var s = SocialCalc.GetSpreadsheetControlObject();
     s.ExecuteCommand(
       'set %C comment ' +
-        SocialCalc.encodeForSave(document.getElementById(s.idPrefix + 'commenttext').value),
+        SocialCalc.EscapeCommandText(
+          SocialCalc.encodeForSave(document.getElementById(s.idPrefix + 'commenttext').value),
+        ),
     );
     var cell = SocialCalc.GetEditorCellElement(s.editor, s.editor.ecell.row, s.editor.ecell.col);
     if (!s.editor.ECellReadonly()) {
@@ -36833,7 +36901,7 @@ not governed by the terms of the CPAL.
     SocialCalc.SetTab(s.tabs[0].name);
     SocialCalc.KeyboardFocus();
     if (name != '') {
-      s.ExecuteCommand(
+      s.ExecuteCommand(SocialCalc.EscapeCommandText(
         'name define ' +
           name +
           ' ' +
@@ -36843,7 +36911,7 @@ not governed by the terms of the CPAL.
           name +
           ' ' +
           document.getElementById(s.idPrefix + 'namesdesc').value,
-      );
+      ));
     }
   };
   SpreadsheetControlSC.SpreadsheetControlNamesDelete = function () {
@@ -36852,7 +36920,7 @@ not governed by the terms of the CPAL.
     SocialCalc.SetTab(s.tabs[0].name);
     SocialCalc.KeyboardFocus();
     if (name != '') {
-      s.ExecuteCommand('name delete ' + name);
+      s.ExecuteCommand(SocialCalc.EscapeCommandText('name delete ' + name));
     }
     SocialCalc.KeyboardFocus();
   };
@@ -37221,13 +37289,79 @@ not governed by the terms of the CPAL.
     }
     return;
   };
+  SpreadsheetControlSC.NeutralizeClipboardCsv = function (csv) {
+    var nulSlice = /\0[\s\S]{0,4095}/g;
+    var numRe = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+    var leadRe = /^[\s\uFEFF]*[=+\-@]/;
+    var innerRe = /([;|\t\r\n])([\uFEFF]*[=+\-@][^;|\t\r\n]*)/g;
+    var bomRe = /^\uFEFF+/;
+    var sepRe = /^[\s\uFEFF]*sep=/i;
+    var rows = [];
+    var row = [];
+    var field = '';
+    var inQuote = false;
+    for (var i = 0; i < csv.length; i++) {
+      var ch = csv.charAt(i);
+      if (inQuote) {
+        if (ch == '"') {
+          if (i + 1 < csv.length && csv.charAt(i + 1) == '"') {
+            field += '"';
+            i++;
+          } else {
+            inQuote = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch == '"' && field == '') {
+        inQuote = true;
+      } else if (ch == ',') {
+        row.push(field);
+        field = '';
+      } else if (ch == '\r' || ch == '\n') {
+        if (ch == '\r' && i + 1 < csv.length && csv.charAt(i + 1) == '\n') i++;
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+    if (field != '' || row.length > 0) {
+      row.push(field);
+      rows.push(row);
+    }
+    var defang = function (val, isA1) {
+      var text = val.replace(nulSlice, function (sl) { return sl.split('\0').join(''); });
+      var safe = text.replace(innerRe, function (m, sp, rest) {
+        var vis = rest.replace(bomRe, '');
+        return numRe.test(vis) ? m : sp + "'" + rest;
+      });
+      var trimmed = safe.replace(bomRe, '');
+      if ((leadRe.test(safe) && !numRe.test(trimmed)) || (isA1 && sepRe.test(safe))) {
+        safe = "'" + safe;
+      }
+      if (/[,"\r\n]/.test(safe)) {
+        safe = '"' + safe.replace(/"/g, '""') + '"';
+      }
+      return safe;
+    };
+    return rows.map(function (r, ri) {
+      return r.map(function (c, ci) { return defang(c, ri === 0 && ci === 0); }).join(',');
+    }).join('\n') + (csv.endsWith('\n') ? '\n' : '');
+  };
   SpreadsheetControlSC.SpreadsheetControlClipboardFormat = function (which) {
     var s = SocialCalc.GetSpreadsheetControlObject();
     var clipele = document.getElementById(s.idPrefix + 'clipboardtext');
-    clipele.value = SocialCalc.ConvertSaveToOtherFormat(
+    var out = SocialCalc.ConvertSaveToOtherFormat(
       SpreadsheetControlSC.Clipboard.clipboard,
       which,
     );
+    if (which == 'csv' || which == 'csv-excel') {
+      out = SpreadsheetControlSC.NeutralizeClipboardCsv(out);
+    }
+    clipele.value = out;
   };
   SpreadsheetControlSC.SpreadsheetControlClipboardLoad = function () {
     var s = SocialCalc.GetSpreadsheetControlObject();

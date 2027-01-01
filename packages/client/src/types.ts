@@ -199,6 +199,7 @@ export interface SocialCalcGlobal {
     saveundo: boolean,
     isRemote: boolean,
   ) => void;
+  EditedTriggerCell?: (...args: unknown[]) => void;
   MoveECell?: (editor: EditorObject, newcell: string) => string;
   GetEditorCellElement?: (
     editor: EditorObject,

@@ -1,7 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSpreadsheet } from '../src/index.js';
 
 describe('headless spreadsheet state', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
   it('keeps resolved sibling sheets within one spreadsheet', () => {
     const first = createSpreadsheet();
     first.executeCommand('set A1 formula "source"!A1');
@@ -126,5 +129,25 @@ describe('headless spreadsheet state', () => {
     const second = createSpreadsheet();
     second.executeCommand('COPY A1 all\npaste A1 all');
     expect(second.exportCell('A1')).toBeNull();
+  });
+
+  it('does not draw RAND from the generator all spreadsheets share (ANT-2026-N1C6FH53)', () => {
+    const shared = vi.spyOn(Math, 'random');
+    const source = vi.spyOn(crypto, 'getRandomValues');
+    const draw = (high: number, low: number): unknown => {
+      source.mockImplementation((words) => {
+        (words as Uint32Array).set([high, low]);
+        return words;
+      });
+      const sheet = createSpreadsheet();
+      sheet.executeCommand('set A1 formula RAND()');
+      return (sheet.exportCell('A1') as { datavalue: unknown }).datavalue;
+    };
+
+    expect(draw(0, 0)).toBe(0);
+    expect(draw(0, 0x800)).toBe(2 ** -53);
+    expect(draw(0x80000000, 0)).toBe(0.5);
+    expect(draw(0xffffffff, 0xffffffff)).toBe(1 - 2 ** -53);
+    expect(shared).not.toHaveBeenCalled();
   });
 });
