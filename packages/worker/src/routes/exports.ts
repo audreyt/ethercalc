@@ -308,6 +308,9 @@ function htmlExportTooLarge(): Response {
  * client. Active and parser-state elements are removed with their contents;
  * unknown inert tags (and allowed elements carrying > MAX_ELEMENT_ATTRIBUTES)
  * are unwrapped so their text survives, with any `<` in text escaped.
+ * Where one cell ends and the next begins cannot be seen at this stage: the
+ * room has confined each cell's markup to its `<td>` beforehand
+ * (`confineCellHtml`).
  *
  * The decision rules live in `lib/html-sanitize.ts` (pure, coverage-gated);
  * this wiring is workerd-only so the file carries `istanbul ignore file`.

@@ -159,7 +159,8 @@ export function installCallbacks(
     // emitted by recalculation based on sheet formulas, not user edits:
     // running them locally generates `cmdend`/`ask.ecell` floods while
     // scheduling/sending is handled server-side. Keep remote playback and
-    // multi-line batches intact.
+    // multi-line batches intact: an engine-built `sendemail` never spans
+    // lines, because `patch-socialcalc.js` encodes line breaks in cell text.
     if (!isRemote && !cmd.includes('\n') && /^(?:settimetrigger|sendemail)(?:\s|$)/.test(cmd)) {
       return;
     }
@@ -196,6 +197,9 @@ export function installCallbacks(
     }
     origSched?.(sheet, cmd, saveundo, isRemote);
   };
+  // An edited EMAILONEDIT trigger cell would only queue a `sendemail` that is
+  // dropped above; with no `cmdend` for it the editor would remain `busy`.
+  SocialCalc.EditedTriggerCell = () => {};
 
   // 5. MoveECell override — broadcast cursor moves + track peer highlights.
   SocialCalc.MoveECell = (editor, targetCell) => {

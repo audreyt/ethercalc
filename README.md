@@ -125,23 +125,25 @@ against a healthy container. If you hit it, run the app directly
 ## CLI
 
 For non-Docker runs (local dev, systemd, etc.) use the `bin/ethercalc`
-wrapper. It accepts the legacy flag surface and forwards to
-`wrangler dev` + Miniflare/`--var` bindings:
+wrapper. It accepts the legacy flag surface and launches standalone
+`workerd` directly (the same hardened runtime as Docker/Helm/Sandstorm,
+without `wrangler dev`'s inspector, Local Explorer, or Miniflare control
+server):
 
     bin/ethercalc [--key SECRET] [--cors] [--port N] [--host ADDR] \
                   [--expire SEC] [--basepath PREFIX] \
                   [--persist-to DIR]
 
 Run `bin/ethercalc --help` for the full flag table. `--keyfile` /
-`--certfile` are accepted for backward compatibility but currently
-print a warning — `wrangler dev` does not expose TLS. Terminate TLS at
-a reverse proxy (nginx/caddy/traefik).
+`--certfile` are accepted for backward compatibility and print a warning
+— terminate TLS at a reverse proxy (nginx/caddy/traefik).
 
-The `ETHERCALC_*` environment variables from the table above work here
-too (exported before `bin/ethercalc`). Note that the CLI forwards them
-to `wrangler dev` as `--var` arguments, which are visible in the local
-process list — on shared machines, prefer a loopback bind or put
-secrets in `packages/worker/.dev.vars` instead of the environment.
+The `ETHERCALC_*` environment variables from the table above (including
+`ETHERCALC_HOST`, `ETHERCALC_PORT`, `ETHERCALC_DATA_DIR`, `ETHERCALC_KEY`,
+and passkey settings) are honoured directly via `workerd` environment
+bindings rather than command-line `--var` arguments, so secrets are not
+exposed in the process list. For Cloudflare Worker development with hot
+reload and local D1, use `vp run @ethercalc/worker#dev` on loopback.
 
 ## Deploy to Cloudflare
 

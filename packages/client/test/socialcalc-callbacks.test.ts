@@ -233,6 +233,17 @@ describe('installCallbacks', () => {
     expect(broadcasts).toHaveLength(2);
   });
 
+  it('does not queue EMAILONEDIT actions when their trigger cell is edited', () => {
+    const sc = makeSocialCalc();
+    let queued = 0;
+    sc.EditedTriggerCell = () => {
+      queued++;
+    };
+    installCallbacks(sc, { broadcast: () => {} });
+    sc.EditedTriggerCell({ C1: 'C1' }, 'B2', makeEditor(), makeSheet());
+    expect(queued).toBe(0);
+  });
+
   it('ScheduleSheetCommands rewrites multi-sheet $Title refs', () => {
     const sc = makeSocialCalc();
     const calls: Array<[string, Record<string, unknown>]> = [];

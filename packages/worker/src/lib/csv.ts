@@ -16,6 +16,7 @@
  *   both workerd and Node 20+.
  */
 import { csvToSave } from '@ethercalc/socialcalc-headless';
+import { dropSheetReferences } from './xlsx-import.ts';
 
 /**
  * Convert a CSV string to a SocialCalc save string.
@@ -27,8 +28,11 @@ import { csvToSave } from '@ethercalc/socialcalc-headless';
  * CR-separated records are counted as many narrow rows but parsed as a
  * single wide one.
  */
-export function csvToSocialCalc(csv: string): string {
-  return csvToSave(csv.replace(/\r\n?/g, '\n'));
+export function csvToSocialCalc(csv: string, isPrivate = false): string {
+  return csvToSave(
+    csv.replace(/\r\n?/g, '\n'),
+    isPrivate ? (save) => dropSheetReferences(save) : undefined,
+  );
 }
 
 /**

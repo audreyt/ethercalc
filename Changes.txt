@@ -13,6 +13,53 @@ EtherCalc bundles SocialCalc from the audreyt/socialcalc fork; see
 Unreleased
 ==============================================================================
 
+Security
+- CLI (`bin/ethercalc`) now launches standalone `workerd` directly instead of
+  `wrangler dev` / Miniflare, removing the V8 inspector proxy, Local Explorer
+  D1 SQL routes, unauthenticated Miniflare control port, and WebSocket
+  permessage-deflate negotiation from the CLI launch path (ANT-2026-H36YT1WT,
+  ANT-2026-3ZZ63ODR, ANT-2026-XGKSMVP1). Operators who previously ran
+  `bin/ethercalc` on a reachable address should rotate `ETHERCALC_KEY`,
+  `ETHERCALC_MIGRATE_TOKEN`, and AuthDO's session-signing secret.
+- CLI (`packages/cli`) now honours inherited `ETHERCALC_HOST`, `ETHERCALC_PORT`,
+  and `ETHERCALC_DATA_DIR` with flag > env > default precedence (proved in
+  `packages/cli/b2r/kernel.bend`) and rejects malformed host/port values
+  instead of widening to `0.0.0.0`.
+- Protected rooms (private rooms, workbook children with `meta:parent`, and
+  ACL-bearing rooms) never call `storage.deleteAll()` during `DELETE`,
+  `stopHuddle`, or `ETHERCALC_EXPIRE` TTL expiry (proved in
+  `packages/worker/b2r/kernel.bend`). Non-tombstone keys are deleted in bounded
+  pages while tombstone keys remain durably stored throughout, and
+  `meta:updated_at` is stamped only after cleanup finishes so an interrupted
+  expiry retries safely without declassifying surviving sheets
+  (ANT-2026-VPNE3KL1).
+- CSV exports strip U+0000 in bounded slices ahead of formula-injection and
+  `sep=` guards (ANT-2026-DD34Z9KZ).
+- HTML exports confine each cell's raw markup inside its own `<td>` within a
+  shared per-export tag budget before `HTMLRewriter` runs (ANT-2026-8PV6OSLK).
+- Image-destination requests (`Sec-Fetch-Dest: image`) are answered solely
+  from static image assets (proved in `packages/worker/b2r/kernel.bend`),
+  and computed cell `<img>` elements in the browser inline static artwork or
+  render as plain text rather than issuing network fetches (ANT-2026-5S7H8BK6).
+- Copying a public template into a private room (`POST /_from/:template/private`)
+  flattens `vtf` formulas and `vtc` constant expressions to their stored
+  values without recalculating and drops `name:`/`condfmt:`/`validation`
+  metadata, closing template-author recalc timing leaks (ANT-2026-YTCUADOW).
+- Cached sibling sheets' defined names now resolve lazily inside an isolated,
+  budget-scaled namespace with a frozen `NOW` clock (ANT-2026-K28RYR4J).
+- Workbook/text/SocialCalc import cross-sheet checks (`sheetReferences`,
+  `findCrossSheetRefs`, `dropSheetReferences`, `start-page.js`) require
+  standalone sheet operators, block `INDIRECT` on private uploads, and cover
+  all CSV/TSV/TXT/SocialCalc/JSON upload doors into private rooms and
+  workbooks (ANT-2026-AJ2K5UJH, ANT-2026-DIXHAZLD).
+- Untrusted saves open on the first visible cell with no saved selection or
+  scroll offset, `EMAILONEDIT` percent-encodes line breaks in `sendemail`
+  commands, `RAND()` and chart IDs draw from `crypto.getRandomValues`,
+  Swap Colors/comments/names escape `%` tokens and validate sort ranges, and
+  tab/CSV clipboard copy-paste quotes embedded tabs/CR/LF and neutralizes
+  formula-like text (ANT-2026-A59KQSOK, ANT-2026-G85KALMA, ANT-2026-N1C6FH53,
+  ANT-2026-STQ372QS, ANT-2026-IA245T1H).
+
 ==============================================================================
 0.20261227.0 — 2026-12-27
 ==============================================================================

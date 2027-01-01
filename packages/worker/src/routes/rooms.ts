@@ -37,6 +37,8 @@ import { doFetch } from '../lib/do-dispatch.ts';
 import { enrichLoadClipboard, isBannedWikiFormat, isLoadClipboard } from '../lib/loadclipboard.ts';
 import { isViewerRequest } from '../lib/live-rooms.ts';
 import { verifyMigrateToken } from '../lib/migrate-auth.ts';
+import { core as sheetCore } from '../lib/sheet-core.ts';
+import { flattenUntrustedTemplateLine } from '../lib/template-sanitize.ts';
 import { parsePitrRequest } from '../lib/pitr.ts';
 import { shouldDisableRoomIndex } from '../lib/room-index-access.ts';
 import { encodeRoom, encodeRoomPath, generateRoomId, isValidRoomName } from '../lib/room-name.ts';
@@ -90,19 +92,21 @@ async function authVerdict(res: Response): Promise<Response | null> {
  * wiping a public room is not anonymous. The RoomDO denies private
  * and parented rooms either way.
  */
-async function allowsHttpMutation(
+async function checkHttpMutation(
   c: Context<EtherCalcHonoEnv>,
   room: string,
   principal: SessionPrincipal | null,
   destructive = false,
-): Promise<boolean> {
-  if (!isValidRoomName(room)) return false;
+): Promise<{ allowed: boolean; confirmedPrivate: boolean }> {
+  if (!isValidRoomName(room)) return { allowed: false, confirmedPrivate: false };
   const supplied = c.req.query('auth') ?? '';
-  if (supplied === '0') return false;
+  if (supplied === '0') return { allowed: false, confirmedPrivate: false };
   const key = c.env.ETHERCALC_KEY;
-  if (key && await verifyAuth(key, encodeRoom(room), supplied)) return true;
-  if (!destructive && !key) return true;
-  if (!principal) return false;
+  if (key && await verifyAuth(key, encodeRoom(room), supplied)) {
+    return { allowed: true, confirmedPrivate: false };
+  }
+  if (!destructive && !key) return { allowed: true, confirmedPrivate: false };
+  if (!principal) return { allowed: false, confirmedPrivate: false };
   const res = await doFetch(
     c.env,
     room,
@@ -112,12 +116,23 @@ async function allowsHttpMutation(
     false,
   );
   const access: unknown = res.ok ? await res.json().catch(() => null) : null;
-  return access !== null &&
+  const ok =
+    access !== null &&
     typeof access === 'object' &&
     'isPrivate' in access &&
     'canWrite' in access &&
     access.isPrivate === true &&
     access.canWrite === true;
+  return { allowed: ok, confirmedPrivate: ok };
+}
+
+async function allowsHttpMutation(
+  c: Context<EtherCalcHonoEnv>,
+  room: string,
+  principal: SessionPrincipal | null,
+  destructive = false,
+): Promise<boolean> {
+  return (await checkHttpMutation(c, room, principal, destructive)).allowed;
 }
 
 async function allowsWorkbookParentMutation(
@@ -140,6 +155,28 @@ async function allowsWorkbookParentMutation(
   const result: unknown = response.ok ? await response.json().catch(() => null) : null;
   return result !== null && typeof result === 'object' &&
     'kind' in result && result.kind === 'multi';
+}
+
+/**
+ * Whether an upload must be sanitized as for a private room. Only the
+ * RoomDO's explicit word that `room` is public turns this off; any other
+ * answer counts as private. Anonymous requests do not ask because RoomDO
+ * refuses anonymous writes to private rooms anyway.
+ */
+async function isPrivateUpload(
+  c: Context<EtherCalcHonoEnv>,
+  room: string,
+  principal: SessionPrincipal | null,
+): Promise<boolean> {
+  if (!principal) return false;
+  const res = await doFetch(c.env, room, '/_do/access', {}, principal, false);
+  const access: unknown = res.ok ? await res.json().catch(() => null) : null;
+  return (
+    access === null ||
+    typeof access !== 'object' ||
+    !('isPrivate' in access) ||
+    access.isPrivate !== false
+  );
 }
 
 async function redirectToPublicCopy(
@@ -186,30 +223,72 @@ async function readBodyBytes(request: Request): Promise<Uint8Array> {
  */
 function privateInitBody(
   snapshot: ReadableStream<Uint8Array> | null,
-  acl: { owner: string; readers: string[]; writers: string[] },
-): BodyInit {
-  if (snapshot === null) return JSON.stringify({ snapshot: '', acl });
-  const encoder = new TextEncoder();
+  acl: { readonly owner: string; readonly readers: readonly string[]; readonly writers: readonly string[] },
+  sanitizeUntrusted = false,
+): string | ReadableStream<Uint8Array> {
+  if (!snapshot) return JSON.stringify({ snapshot: '', acl });
   const decoder = new TextDecoder();
-  // A streaming decode never splits a character, so each piece can be
-  // escaped on its own.
+  const encoder = new TextEncoder();
   const escaped = (text: string): string => JSON.stringify(text).slice(1, -1);
+  if (!sanitizeUntrusted) {
+    return snapshot.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"snapshot":"'));
+        },
+        transform(chunk, controller) {
+          controller.enqueue(
+            encoder.encode(escaped(decoder.decode(chunk, { stream: true }))),
+          );
+        },
+        flush(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `${escaped(decoder.decode())}","acl":${JSON.stringify(acl)}}`,
+            ),
+          );
+        },
+      }),
+    );
+  }
+  let pending = '';
+  let emittedAny = false;
+  const emitLine = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    line: string,
+  ): void => {
+    const clean = flattenUntrustedTemplateLine(line);
+    if (clean === null) return;
+    const prefix = emittedAny ? '\\n' : '';
+    emittedAny = true;
+    controller.enqueue(encoder.encode(`${prefix}${escaped(clean)}`));
+  };
   return snapshot.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       start(controller) {
         controller.enqueue(encoder.encode('{"snapshot":"'));
       },
       transform(chunk, controller) {
-        controller.enqueue(
-          encoder.encode(escaped(decoder.decode(chunk, { stream: true }))),
-        );
+        pending += decoder.decode(chunk, { stream: true });
+        let nl = pending.indexOf('\n');
+        while (nl !== -1) {
+          emitLine(controller, pending.slice(0, nl));
+          pending = pending.slice(nl + 1);
+          nl = pending.indexOf('\n');
+        }
       },
       flush(controller) {
-        controller.enqueue(
-          encoder.encode(
-            `${escaped(decoder.decode())}","acl":${JSON.stringify(acl)}}`,
-          ),
-        );
+        pending += decoder.decode();
+        let nl = pending.indexOf('\n');
+        while (nl !== -1) {
+          emitLine(controller, pending.slice(0, nl));
+          pending = pending.slice(nl + 1);
+          nl = pending.indexOf('\n');
+        }
+        if (pending.length > 0 || emittedAny) {
+          emitLine(controller, pending);
+        }
+        controller.enqueue(encoder.encode(`","acl":${JSON.stringify(acl)}}`));
       },
     }),
   );
@@ -351,6 +430,8 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     // A missing template still yields a private room, matching the
     // blank-room fallback of the public copy route above.
     const snapshot = snapshotRes.status === 404 ? null : snapshotRes.body;
+    const sourceIsPrivate = snapshotRes.headers.get('X-EC-Source-Private') === '1';
+    const sanitizeUntrusted = sheetCore.privateCopySanitizeMode(sourceIsPrivate, true);
     const newRoom = generateRoomId();
     const initRes = await doFetch(
       c.env,
@@ -358,11 +439,15 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       '/_do/init-private',
       {
         method: 'POST',
-        body: privateInitBody(snapshot, {
-          owner: principal.uid,
-          readers: [],
-          writers: [],
-        }),
+        body: privateInitBody(
+          snapshot,
+          {
+            owner: principal.uid,
+            readers: [],
+            writers: [],
+          },
+          sanitizeUntrusted,
+        ),
         headers: { 'Content-Type': 'application/json' },
       },
       principal,
@@ -418,12 +503,17 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     const userRoom = requestedRoom(ct, bytes);
     const room = userRoom ?? generateRoomId();
     const principal = await getSessionPrincipal(c);
-    if (userRoom && !(await allowsHttpMutation(c, room, principal))) {
-      return sizedResponse('Forbidden', 403, TEXT_CT);
+    let confirmedPrivate = false;
+    if (userRoom) {
+      const mutation = await checkHttpMutation(c, room, principal);
+      if (!mutation.allowed) return sizedResponse('Forbidden', 403, TEXT_CT);
+      confirmedPrivate = mutation.confirmedPrivate;
     }
+    const isPrivate =
+      userRoom !== undefined && (confirmedPrivate || (await isPrivateUpload(c, room, principal)));
     let decoded: ReturnType<typeof classifyRequestBody>;
     try {
-      decoded = classifyRequestBody(ct, bytes);
+      decoded = classifyRequestBody(ct, bytes, isPrivate, room);
     } catch (err) {
       if (err instanceof ImportArchiveTooLargeError || err instanceof ImportDimensionsTooLargeError) {
         return sizedResponse(err.message, 413, TEXT_CT);
@@ -478,14 +568,16 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
   app.put('/_/:room', async (c) => {
     const room = c.req.param('room') ?? '';
     const principal = await getSessionPrincipal(c);
-    if (!(await allowsHttpMutation(c, room, principal))) {
+    const mutation = await checkHttpMutation(c, room, principal);
+    if (!mutation.allowed) {
       return sizedResponse('Forbidden', 403, TEXT_CT);
     }
     const bytes = await readBodyBytes(c.req.raw);
     const ct = c.req.header('content-type') ?? '';
+    const isPrivate = mutation.confirmedPrivate || (await isPrivateUpload(c, room, principal));
     let decoded: ReturnType<typeof classifyRequestBody>;
     try {
-      decoded = classifyRequestBody(ct, bytes);
+      decoded = classifyRequestBody(ct, bytes, isPrivate, room);
     } catch (err) {
       if (err instanceof ImportArchiveTooLargeError || err instanceof ImportDimensionsTooLargeError) {
         return sizedResponse(err.message, 413, TEXT_CT);
@@ -1003,10 +1095,15 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     let command: string | readonly string[];
 
     if (classified.kind === 'csv-deferred') {
+      const isPrivate = await isPrivateUpload(c, room, principal);
       let csvCommand: string | null;
       try {
         enforceTextImportLimits(bytes, 'csv');
-        csvCommand = csvToLoadClipboardCommand(new TextDecoder('utf-8').decode(bytes));
+        csvCommand = csvToLoadClipboardCommand(
+          new TextDecoder('utf-8').decode(bytes),
+          undefined,
+          isPrivate,
+        );
       } catch (err) {
         if (err instanceof ImportDimensionsTooLargeError && err.columns > MAX_SOCIALCALC_COL) {
           return sizedResponse(new ImportColumnOutOfRangeError('AAA1', err.columns).message, 400, TEXT_CT);

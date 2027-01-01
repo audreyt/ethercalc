@@ -331,8 +331,12 @@ function rangeIsAllowed(formula: FormulaApi, rangeValue: unknown): boolean {
  * Install once on a newly-created SocialCalc namespace: the isolate-local
  * one of the headless engine, and the page's, which evaluates the same room
  * data in every visitor's tab.
+ *
+ * Given a `lifetimeMultiplier`, the namespace never gets a fresh budget per
+ * recalculation: everything it evaluates, for as long as it exists, is
+ * charged to a single budget scaled by that factor.
  */
-export function installFormulaLimits(rawHost: unknown): void {
+export function installFormulaLimits(rawHost: unknown, lifetimeMultiplier?: number): void {
   if (rawHost === null || typeof rawHost !== 'object') return;
   const host = rawHost as SocialCalcFormulaHost;
   const formula = host.Formula;
@@ -434,7 +438,8 @@ export function installFormulaLimits(rawHost: unknown): void {
     formula.SheetCache.waitingForLoading = null;
   };
 
-  let budgetIsShared = false;
+  let budgetIsShared = lifetimeMultiplier !== undefined;
+  if (budgetIsShared) startBudgets(lifetimeMultiplier);
   const withRecalcBudget = <T>(
     shared: boolean,
     sheet: IoSheet | null,

@@ -8,6 +8,7 @@ import {
   countWorksheetCells,
   countWorksheetMergedCells,
   countWorksheetText,
+  dropSheetReferences,
   enforceImportArchiveLimit,
   enforceActualImportArchiveLimit,
   enforceSocialCalcColumnLimit,
@@ -406,7 +407,7 @@ export interface AppendImportPlan {
   readonly referenceNames: readonly string[];
   /** Preferred display titles before live TOC uniqueness is applied. */
   readonly preferredTitles: readonly string[];
-  materializeSaves(room: string, firstIndex: number): readonly string[];
+  materializeSaves(room: string, firstIndex: number, isPrivate?: boolean): readonly string[];
 }
 
 export function prepareAppendImportPlan(
@@ -429,14 +430,15 @@ export function prepareAppendImportPlan(
       count: 1,
       referenceNames,
       preferredTitles: [preferred],
-      materializeSaves(room: string, firstIndex: number): readonly string[] {
+      materializeSaves(room: string, firstIndex: number, isPrivate = false): readonly string[] {
         if (fmt === 'socialcalc') {
           const body = new TextDecoder('utf-8').decode(bytes);
-          return [rewriteSheetReferences(body, referenceNames, room, firstIndex, 0, textLimit)];
+          const save = rewriteSheetReferences(body, referenceNames, room, firstIndex, 0, textLimit);
+          return [isPrivate ? dropSheetReferences(save, `${room}.${firstIndex}`) : save];
         }
         const text = new TextDecoder('utf-8').decode(bytes);
         const csvText = fmt === 'tsv' ? text.replace(/\t/g, ',') : text;
-        return [csvToSocialCalc(csvText)];
+        return [csvToSocialCalc(csvText, isPrivate)];
       },
     };
   }

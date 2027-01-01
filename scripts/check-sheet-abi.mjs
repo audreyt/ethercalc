@@ -15,14 +15,18 @@ const abi = new Map([
   ['fits', 'f64,f64,f64->i32'],
   ['grid_fits', 'i32,i32,f64,f64,f64->i32'],
   ['high_water', 'i32,i32->f64'],
+  ['image_request_action', 'i32,i32,i32->f64'],
   ['letters', 'i32->f64'],
   ['paste_charge', 'i32,i32,i32->f64'],
   ['paste_end', 'i32,i32->f64'],
+  ['private_copy_sanitize_mode', 'i32,i32->f64'],
   ['quoted_after', 'i32,i32->f64'],
   ['rectangle', 'i32,i32,i32,i32->f64'],
   ['repeated', 'i32,i32,i32->f64'],
+  ['room_wipe_mode', 'i32,i32,i32->f64'],
   ['span', 'i32,i32->f64'],
   ['tiled', 'i32,i32,i32,i32->f64'],
+  ['wipe_deletes_key', 'i32,i32->f64'],
   ['workbook_refusal', 'f64,f64,f64,f64,f64,f64,f64->i32'],
 ]);
 

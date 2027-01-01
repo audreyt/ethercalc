@@ -46,6 +46,7 @@ jobs:
       - name: Require core read-back, uncached proofs and three backends
         run: |
           vp run b2r:verify
+          vp run b2r:cli
           vp run b2r:sequences
       - name: Check Mathlib visit counts and the SocialCalc grid bridge
         # Fetch the commit once via Git. The raw file CDN can return 503

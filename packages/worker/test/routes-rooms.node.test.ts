@@ -1515,6 +1515,58 @@ describe('private create/copy routes (P7)', () => {
     );
   });
 
+  it('POST /_from/:template/private flattens formulas/constants from public templates but preserves private templates (ANT-2026-YTCUADOW)', async () => {
+    const templateSave = [
+      'socialcalc:version:1.5',
+      'cell:A1:t:Salary',
+      'cell:Z1:vtf:n:0:LEN(PROPER(REPT("a ",B1)))',
+      'cell:Z2:vtc:n:5:2+3',
+      'name:ORACLE::=REPT("a",B1)',
+      'condfmt:A1:gt:0:1',
+    ].join('\n');
+
+    // Public template -> formulas/constants flattened, names/condfmt dropped
+    const pub = makeFakeRoomNamespace((call) =>
+      call.method === 'GET'
+        ? new Response(templateSave, { headers: { 'X-EC-Source-Private': '0' } })
+        : new Response('', { status: 201 }),
+    );
+    const pubRes = await buildApp().fetch(
+      new Request('https://t.test/_from/pub-tpl/private', {
+        method: 'POST',
+        headers: { Cookie: AUTH_COOKIE },
+        redirect: 'manual',
+      }),
+      withAuth(pub.env) as never,
+    );
+    expect(pubRes.status).toBe(302);
+    expect(JSON.parse(pub.calls[1]!.bodyText!).snapshot).toBe(
+      [
+        'socialcalc:version:1.5',
+        'cell:A1:t:Salary',
+        'cell:Z1:vt:n:0',
+        'cell:Z2:vt:n:5',
+      ].join('\n'),
+    );
+
+    // Private template -> trusted formulas preserved verbatim
+    const priv = makeFakeRoomNamespace((call) =>
+      call.method === 'GET'
+        ? new Response(templateSave, { headers: { 'X-EC-Source-Private': '1' } })
+        : new Response('', { status: 201 }),
+    );
+    const privRes = await buildApp().fetch(
+      new Request('https://t.test/_from/priv-tpl/private', {
+        method: 'POST',
+        headers: { Cookie: AUTH_COOKIE },
+        redirect: 'manual',
+      }),
+      withAuth(priv.env) as never,
+    );
+    expect(privRes.status).toBe(302);
+    expect(JSON.parse(priv.calls[1]!.bodyText!).snapshot).toBe(templateSave);
+  });
+
   it('POST /_from/:template/private honours BASEPATH in the redirect', async () => {
     const { env } = makeFakeRoomNamespace((call) =>
       call.method === 'GET'

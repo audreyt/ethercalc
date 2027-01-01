@@ -89,4 +89,32 @@ describe('sheet scalar boundary', () => {
     vi.spyOn(raw, 'column').mockReturnValue(26);
     expect(() => core.column(1, 65)).toThrow(RangeError);
   });
+
+  it('enforces roomWipeMode and wipeDeletesKey bounds and rejects malformed kernel tags', () => {
+    expect(core.roomWipeMode(0, false, false)).toBe(0);
+    expect(core.roomWipeMode(1, false, false)).toBe(0);
+    expect(core.roomWipeMode(2, false, false)).toBe(1);
+    expect(core.roomWipeMode(3, false, false)).toBe(1);
+    expect(core.roomWipeMode(0, true, false)).toBe(1);
+    expect(core.roomWipeMode(0, false, true)).toBe(1);
+    expect(core.wipeDeletesKey(0, 0)).toBe(true);
+    expect(core.wipeDeletesKey(0, 1)).toBe(true);
+    expect(core.wipeDeletesKey(1, 0)).toBe(true);
+    expect(core.wipeDeletesKey(1, 1)).toBe(false);
+    expect(core.wipeDeletesKey(1, 2)).toBe(false);
+    vi.spyOn(raw, 'room_wipe_mode').mockReturnValue(2);
+    expect(() => core.roomWipeMode(2, false, false)).toThrow(RangeError);
+    vi.spyOn(raw, 'wipe_deletes_key').mockReturnValue(2);
+    expect(() => core.wipeDeletesKey(1, 1)).toThrow(RangeError);
+  });
+
+  it('decides image-destination admission and private-copy sanitization through Wasm', () => {
+    expect(core.imageRequestAction(false, false, false)).toBe(0);
+    expect(core.imageRequestAction(true, true, true)).toBe(1);
+    expect(core.imageRequestAction(true, false, true)).toBe(2);
+    expect(core.imageRequestAction(true, true, false)).toBe(2);
+    expect(core.privateCopySanitizeMode(false, true)).toBe(true);
+    expect(core.privateCopySanitizeMode(true, true)).toBe(false);
+    expect(core.privateCopySanitizeMode(false, false)).toBe(false);
+  });
 });

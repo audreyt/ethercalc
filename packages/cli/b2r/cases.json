@@ -1,0 +1,20 @@
+[
+  {"fn": "choose", "args": [true, 1, 0], "expected": 1},
+  {"fn": "choose", "args": [false, 1, 0], "expected": 0},
+  {"fn": "bindSource", "args": [0, 0], "expected": 0},
+  {"fn": "bindSource", "args": [0, 1], "expected": 1},
+  {"fn": "bindSource", "args": [1, 0], "expected": 2},
+  {"fn": "bindSource", "args": [1, 1], "expected": 2},
+  {"fn": "portValid", "args": [0], "expected": 1},
+  {"fn": "portValid", "args": [8000], "expected": 1},
+  {"fn": "portValid", "args": [65535], "expected": 1},
+  {"fn": "portValid", "args": [65536], "expected": 0},
+  {"fn": "shouldWarnKeyless", "args": [0, 0], "expected": 1},
+  {"fn": "shouldWarnKeyless", "args": [1, 0], "expected": 0},
+  {"fn": "shouldWarnKeyless", "args": [0, 1], "expected": 0},
+  {"fn": "shouldWarnKeyless", "args": [1, 1], "expected": 0},
+  {"fn": "roomIndexDefault", "args": [0, 0], "expected": 1},
+  {"fn": "roomIndexDefault", "args": [1, 0], "expected": 0},
+  {"fn": "roomIndexDefault", "args": [0, 1], "expected": 0},
+  {"fn": "roomIndexDefault", "args": [1, 1], "expected": 0}
+]

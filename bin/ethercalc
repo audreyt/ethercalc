@@ -1,41 +1,50 @@
 #!/usr/bin/env bun
+// not Bend: OS process launcher for native standalone workerd; bind, port, warning, and room-index policy lives in packages/cli/b2r/kernel.bend.
 /**
  * Legacy-compatible CLI shim (§13 Q6, AGENTS.md §8 Phase 11).
  *
- * Accepts the old EtherCalc flag surface (--key, --cors, --port, --host,
- * --expire, --basepath, --keyfile, --certfile) and translates them into
- * wrangler dev invocation + Miniflare env vars. All translation logic
- * lives in `packages/cli/` where it is 100% unit-tested; this shim is
- * the thin IO wrapper that connects it to real stdio and `spawnSync`.
- *
- * Why bun shebang: the workspace is bun-first (commit 042b731). Bun also
- * runs Node's CommonJS + ESM, so `bunx wrangler` works out of the box.
- * Fallback for pure-Node environments: `node bin/ethercalc` also works
- * because bun-specific syntax is avoided below.
+ * Accepts the legacy EtherCalc flag surface (--key, --cors, --port, --host,
+ * --expire, --basepath, --persist-to, --keyfile, --certfile) and launches
+ * standalone `workerd serve` directly — the same hardened runtime used by
+ * Docker, Helm, and Sandstorm. Launching `workerd` directly avoids `wrangler
+ * dev` / Miniflare's development entry worker (V8 inspector proxy, Local
+ * Explorer SQL routes, unauthenticated control server, and WebSocket
+ * compression negotiation).
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  accessSync,
+  constants as fsConstants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { main } from '../packages/cli/src/run.ts';
+import type { LaunchPlan } from '../packages/cli/src/map.ts';
 import { main as migrateMain } from '../packages/migrate/src/cli.ts';
 import { RespClient } from '../packages/migrate/src/resp-client.ts';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const workerCwd = path.resolve(here, '..', 'packages', 'worker');
+const here = path.dirname(realpathSync(fileURLToPath(import.meta.url)));
+const repoRoot = path.resolve(here, '..');
+const workerDir = path.join(repoRoot, 'packages', 'worker');
+const workerdDir = path.join(workerDir, 'workerd');
 
 const argv = process.argv.slice(2);
 
 // Subcommand dispatch. `ethercalc migrate <flags…>` forwards to the
-// RESP-source migrator in `packages/migrate`. All other argv forms fall
-// through to the wrangler-dev launcher (legacy flag surface).
+// RESP/file migrator in `packages/migrate`.
 if (argv[0] === 'migrate') {
   const code = await migrateMain(argv.slice(1), {
     connectRedis: (url) => RespClient.connect(url),
-    // `node:fs/promises` satisfies the narrow FsLike shape — used when
-    // `--source file://…` or `--source /abs/path` selects the on-disk
-    // dump source (e.g. Sandstorm grains, Docker self-host).
     fs,
     stdout: (s) => process.stdout.write(s),
     stderr: (s) => process.stderr.write(s),
@@ -43,53 +52,279 @@ if (argv[0] === 'migrate') {
   process.exit(code);
 }
 
-// Forward selected ETHERCALC_* env vars from the parent shell into
-// wrangler as `--var KEY:VALUE` flags. Wrangler only exposes env vars
-// to the worker as bindings when they come via `[vars]`, `.dev.vars`,
-// `wrangler secret put`, or `--var`. Sandstorm grains (and anyone
-// self-hosting in a read-only-/opt-style container) can't write
-// `.dev.vars` into the packaged worker dir, so this CLI flag path is
-// the Unix-y escape hatch. Only the narrow set that the Worker reads
-// gets whitelisted — we don't launder arbitrary env vars into Worker
-// bindings (CF would reject unknown ones anyway, but being explicit
-// is cheap).
-const WRANGLER_VAR_PASSTHROUGH: readonly string[] = [
-  'BASEPATH',
-  'DEVMODE',
-  'ETHERCALC_CORS',
-  'ETHERCALC_DEFAULT_ROOM',
-  'ETHERCALC_DISABLE_ROOM_INDEX',
-  'ETHERCALC_EXPIRE',
-  'ETHERCALC_KEY',
-  'ETHERCALC_RATELIMIT',
-  'ETHERCALC_ROOM_CREATE_LIMIT',
-  'ETHERCALC_SANDSTORM',
-  'ETHERCALC_MIGRATE_TOKEN',
-];
+function isExecutable(filePath: string): boolean {
+  try {
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-const code = main(argv, {
+/**
+ * Locate the native platform `workerd` binary (not the Node JS wrapper, which
+ * does not pass `--control-fd=3` and requires Node.js). Prefers the version
+ * pinned by `wrangler` in `bun.lock` so `compatibilityDate` always matches.
+ */
+function expectedWorkerdPlatformPkg(): { pkg: string; binName: string } | null {
+  const arch = process.arch === 'x64' ? '64' : process.arch;
+  if (process.platform === 'darwin' && (arch === 'arm64' || arch === '64')) {
+    return { pkg: `workerd-darwin-${arch}`, binName: 'workerd' };
+  }
+  if (process.platform === 'linux' && (arch === 'arm64' || arch === '64')) {
+    return { pkg: `workerd-linux-${arch}`, binName: 'workerd' };
+  }
+  if (process.platform === 'win32' && arch === '64') {
+    return { pkg: 'workerd-windows-64', binName: 'workerd.exe' };
+  }
+  return null;
+}
+
+function findWorkerdBinary(): string | null {
+  const target = expectedWorkerdPlatformPkg();
+  const binName = target?.binName ?? 'workerd';
+  const findPlatformUnder = (parentDir: string): string | null => {
+    const cfDir = path.join(parentDir, '@cloudflare');
+    if (!existsSync(cfDir)) return null;
+    if (target) {
+      const exact = path.join(cfDir, target.pkg, 'bin', target.binName);
+      return isExecutable(exact) ? exact : null;
+    }
+    return null;
+  };
+
+  // 1. Prefer the exact workerd that wrangler depends on (matches bun.lock).
+  const wranglerLink = path.join(repoRoot, 'node_modules', 'wrangler');
+  if (existsSync(wranglerLink)) {
+    try {
+      const wranglerDeps = path.dirname(realpathSync(wranglerLink));
+      const workerdPkg = path.join(wranglerDeps, 'workerd');
+      if (existsSync(workerdPkg)) {
+        const workerdDeps = path.dirname(realpathSync(workerdPkg));
+        const native = findPlatformUnder(workerdDeps);
+        if (native) return native;
+      }
+    } catch {
+      // Fall through to general scans below.
+    }
+  }
+
+  // 2. Direct @cloudflare/workerd-* under node_modules.
+  const direct = findPlatformUnder(path.join(repoRoot, 'node_modules'));
+  if (direct) return direct;
+
+  // 3. Bun store layout: node_modules/.bun/@cloudflare+<pkg>@<ver>/...
+  const bunStore = path.join(repoRoot, 'node_modules', '.bun');
+  if (target && existsSync(bunStore)) {
+    const prefix = `@cloudflare+${target.pkg}@`;
+    const candidates = readdirSync(bunStore)
+      .filter((name) => name.startsWith(prefix))
+      .sort()
+      .reverse();
+    for (const entry of candidates) {
+      const found = findPlatformUnder(path.join(bunStore, entry, 'node_modules'));
+      if (found) return found;
+    }
+  }
+
+  // 4. Fallback: workerd on PATH.
+  for (const dir of (process.env['PATH'] ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binName);
+    if (isExecutable(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Prepare a standalone `config.capnp` + `worker/{index.js,sheet.wasm}` tree.
+ * In packed installs with a prebuilt bundle, reuses it in place (zero writes).
+ * In git checkouts or installs without a prebuilt bundle, stages an offline
+ * `bun --no-install build` into a temporary directory cleaned up on exit.
+ */
+function prepareWorkerdConfig(): { configPath: string; stageDir: string | null } {
+  const prebuiltJs = path.join(workerdDir, 'worker', 'index.js');
+  const prebuiltWasm = path.join(workerdDir, 'worker', 'sheet.wasm');
+  const isGitCheckout = existsSync(path.join(repoRoot, '.git'));
+  if (!isGitCheckout && existsSync(prebuiltJs) && existsSync(prebuiltWasm)) {
+    return { configPath: path.join(workerdDir, 'config.capnp'), stageDir: null };
+  }
+
+  const stageDir = mkdtempSync(path.join(os.tmpdir(), 'ethercalc-workerd-'));
+  const bundleDir = path.join(stageDir, 'worker');
+  mkdirSync(bundleDir, { recursive: true });
+
+  const buildEnv = { ...process.env };
+  // Never inherit external JS preloads (e.g. test shims) into the bundler call.
+  delete buildEnv['BUN_OPTIONS'];
+  const bunBin = process.versions['bun'] ? process.execPath : 'bun';
+  const buildResult = spawnSync(
+    bunBin,
+    [
+      '--no-install',
+      'build',
+      path.join(workerDir, 'src', 'index.ts'),
+      '--target=browser',
+      '--format=esm',
+      '--conditions=workerd',
+      '--external=node:*',
+      '--external=cloudflare:*',
+      '--external=*.wasm',
+      `--outfile=${path.join(bundleDir, 'index.js')}`,
+    ],
+    { cwd: repoRoot, env: buildEnv, encoding: 'utf8' },
+  );
+  if (buildResult.error || buildResult.status !== 0) {
+    rmSync(stageDir, { recursive: true, force: true });
+    const detail = buildResult.error?.message ?? buildResult.stderr?.trim() ?? 'unknown error';
+    throw new Error(`failed to bundle worker for standalone workerd: ${detail}`);
+  }
+
+  copyFileSync(
+    path.join(workerDir, 'b2r', 'sheet.wasm'),
+    path.join(bundleDir, 'sheet.wasm'),
+  );
+  const configPath = path.join(stageDir, 'config.capnp');
+  copyFileSync(path.join(workerdDir, 'config.capnp'), configPath);
+  return { configPath, stageDir };
+}
+
+async function launchWorkerd(plan: LaunchPlan): Promise<number> {
+  const workerdBin = findWorkerdBinary();
+  if (!workerdBin) {
+    process.stderr.write(
+      'ethercalc: no native workerd binary found under node_modules or PATH.\n',
+    );
+    return 127;
+  }
+
+  let prepared: { configPath: string; stageDir: string | null };
+  try {
+    prepared = prepareWorkerdConfig();
+  } catch (err) {
+    process.stderr.write(
+      `ethercalc: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+    return 1;
+  }
+
+  const cleanupDirs: string[] = [];
+  if (prepared.stageDir) cleanupDirs.push(prepared.stageDir);
+  const cleanup = () => {
+    for (const dir of cleanupDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  try {
+    const doDir = path.resolve(plan.persistTo ?? '.ethercalc-data');
+    if (doDir === path.parse(doDir).root) {
+      process.stderr.write(
+        'ethercalc: ERROR — persistence directory must not be filesystem root.\n',
+      );
+      return 64;
+    }
+    mkdirSync(doDir, { recursive: true });
+    if (existsSync(path.join(doDir, 'v3', 'do'))) {
+      process.stderr.write(
+        'ethercalc: notice — found legacy wrangler state under v3/do/; standalone workerd stores rooms under ethercalc-roomdo-v1/. See README.md for migration.\n',
+      );
+    }
+
+    let assetsDir = path.join(repoRoot, 'assets');
+    if (!existsSync(assetsDir)) {
+      const emptyAssets = mkdtempSync(path.join(os.tmpdir(), 'ethercalc-assets-'));
+      cleanupDirs.push(emptyAssets);
+      assetsDir = emptyAssets;
+      process.stderr.write(
+        'ethercalc: notice — curated assets/ directory not found; run `vp run build:assets` for static UI files.\n',
+      );
+    }
+
+    const childEnv: Record<string, string | undefined> = { ...process.env, ...plan.env };
+    // config.capnp reads BASEPATH from ETHERCALC_BASEPATH; preserve legacy BASEPATH exports too.
+    if (childEnv['BASEPATH'] && !childEnv['ETHERCALC_BASEPATH']) {
+      childEnv['ETHERCALC_BASEPATH'] = childEnv['BASEPATH'];
+    }
+
+    const child = spawn(
+      workerdBin,
+      [
+        'serve',
+        prepared.configPath,
+        '--socket-addr',
+        plan.socketAddr,
+        `-ddo=${doDir}`,
+        `-dassets=${assetsDir}`,
+        '--control-fd=3',
+      ],
+      {
+        env: childEnv,
+        stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
+      },
+    );
+
+    const displayHost = plan.host.includes(':') ? `[${plan.host}]` : plan.host;
+    let controlBuf = '';
+    const controlStream = child.stdio[3];
+    if (controlStream && 'on' in controlStream) {
+      controlStream.on('data', (chunk: Buffer | string) => {
+        controlBuf += String(chunk);
+        let nl: number;
+        while ((nl = controlBuf.indexOf('\n')) >= 0) {
+          const line = controlBuf.slice(0, nl).trim();
+          controlBuf = controlBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line) as { event?: string; port?: number };
+            if (msg.event === 'listen' && typeof msg.port === 'number') {
+              process.stdout.write(`Ready on http://${displayHost}:${msg.port}\n`);
+            }
+          } catch {
+            // Ignore non-JSON control lines.
+          }
+        }
+      });
+    }
+
+    let stopping = false;
+    const forwardSignal = (sig: NodeJS.Signals) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill(stopping ? 'SIGKILL' : sig);
+        stopping = true;
+      }
+    };
+    const onSigint = () => forwardSignal('SIGINT');
+    const onSigterm = () => forwardSignal('SIGTERM');
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+
+    return await new Promise<number>((resolve) => {
+      child.on('error', (err) => {
+        process.off('SIGINT', onSigint);
+        process.off('SIGTERM', onSigterm);
+        process.stderr.write(`ethercalc: failed to launch workerd: ${err.message}\n`);
+        resolve(127);
+      });
+      child.on('close', (code, signal) => {
+        process.off('SIGINT', onSigint);
+        process.off('SIGTERM', onSigterm);
+        if (signal) {
+          resolve(128 + (os.constants.signals[signal] ?? 15));
+          return;
+        }
+        resolve(code ?? 0);
+      });
+    });
+  } finally {
+    cleanup();
+  }
+}
+
+const code = await main(argv, {
   stdout: (s) => process.stdout.write(s),
   stderr: (s) => process.stderr.write(s),
   env: process.env,
-  exec: (cmd, args, extraEnv) => {
-    const extraArgs: string[] = [];
-    const mergedEnv = { ...process.env, ...extraEnv };
-    for (const key of WRANGLER_VAR_PASSTHROUGH) {
-      const value = mergedEnv[key];
-      if (value !== undefined && value !== '') {
-        extraArgs.push('--var', `${key}:${value}`);
-      }
-    }
-    const result = spawnSync(cmd, [...args, ...extraArgs], {
-      cwd: workerCwd,
-      env: mergedEnv,
-      stdio: 'inherit',
-    });
-    if (result.error) {
-      process.stderr.write(`ethercalc: failed to launch ${cmd}: ${result.error.message}\n`);
-      return 127;
-    }
-    return result.status ?? 0;
-  },
+  launch: launchWorkerd,
 });
 process.exit(code);

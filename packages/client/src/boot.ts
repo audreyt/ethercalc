@@ -12,7 +12,7 @@ import DOMPurify from 'dompurify';
 import { installFormulaLimits } from '../../socialcalc-headless/src/formula-limits.ts';
 import { runMain, type MainHost } from './main.ts';
 import { installGraph } from './graph.ts';
-import { installSecurityPolicy } from './sanitize-html.ts';
+import { installComputedImagePolicy, installSecurityPolicy } from './sanitize-html.ts';
 import { signIn, whoami, type PasskeyLogicHost } from './passkey/logic.ts';
 import {
   createSessionGuard,
@@ -489,6 +489,17 @@ function installSessionGuard(adapter: WsAdapter): SessionGuard {
   return guard;
 }
 
+/** Every icon under `/images/` and `/static/`, bundled as a `data:` URL. */
+const ARTWORK = new Map(
+  Object.entries(
+    import.meta.glob<string>(['../../../images/*.{gif,png}', '../../../static/*.png'], {
+      eager: true,
+      query: '?inline',
+      import: 'default',
+    }),
+  ).map(([file, url]) => [file.slice('../../../'.length), url]),
+);
+
 async function autoBoot(): Promise<void> {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   const w = window as unknown as BootHost;
@@ -499,6 +510,7 @@ async function autoBoot(): Promise<void> {
   // model and wire DOMPurify as the sanitiser callback before any sheet data
   // is parsed (see packages/client/src/sanitize-html.ts).
   installSecurityPolicy(w.SocialCalc, DOMPurify);
+  installComputedImagePolicy(w.SocialCalc, DOMPurify, ARTWORK);
   // Formulas are room data too, and this page evaluates them with the same
   // SocialCalc as the RoomDO: give it the same bounds before the first
   // recalculation, or one formula the server shrugs off (`SUBSTITUTE("x","","")`,

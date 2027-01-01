@@ -14,17 +14,27 @@ function integer(n: number, min: number, max: number): number {
   return n;
 }
 
-const axis = (n: number): number => integer(n, 0, MAX_SOCIALCALC_ROW);
-const column = (n: number): number => integer(n, 0, MAX_SOCIALCALC_COL);
-const ascii = (n: number): number => integer(n, 65, 90);
+function axis(n: number): number {
+  return integer(n, 0, MAX_SOCIALCALC_ROW);
+}
+function column(n: number): number {
+  return integer(n, 0, MAX_SOCIALCALC_COL);
+}
+function ascii(n: number): number {
+  return integer(n, 65, 90);
+}
 // Any amount past the cap is refused alike. Stop there, so that a legacy
 // sheet's area, which can exceed 2^53, never narrows into an affordable one.
 function saturated(n: number, cap: number): number {
   const refused = integer(cap, 0, 0xffff_fffe) + 1;
   return integer(Math.min(n, refused), 0, refused);
 }
-const count = (n: number): number => integer(n, 0, 0xffff_ffff);
-const textEvent = (n: number): number => integer(n, 0, 5);
+function count(n: number): number {
+  return integer(n, 0, 0xffff_ffff);
+}
+function textEvent(n: number): number {
+  return integer(n, 0, 5);
+}
 
 /** The next count carries over or restarts from zero, then may grow by one. */
 export interface CountStep {
@@ -177,5 +187,56 @@ export const core = {
   finalRow(bytes: Uint8Array, quoted: boolean): boolean {
     const event = wasm.final_row(count(bytes.length), Number(quoted), bytes.at(-1) ?? 0);
     return integer(event, 0, 1) === 1;
+  },
+
+  /**
+   * Whether wiping a room must preserve its tombstone (1) instead of calling
+   * `storage.deleteAll()` (0). Access kinds: 0 absent, 1 public, 2 private,
+   * 3 malformed/other. Only the literal `0` permits `deleteAll()`.
+   */
+  roomWipeMode(accessKind: number, hasAcl: boolean, hasParent: boolean): 0 | 1 {
+    const mode = wasm.room_wipe_mode(
+      integer(accessKind, 0, 3),
+      Number(hasAcl),
+      Number(hasParent),
+    );
+    return integer(mode, 0, 1) as 0 | 1;
+  },
+
+  /**
+   * Whether a key of `keyKind` (0 data, 1 tombstone metadata, 2 `meta:updated_at`)
+   * should be deleted during a wipe with `wipeMode`. Only `1` permits deletion.
+   */
+  wipeDeletesKey(wipeMode: 0 | 1, keyKind: number): boolean {
+    const decision = wasm.wipe_deletes_key(
+      integer(wipeMode, 0, 1),
+      integer(keyKind, 0, 2),
+    );
+    return integer(decision, 0, 1) === 1;
+  },
+
+  /**
+   * Image-destination request gate (ANT-2026-5S7H8BK6):
+   * 0 pass-through, 1 serve static image asset, 2 deny (403 Forbidden).
+   */
+  imageRequestAction(isImageDest: boolean, assetOk: boolean, isImageMime: boolean): 0 | 1 | 2 {
+    const action = wasm.image_request_action(
+      Number(isImageDest),
+      Number(assetOk),
+      Number(isImageMime),
+    );
+    return integer(action, 0, 2) as 0 | 1 | 2;
+  },
+
+  /**
+   * Whether copying a template must flatten untrusted formulas and constants
+   * (public/unknown source copied to private target, ANT-2026-YTCUADOW).
+   */
+  privateCopySanitizeMode(sourceIsPrivate: boolean, targetIsPrivate: boolean): boolean {
+    const decision = wasm.private_copy_sanitize_mode(
+      Number(sourceIsPrivate),
+      Number(targetIsPrivate),
+    );
+    return integer(decision, 0, 1) === 1;
   },
 };

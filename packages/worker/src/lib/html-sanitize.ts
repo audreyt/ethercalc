@@ -1,3 +1,4 @@
+import { HtmlSizeError } from '@ethercalc/socialcalc-headless';
 import { decodeHTMLAttribute } from 'entities';
 
 /**
@@ -276,4 +277,109 @@ export function exceedsHtmlExportElementLimit(html: string): boolean {
     if (elements > MAX_HTML_EXPORT_ELEMENTS) return true;
   }
   return false;
+}
+
+/**
+ * Build the shared tag budget for one HTML export: every allowed element may
+ * bring both a start tag and an end tag.
+ */
+export function htmlExportTagBudget(
+  maxElements = MAX_HTML_EXPORT_ELEMENTS,
+): { tags: number } {
+  return { tags: 2 * maxElements };
+}
+
+/**
+ * Return a cell-confinement callback bound to one export's shared tag budget.
+ */
+export function createCellHtmlConfine(
+  budget: { tags: number } = htmlExportTagBudget(),
+): (cell: string) => string {
+  return (cell) => confineCellHtml(cell, budget);
+}
+
+/**
+ * Rewrite the markup of a single cell so that it cannot reach past the cell.
+ *
+ * To `HTMLRewriter` the export is one document: a `</td><td>` written by a
+ * cell looks like the sheet's own, and removing an element that a cell never
+ * closed removes the rows after it as well. So the element policy is applied
+ * here first, while the cell's markup is still a separate string:
+ *
+ *   - Only allowed elements that respect the attribute cap are emitted. The
+ *     tokenizer therefore never leaves its data state, and all that remains
+ *     for the rewriter is attributes. Comments are dropped, and so is a tag
+ *     that the cell leaves unfinished.
+ *   - Table tags are emitted only within a table opened by this cell, and
+ *     each such table gets its end tag. For every other allowed tag the
+ *     enclosing `td` is the limit of its scope.
+ *
+ * `budget` is shared by all cells of one export and pays for each `<` that
+ * is read. This pass runs before `exceedsHtmlExportElementLimit`, so it has
+ * to bound its own work.
+ */
+export function confineCellHtml(html: string, budget: { tags: number }): string {
+  // Members of `DANGEROUS_ELEMENTS` that are void: no contents, no end tag.
+  const voidDangerous: readonly string[] = ['base', 'embed', 'frame', 'link', 'meta'];
+  // Elements a browser puts into, or closes within, the nearest open `table`.
+  const tableParts: readonly string[] = [
+    'caption',
+    'col',
+    'colgroup',
+    'tbody',
+    'td',
+    'tfoot',
+    'th',
+    'thead',
+    'tr',
+  ];
+  // A tag as far as the end of its name, an entire (bogus) comment, or a bare `<`.
+  const markup = /<(?:(\/?)([a-z][^\t\n\f\r />]*)|!--(?:-?>|[^]*?(?:--!?>|$))|[!?/][^>]*>?|)/gi;
+  const attribute =
+    /[\t\n\f\r /]*[^\t\n\f\r />][^\t\n\f\r />=]*(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"?|'[^']*'?|[^\t\n\f\r >]*))?/y;
+  let out = '';
+  let pos = 0;
+  let tables = 0;
+  // False in places where a browser may read `<table>` as closing the open table.
+  let nestable = true;
+  for (let match; (match = markup.exec(html)) !== null; markup.lastIndex = pos) {
+    if (--budget.tags < 0) throw new HtmlSizeError();
+    out += html.slice(pos, match.index);
+    pos = markup.lastIndex;
+    if (match[2] === undefined) {
+      if (match[0] === '<') out += '&lt;';
+      continue;
+    }
+    const isEnd = match[1] === '/';
+    const tag = match[2].toLowerCase();
+    let attributes = 0;
+    for (attribute.lastIndex = pos; attribute.test(html); pos = attribute.lastIndex) attributes += 1;
+    // Up to the `>`, if the cell has one, only whitespace and `/` remain.
+    const close = html.indexOf('>', pos);
+    const selfClosing = close > pos && html[close - 1] === '/';
+    pos = close === -1 ? html.length : close + 1;
+    if (close === -1) break;
+
+    if (!ALLOWED_ELEMENTS.includes(tag)) {
+      if (isEnd || !DANGEROUS_ELEMENTS.includes(tag) || voidDangerous.includes(tag)) continue;
+      if (selfClosing && (tag === 'svg' || tag === 'math')) continue;
+      // Pass over the contents: to the element's end tag, failing that to the cell's end.
+      const endTag = new RegExp(`</${tag}[\\t\\n\\f\\r />]`, 'gi');
+      endTag.lastIndex = pos;
+      pos = endTag.exec(html)?.index ?? html.length;
+      continue;
+    }
+    if (!isEnd && attributes > MAX_ELEMENT_ATTRIBUTES) continue;
+    if (tag === 'table' && !isEnd) {
+      if (nestable) tables += 1;
+      else out += '</table>';
+      nestable = false;
+    } else if (tag === 'table' || tableParts.includes(tag)) {
+      if (tables === 0) continue;
+      if (tag === 'table') tables -= 1;
+      nestable = isEnd ? tag === 'table' : tag === 'td' || tag === 'th' || tag === 'caption';
+    }
+    out += isEnd ? `</${tag}>` : html.slice(match.index, pos);
+  }
+  return out + html.slice(pos) + '</table>'.repeat(tables);
 }

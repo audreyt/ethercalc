@@ -29,36 +29,40 @@ export function encodeCSVField(field: string): string {
   return field;
 }
 
-// A field is treated as a potential spreadsheet formula if it begins with one
-// of these characters (OWASP CSV-injection guidance). Tab/CR are included
-// because Excel/Sheets trim leading whitespace before evaluating the cell.
-const CSV_INJECTION_LEAD = /^[=+\-@\t\r]/;
-// Non-comma consumers (`;`, `|`, tab, CR/LF) split inside quoted fields once
-// quotes are no longer field-leading; guard any trigger preceded by those
-// separators + optional quotes (including leading U+FEFF BOMs).
-const CSV_INJECTION_INNER = /([;|\t\r\n]"*)(\uFEFF*[=+\-@][^;|\t\r\n]*)/g;
-// Excel and SheetJS consume a first line `sep=<char>` as a delimiter directive.
-const CSV_SEP_DIRECTIVE = /^[\s\ufeff]*sep=/i;
-// Genuinely numeric values (incl. signed and scientific) are NOT formulas —
-// neutralizing `-5` or `+3.14` would corrupt ordinary data, so they're exempt.
-const CSV_NUMERIC = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
-// Readers strip a leading U+FEFF as a byte-order mark.
-const CSV_LEADING_BOM = /^\uFEFF+/;
-
 /**
  * Defang a single CSV field against formula/DDE injection. When a field
  * starts with a formula-trigger character (looking past leading U+FEFF BOMs)
  * and is not a plain number, prefix it with a single quote so spreadsheet apps
  * render it as literal text instead of evaluating formulas on download. Also
- * quotes triggers following `;`, `|`, tab, or line breaks.
+ * quotes triggers following `;`, `|`, tab, or line breaks. Every NUL is
+ * dropped up front, since one would mask a trigger (or `sep=`) from the checks.
  */
 export function neutralizeCSVFormula(field: string): string {
-  const safe = field.replace(CSV_INJECTION_INNER, (match, split: string, rest: string) => {
-    const visibleRest = rest.replace(CSV_LEADING_BOM, '');
-    return CSV_NUMERIC.test(visibleRest) ? match : `${split}'${rest}`;
+  // A field is treated as a potential spreadsheet formula if it begins with one
+  // of these characters (OWASP CSV-injection guidance). Tab/CR are included
+  // because Excel/Sheets trim leading whitespace before evaluating the cell.
+  const csvInjectionLead = /^[=+\-@\t\r]/;
+  // Non-comma consumers (`;`, `|`, tab, CR/LF) split inside quoted fields once
+  // quotes are no longer field-leading; guard any trigger preceded by those
+  // separators + optional quotes (including leading U+FEFF BOMs).
+  const csvInjectionInner = /([;|\t\r\n]"*)(\uFEFF*[=+\-@][^;|\t\r\n]*)/g;
+  // Genuinely numeric values (incl. signed and scientific) are NOT formulas —
+  // neutralizing `-5` or `+3.14` would corrupt ordinary data, so they're exempt.
+  const csvNumeric = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+  // Readers strip a leading U+FEFF as a byte-order mark.
+  const csvLeadingBom = /^\uFEFF+/;
+  // U+0000 is discarded by some readers and makes others guess BOM-less UTF-16.
+  // Each match takes a NUL plus a capped run after it, so stripping works chunk
+  // by chunk; a separate match for every NUL blows the heap on huge fields.
+  // eslint-disable-next-line no-control-regex
+  // Stryker disable next-line Regex : `[\s\S]` vs `[\s\s]`/`[\S\S]`/`[^\s\S]` only alters chunk size, not the stripped output
+  const text = field.replace(/\0[\s\S]{0,4095}/g, (slice) => slice.split('\0').join(''));
+  const safe = text.replace(csvInjectionInner, (match, split: string, rest: string) => {
+    const visibleRest = rest.replace(csvLeadingBom, '');
+    return csvNumeric.test(visibleRest) ? match : `${split}'${rest}`;
   });
-  const visible = safe.replace(CSV_LEADING_BOM, '');
-  if (CSV_INJECTION_LEAD.test(visible) && !CSV_NUMERIC.test(visible)) {
+  const visible = safe.replace(csvLeadingBom, '');
+  if (csvInjectionLead.test(visible) && !csvNumeric.test(visible)) {
     return `'${safe}`;
   }
   return safe;
@@ -71,9 +75,11 @@ export function neutralizeCSVFormula(field: string): string {
  * re-encodes. Benign documents round-trip byte-for-byte.
  */
 export function neutralizeCSVDocument(csv: string): string {
+  // Excel and SheetJS consume a first line `sep=<char>` as a delimiter directive.
+  const csvSepDirective = /^[\s\ufeff]*sep=/i;
   const rows = parseCSV(csv).map((row) => row.map(neutralizeCSVFormula));
   const head = rows[0];
-  if (head?.[0] !== undefined && CSV_SEP_DIRECTIVE.test(head[0])) {
+  if (head?.[0] !== undefined && csvSepDirective.test(head[0])) {
     head[0] = `'${head[0]}`;
   }
   return encodeCSV(rows);

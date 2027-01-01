@@ -173,3 +173,29 @@ pub fn workbook_refusal(
 ) -> u64 {
     kernel::workbook_refusal(cells, merged, text, grid, cell_cap, text_cap, grid_cap)
 }
+
+/// Whether wiping a room must preserve its protected tombstone instead of
+/// calling `deleteAll()`. Access kinds: 0 absent, 1 public, 2 private, 3+ other.
+#[must_use]
+pub fn room_wipe_mode(access_kind: u64, has_acl: bool, has_parent: bool) -> u64 {
+    kernel::room_wipe_mode(access_kind, has_acl.into(), has_parent.into())
+}
+
+/// Whether a key of `key_kind` (0 data, 1 tombstone metadata, 2 `meta:updated_at`)
+/// should be deleted during a wipe with `wipe_mode`.
+#[must_use]
+pub fn wipe_deletes_key(wipe_mode: u64, key_kind: u64) -> bool {
+    kernel::wipe_deletes_key(wipe_mode, key_kind) == 1
+}
+
+/// Image-destination gate action: 0 pass-through, 1 serve static image, 2 deny 403.
+#[must_use]
+pub fn image_request_action(is_image_dest: bool, asset_ok: bool, is_image_mime: bool) -> u64 {
+    kernel::image_request_action(u64::from(is_image_dest), u64::from(asset_ok), u64::from(is_image_mime))
+}
+
+/// Whether copying a template must flatten untrusted formulas (public -> private).
+#[must_use]
+pub fn private_copy_sanitize_mode(source_is_private: bool, target_is_private: bool) -> bool {
+    kernel::private_copy_sanitize_mode(u64::from(source_is_private), u64::from(target_is_private)) == 1
+}

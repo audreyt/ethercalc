@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vite-plus/test';
 
+import { HtmlSizeError } from '@ethercalc/socialcalc-headless';
 import {
   ALLOWED_ATTRIBUTES,
   ALLOWED_ELEMENTS,
@@ -12,6 +13,9 @@ import {
   isUnsafeUrlValue,
   attributeAction,
   attributesToRemove,
+  confineCellHtml,
+  createCellHtmlConfine,
+  htmlExportTagBudget,
   escapeTextMarkup,
   MAX_HTML_EXPORT_ELEMENTS,
   exceedsHtmlExportElementLimit,
@@ -474,6 +478,75 @@ describe('exceedsHtmlExportElementLimit', () => {
     const rows = '<tr><td>&nbsp;</td></tr>'.repeat(MAX_SHEET_CELLS + 1);
     const grid = `<table><colgroup><col></col></colgroup><tbody>${rows}</tbody></table>`;
     expect(exceedsHtmlExportElementLimit(grid)).toBe(false);
+  });
+});
+
+describe('confineCellHtml', () => {
+  const confine = (html: string) => confineCellHtml(html, { tags: Infinity });
+
+  it.each([
+    '',
+    'plain &amp; text',
+    '<b>bold</b><br><IMG alt="a>b" title=\'</td>\' src=x/>',
+    '<a title = "x>"href=y\n/target>z</a>',
+    '<ul><li>a<li>b</ul><p>c<p>d',
+    '<table><caption>c</caption><colgroup><col></colgroup><tr><th>h<td>1</td></tr></table>',
+    '<table><thead></thead><tbody></tbody><tfoot></tfoot></table>',
+    '<table><td><table><th><table><caption><table></table><table></table></table></table></table>',
+    `<i${' x'.repeat(MAX_ELEMENT_ATTRIBUTES)}>a</i>`,
+  ])('keeps %j', (html) => {
+    expect(confine(html)).toBe(html);
+  });
+
+  it.each([
+    // Table tags with no table of the cell's own around them.
+    ['a</td></tr></tbody></table>b', 'ab'],
+    ['<tr><td>a</td></tr><TH>b<tbody><thead><tfoot><caption><colgroup><col>', 'ab'],
+    ['<table></table><td>a</table>', '<table></table>a'],
+    // Tables the cell never closes, and a `<table>` that closes the one before it.
+    ['<table><td><table>a', '<table><td><table>a</table></table>'],
+    ['<table><table></table></table>', '<table></table><table></table>'],
+    ['<table><td></td><table></table></table>', '<table><td></td></table><table></table>'],
+    ['<table><td><tr><table>', '<table><td><tr></table><table></table>'],
+    // Elements that are unwrapped, including a table.
+    ['<table><video></table>a</video>', '<table></table>a'],
+    [`<table${' x'.repeat(MAX_ELEMENT_ATTRIBUTES + 1)}><td>a</table>`, 'a'],
+    [`<b>a</B${' x'.repeat(MAX_ELEMENT_ATTRIBUTES + 1)}>`, '<b>a</b>'],
+    // A removed element stops at its end tag, or at the end of the cell.
+    ['a<template><td>b', 'a'],
+    ['a<Script>1<b</scriptx></SCRIPT >b</script>c', 'abc'],
+    ['a<style/>b</style>c<svg x=/>d</svg>e<svg >f', 'ace'],
+    ['<svg/>a<math x="1"/>b<base>c<embed>d<frame>e<link>f<meta>g', 'abcdefg'],
+    // Comments, and a tag or comment that the cell leaves unfinished.
+    ['a<!-->b<!--->c<!-- > -->d<!--\n--!>e<!x>f<?x>g</ x>h</>i', 'abcdefghi'],
+    ['a<!-- > b', 'a'],
+    ['a<![CDATA[ b', 'a'],
+    ['a<b title="x>', 'a'],
+    ["a<b title='x>", 'a'],
+    ['a</b', 'a'],
+    // The text that remains cannot be pieced together into a tag.
+    ['1 < 2<<x>td><', '1 &lt; 2&lt;td>&lt;'],
+  ])('rewrites %j', (html, confined) => {
+    expect(confine(html)).toBe(confined);
+  });
+
+  it('stops once the shared budget is spent', () => {
+    const budget = { tags: 4 };
+    expect(confineCellHtml('<b></b>', budget)).toBe('<b></b>');
+    expect(confineCellHtml('<!---->', budget)).toBe('');
+    expect(confineCellHtml('1 < 2', budget)).toBe('1 &lt; 2');
+    expect(confineCellHtml('text', budget)).toBe('text');
+    expect(() => confineCellHtml('<b>', budget)).toThrow(HtmlSizeError);
+  });
+
+  it('builds the default export tag budget and shares it across cells via createCellHtmlConfine', () => {
+    expect(htmlExportTagBudget()).toEqual({ tags: 2 * MAX_HTML_EXPORT_ELEMENTS });
+    expect(htmlExportTagBudget(2)).toEqual({ tags: 4 });
+    expect(createCellHtmlConfine()('a</td>')).toBe('a');
+
+    const atLimit = createCellHtmlConfine(htmlExportTagBudget(2));
+    expect(['</x></x>', '</x></x>'].map(atLimit)).toEqual(['', '']);
+    expect(() => atLimit('<b>')).toThrow(HtmlSizeError);
   });
 });
 

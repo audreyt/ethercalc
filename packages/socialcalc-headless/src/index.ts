@@ -30,6 +30,7 @@ type SocialCalcNamespace = Record<string, unknown> & {
   DetermineValueType: (rawvalue: string) => { type: string };
   Clipboard: { clipboard: string; parsedText?: string | null; parsedSheet?: unknown };
   CellToString: (sheet: Sheet, cell: unknown) => string;
+  crToCoord: (column: number, row: number) => string;
   Formula?: {
     AddSheetToCache: (name: string, str: string, live?: boolean) => unknown;
   };
@@ -125,15 +126,16 @@ let cachedNamespace: SocialCalcNamespace | null = null;
  * the sheet lives on the namespace — `Formula.SheetCache` keeps an entry for
  * every sheet name a formula asks for, `Clipboard` the last copy — so each
  * unit of work that executes commands or recalculates (a room, an import)
- * takes a fresh one and lets it go with its result.
+ * takes a fresh one and lets it go with its result. A `lifetimeMultiplier`
+ * goes to `installFormulaLimits` unchanged.
  */
-export function newSocialCalcNamespace(): SocialCalcNamespace {
+export function newSocialCalcNamespace(lifetimeMultiplier?: number): SocialCalcNamespace {
   // Double-cast through `unknown`: the bundled factory is `@ts-nocheck`
   // so tsgo infers its return type as void/undefined, but at runtime it
   // always yields the SocialCalc namespace (see `socialcalc.bundled.ts`
   // bottom — `return SocialCalc`).
   const namespace = createSocialCalcFactory() as unknown as SocialCalcNamespace;
-  installFormulaLimits(namespace);
+  installFormulaLimits(namespace, lifetimeMultiplier);
   // Sibling sheets are injected with `addSiblingSheet` before a recalc;
   // nothing can deliver one during it. Answering "no such sheet" on the
   // spot prevents nested re-entry across every missing sheet reference.
@@ -154,6 +156,9 @@ export function loadSocialCalc(): SocialCalcNamespace {
   return cachedNamespace ??= newSocialCalcNamespace();
 }
 
+type SheetNames = Record<string, { definition: string }>;
+type Operand = { type: string; value: unknown };
+
 export interface HeadlessSpreadsheetOptions {
   snapshot?: string;
   log?: readonly string[];
@@ -164,6 +169,8 @@ export class HeadlessSpreadsheet {
   readonly #ss: SpreadsheetControl;
   /** Formula text the current command batch may still rewrite. */
   #formulaRewriteBudget = MAX_SHEET_FORMULA_CHARS;
+  /** Siblings now in the cache; each gets an equal part of one recalc budget for its names. */
+  #siblingCount = 0;
 
   constructor(SC: SocialCalcNamespace, ss: SpreadsheetControl) {
     this.#SC = SC;
@@ -306,12 +313,17 @@ export class HeadlessSpreadsheet {
   }
   /**
    * Render the sheet as an HTML table. With `limit`, the render is stopped
-   * with `HtmlSizeError` once the markup passes that many characters.
+   * with `HtmlSizeError` once the markup passes that many characters. With
+   * `confineCell`, each cell's raw HTML markup is passed through it before
+   * being spliced into the cell's `<td>`.
    */
-  createSheetHTML(limit = Number.POSITIVE_INFINITY): string {
+  createSheetHTML(
+    limit = Number.POSITIVE_INFINITY,
+    confineCell?: (html: string) => string,
+  ): string {
     try {
       return withSharedRecalcBudget(this.#SC, () =>
-        withHtmlLimit(limit, () => this.#ss.CreateSheetHTML()),
+        withHtmlLimit(limit, () => this.#ss.CreateSheetHTML(), confineCell),
       );
     } catch (error) {
       if (error instanceof FormatLimitError) throw new HtmlSizeError();
@@ -341,6 +353,13 @@ export class HeadlessSpreadsheet {
    * spreadsheet — e.g. `"other"!A1`, `'other'!A1`, or `other!A1`. Used by the DO to
    * pre-fetch sibling sheets into SocialCalc's cache before recalc, so
    * cross-sheet formulas resolve to real values instead of `#NAME?`.
+   *
+   * The DO loads a room for every name returned here, so a `!` counts only
+   * where SocialCalc takes it for the sheet operator — not within a string
+   * (`"see other!"`) and not as the end of a special value (`#"other"!`).
+   * SocialCalc's tokenizer cannot be asked directly: it upper-cases bare
+   * names, and room names are case-sensitive. The scan applies the same
+   * rules by itself.
    */
   findCrossSheetRefs(limit = Number.POSITIVE_INFINITY): string[] {
     const seen = new Set<string>();
@@ -348,11 +367,24 @@ export class HeadlessSpreadsheet {
     for (const cell of Object.values(cells)) {
       const formula = cell?.formula;
       if (typeof formula !== 'string' || formula.length === 0) continue;
-      // Consume a bare name whether or not `!` follows so long runs scan linearly.
-      const re = /"([^"]+)"!|'([^']+)'!|([A-Za-z_][A-Za-z0-9_.-]*)(!?)/g;
+      // A string ends at the next quote, whichever kind opened it; a special
+      // value ends at the next `!`. Each token is consumed with or without a
+      // `!` behind it, which keeps the scan of a long run linear.
+      const re = /(["'])[^"']*["']?|#(?:N\/A|NAME\?|[^!]*!?)|([A-Za-z_][A-Za-z0-9_.-]*)/gi;
+      let open = 0;
+      let close = -1;
       let m: RegExpExecArray | null;
       while ((m = re.exec(formula)) !== null) {
-        const name = m[1] ?? m[2] ?? (m[4] ? m[3] : undefined);
+        if (m[1]) {
+          // A quote right after the closing one is the doubled form: it stands
+          // for the second quote and the string goes on.
+          if (m.index !== close) open = m.index;
+          close = re.lastIndex;
+        }
+        let name: string | undefined;
+        if (formula[re.lastIndex] === '!') {
+          name = m[1] ? formula.slice(open + 1, close - 1).replace(/["'](["'])/g, '$1') : m[2];
+        }
         if (name) seen.add(name);
         if (seen.size >= limit) return [...seen];
       }
@@ -368,10 +400,71 @@ export class HeadlessSpreadsheet {
    */
   addSiblingSheet(name: string, save: string): void {
     const Formula = this.#SC.Formula as unknown as {
-      AddSheetToCache: (name: string, str: string, live?: boolean) => unknown;
+      AddSheetToCache: (name: string, str: string, live?: boolean) => { names: SheetNames } | null;
     };
     if (!Formula?.AddSheetToCache) return;
-    Formula.AddSheetToCache(name, save, false);
+    const sheet = Formula.AddSheetToCache(name, save, false);
+    if (!sheet) return;
+    this.#siblingCount += 1;
+    sheet.names = this.#confineNames(name, save, sheet.names);
+  }
+
+  /**
+   * Stand-in for the `names` table of a sibling: all this sheet can get out
+   * of it is a cell of the sibling, a range of the sibling, or an error
+   * constant.
+   *
+   * The people who can write a sibling's definitions are not necessarily
+   * allowed to read this sheet or the other siblings in the cache, yet anyone
+   * can observe how long a recalc runs. A definition is therefore worked out
+   * the first time it is asked for, and in a namespace that knows none of
+   * that: its budgets are separate, its clock was read before the recalc
+   * began, and the only sheet it holds is a copy of the sibling parsed anew
+   * (the cached one is no substitute, since every lookup this sheet makes
+   * leaves a blank cell behind in it).
+   */
+  #confineNames(name: string, save: string, names: SheetNames): SheetNames {
+    type FormulaApi = {
+      AddSheetToCache: (name: string, str: string, live?: boolean) => unknown;
+      FunctionList: Record<'NOW', [(name: string, operand: Operand[]) => unknown]>;
+      LookupName: (sheet: unknown, name: string) => { type: string; value: string };
+      OrderRangeParts: (start: string, end: string) => Record<'c1' | 'r1' | 'c2' | 'r2', number>;
+      SpecialConstants: Record<string, string>;
+    };
+    const now: Operand[] = [];
+    (this.#SC.Formula as unknown as FormulaApi).FunctionList.NOW[0]('NOW', now);
+    let Formula: FormulaApi | undefined;
+    let copy: unknown;
+    const resolve = (key: string, definition: string): string => {
+      if (!Formula) {
+        Formula = newSocialCalcNamespace(1 / this.#siblingCount).Formula as unknown as FormulaApi;
+        Formula.FunctionList.NOW[0] = (_name, operand) => void operand.push({ ...now[0]! });
+      }
+      try {
+        const { type, value } = Formula.LookupName(
+          definition.startsWith('=') ? (copy ??= Formula.AddSheetToCache(name, save)) : { names },
+          key,
+        );
+        if (type === 'coord' && /^\$?[A-Z]{1,2}\$?[1-9]\d{0,6}$/.test(value)) return value;
+        if (type === 'range' && !value.includes('!')) {
+          const [start, end] = value.split('|', 2) as [string, string];
+          const { c1, r1, c2, r2 } = Formula.OrderRangeParts(start, end);
+          return `${this.#SC.crToCoord(c1, r1)}:${this.#SC.crToCoord(c2, r2)}`;
+        }
+        if (Object.hasOwn(Formula.SpecialConstants, type.slice(1))) return `=${type.slice(1)}`;
+      } catch {
+        // Whatever made the evaluation throw, the name refers to nothing.
+      }
+      return '=#REF!';
+    };
+    return new Proxy(Object.create(null) as SheetNames, {
+      // `#REF!` can itself be defined as a name in a save; keeping `#` keys
+      // out of sight makes sure the error constant is never redirected.
+      get: (resolved, key: string) =>
+        names[key] && !key.startsWith('#')
+          ? (resolved[key] ??= { definition: resolve(key, names[key].definition) })
+          : undefined,
+    });
   }
 
   resetSiblingSheets(): void {
@@ -382,6 +475,7 @@ export class HeadlessSpreadsheet {
     Formula.SheetCache.sheets = Object.create(null) as Record<string, unknown>;
     Formula.SheetCache.waitingForLoading = null;
     Formula.FreshnessInfo.sheets = Object.create(null) as Record<string, unknown>;
+    this.#siblingCount = 0;
   }
 
   /**
@@ -421,9 +515,12 @@ export class HeadlessSpreadsheet {
  * 2026-04-20: GET /_/:room/csv returned empty after a successful PUT
  * because the rehydrated DO couldn't parse its own stored snapshot.
  */
-export function csvToSave(csv: string): string {
+export function csvToSave(
+  csv: string,
+  editClipboard: (save: string) => string = (save) => save,
+): string {
   const SC = newSocialCalcNamespace();
-  const clipboardSave = SC.ConvertOtherFormatToSave(csv, 'csv');
+  const clipboardSave = editClipboard(SC.ConvertOtherFormatToSave(csv, 'csv'));
   const ss = new SC.SpreadsheetControl();
   // The legacy `loadclipboard <encoded-save>` command decodes the save
   // through `SocialCalc.decodeFromSave` then assigns Clipboard.clipboard.

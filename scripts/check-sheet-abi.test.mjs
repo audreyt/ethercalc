@@ -23,6 +23,7 @@ function fixture({
     'letters', 'span', 'column', 'rectangle', 'tiled', batch, 'delimiter', 'final_row', 'fits', 'grid_fits',
     'paste_charge', 'paste_end', 'charge', 'high_water', 'repeated', 'workbook_refusal',
     'consumed', 'quoted_after', 'columns_after', 'field_after',
+    'room_wipe_mode', 'wipe_deletes_key', 'image_request_action', 'private_copy_sanitize_mode',
   ];
   const exports = [
     entry('memory', 2, 0), entry('__heap_base', heapKind, 0), entry('__data_end', 3, 1),
@@ -37,7 +38,7 @@ function fixture({
       0x60, 0, 0, ...signature(i, d, d, d, d, d, d, d),
     ]),
     ...(imported ? section(2, [1, 1, 109, 1, 110, 3, i, 0]) : []),
-    ...section(3, [functions.length + 1, 0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 3, 1, 3, 1, 3, 7, 0, 1, 1, 1, 6]),
+    ...section(3, [functions.length + 1, 0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 3, 1, 3, 1, 3, 7, 0, 1, 1, 1, 3, 1, 3, 1, 6]),
     ...section(5, memory),
     ...section(6, [2, i, 0, 0x41, 0, 11, i, 0, 0x41, 1, 11]),
     ...section(7, [exports.length, ...exports.flat()]),

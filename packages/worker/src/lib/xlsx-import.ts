@@ -123,43 +123,26 @@ export class ImportOdfUnsupportedFeatureError extends Error {
   }
 }
 
-const MAX_ODF_TEXT_SPACES = 1024 * 1024;
-const MAX_ODF_FORMAT_WIDTH = 4096;
-const ODF_FORMAT_WIDTH_ATTRIBUTES = new Set([
-  'decimal-places',
-  'min-decimal-places',
-  'min-integer-digits',
-  'min-exponent-digits',
-  'min-numerator-digits',
-  'min-denominator-digits',
-]);
-
-/**
- * The flat ODF root tag in the one shape SheetJS's tag pattern (`xlmlregex`)
- * matches: whitespace-separated `name="value"` attributes, double-quoted,
- * with no `<` in a value. SheetJS skips a root it does not match, and the
- * first tag behind it then picks the reader.
- */
-const FLAT_ODF_ROOT = /^<office:document(?:\s+[^<>=?"'\s]+="[^"<]*")*\s*>/;
-
-/**
- * `XLSX.read` ignores the caller's format. For text it sniffs the first
- * 1,024 characters (`,` or `;` ahead of the first `>` selects delimited
- * text; `<table`, `<div`... without `<?xml` selects HTML) and then takes the
- * first tag it matches anywhere, inside a processing instruction too. Only
- * `<office:document>` there selects the ODF reader. This declaration directly
- * in front of the root tag settles all three.
- */
-const FLAT_ODF_DECLARATION = '<?xml version="1.0"?>';
-
 /**
  * Find the flat ODF root after XML declarations and comments of any length.
- * Returns the document from its root tag on, behind
- * {@link FLAT_ODF_DECLARATION}, or `null` when `xml` is not flat ODF. That
- * text is what gets checked and what gets read, so SheetJS never sees the
- * skipped prolog and cannot read the upload as anything but ODF.
+ * Returns the document from its root tag on, behind a minimal XML declaration,
+ * or `null` when `xml` is not flat ODF. That text is what gets checked and
+ * what gets read, so SheetJS never sees the skipped prolog and cannot read the
+ * upload as anything but ODF.
  */
 function flatOdfDocument(xml: string): string | null {
+  // The flat ODF root tag in the one shape SheetJS's tag pattern (`xlmlregex`)
+  // matches: whitespace-separated `name="value"` attributes, double-quoted,
+  // with no `<` in a value. SheetJS skips a root it does not match, and the
+  // first tag behind it then picks the reader.
+  const flatOdfRoot = /^<office:document(?:\s+[^<>=?"'\s]+="[^"<]*")*\s*>/;
+  // `XLSX.read` ignores the caller's format. For text it sniffs the first
+  // 1,024 characters (`,` or `;` ahead of the first `>` selects delimited
+  // text; `<table`, `<div`... without `<?xml` selects HTML) and then takes the
+  // first tag it matches anywhere, inside a processing instruction too. Only
+  // `<office:document>` there selects the ODF reader. This declaration directly
+  // in front of the root tag settles all three.
+  const flatOdfDeclaration = '<?xml version="1.0"?>';
   // TextDecoder strips a UTF-8 BOM, if present.
   let offset = 0;
   while (offset < xml.length) {
@@ -178,7 +161,7 @@ function flatOdfDocument(xml: string): string | null {
       offset = end + 2;
     } else {
       const fromRoot = xml.slice(offset);
-      return FLAT_ODF_ROOT.test(fromRoot) ? FLAT_ODF_DECLARATION + fromRoot : null;
+      return flatOdfRoot.test(fromRoot) ? flatOdfDeclaration + fromRoot : null;
     }
   }
   return null;
@@ -214,6 +197,16 @@ function normalizeOdfXml(xml: string): string {
  * small. This covers flat FODS and an ODS archive's content.xml alike.
  */
 function enforceOdfXmlLimits(source: string): void {
+  const maxOdfTextSpaces = 1024 * 1024;
+  const maxOdfFormatWidth = 4096;
+  const odfFormatWidthAttributes = new Set([
+    'decimal-places',
+    'min-decimal-places',
+    'min-integer-digits',
+    'min-exponent-digits',
+    'min-numerator-digits',
+    'min-denominator-digits',
+  ]);
   const xml = normalizeOdfXml(source);
   // SheetJS's ODF tokenizer (`xlmlregex`), anchored. The reader expands only
   // what this matches, so the preflight must split tags the same way.
@@ -318,14 +311,14 @@ function enforceOdfXmlLimits(source: string): void {
         repeatedColumns = Math.max(repeatedColumns, count);
       } else if (isSpace && !closing && key === 'c') {
         const count = parseCount(raw, true);
-        if (count > MAX_ODF_TEXT_SPACES) {
-          throw new ImportArchiveTooLargeError(count, MAX_ODF_TEXT_SPACES);
+        if (count > maxOdfTextSpaces) {
+          throw new ImportArchiveTooLargeError(count, maxOdfTextSpaces);
         }
         spaces = Math.max(spaces, count);
-      } else if (ODF_FORMAT_WIDTH_ATTRIBUTES.has(key)) {
+      } else if (odfFormatWidthAttributes.has(key)) {
         const count = parseCount(raw, true);
-        if (count > MAX_ODF_FORMAT_WIDTH) {
-          throw new ImportArchiveTooLargeError(count, MAX_ODF_FORMAT_WIDTH);
+        if (count > maxOdfFormatWidth) {
+          throw new ImportArchiveTooLargeError(count, maxOdfFormatWidth);
         }
         chargeText(count);
       } else if (isCell && !closing && (key === 'string-value' || key === 'formula')) {
@@ -1060,6 +1053,18 @@ function encodeCellTextForCommand(value: unknown): string {
  * stands there — a bare name, which SocialCalc may resolve further, a cell,
  * a closing parenthesis, nothing. SocialCalc's own tokenizer decides, so a
  * `!` inside a string literal or an error value (`#REF!`) does not count.
+ *
+ * A name is reported only for a reference that stands by itself, with an
+ * operator or nothing on either side. SocialCalc lets operands follow one
+ * another with nothing in between and gives `!` the last two on its stack,
+ * so `'a'!"b" C1` and `CHOOSE 1 "b" 'a'!C1` both read sheet `b`: those are
+ * `null` as well.
+ *
+ * Pasting, or inserting, deleting or moving rows and columns, writes the
+ * formula out again from its tokens. A token that would not be read back as
+ * one token is therefore `null` too: a `#…!` other than the known error
+ * values, since its text is upper-cased, and a cell whose row number is so
+ * long that it would be printed with an exponent.
  */
 export function sheetReferences(formula: string): Array<string | null> {
   // Stryker disable next-line ConditionalExpression,StringLiteral : fast path
@@ -1068,13 +1073,100 @@ export function sheetReferences(formula: string): Array<string | null> {
   const SC = loadSocialCalc() as any;
   const tokens: Array<{ text: string; type: unknown; opcode: unknown }> =
     SC.Formula.ParseFormulaIntoTokens(formula);
+  const type = SC.Formula.TokenType;
   const names: Array<string | null> = [];
   tokens.forEach((token, index) => {
+    if (token.type === type.name && token.text[0] === '#') {
+      if (!SC.Formula.SpecialConstants[token.text]) names.push(null);
+      return;
+    }
     if (token.opcode !== '!') return;
-    const name = tokens[index - 1];
-    names.push(name && name.type === SC.Formula.TokenType.string ? name.text : null);
+    const [before, name, target, after] = [-2, -1, 1, 2].map((offset) => tokens[index + offset]);
+    const alone =
+      (!before || (before.type === type.op && before.text !== ')' && before.text !== '%')) &&
+      target &&
+      (target.type === type.name ||
+        (target.type === type.coord && Number.isSafeInteger(SC.coordToCr(target.text).row))) &&
+      (!after || (after.type === type.op && after.text !== '('));
+    names.push(alone && name && name.type === type.string ? name.text : null);
   });
   return names;
+}
+
+/** True when a formula invokes `INDIRECT` (which can dereference cached siblings without `!`). */
+function hasIndirectCall(formula: string): boolean {
+  if (!/indirect/i.test(formula)) return false;
+  const SC = loadSocialCalc() as any;
+  const { TokenType } = SC.Formula;
+  const tokens: Array<{ text: string; type: unknown }> =
+    SC.Formula.ParseFormulaIntoTokens(formula);
+  return tokens.some(
+    (token) =>
+      token.type === TokenType.name &&
+      typeof token.text === 'string' &&
+      token.text.toUpperCase() === 'INDIRECT',
+  );
+}
+
+/**
+ * Strip references to other sheets (and `INDIRECT` calls) from a SocialCalc
+ * save uploaded into a private room or workbook (ANT-2026-DIXHAZLD).
+ *
+ * In a private workbook, cross-sheet `!` operators resolve with the parent
+ * workbook's authority, which the author of an uploaded file does not hold.
+ * References to public rooms are dropped too because foreign defined names
+ * evaluate inside the importing sheet. Only standalone references naming
+ * `ownRoom` itself may remain. A formula naming anything else becomes its
+ * stored value (`vt:<type>:<value>`) for SocialCalc saves, or literal text
+ * (`t:=<formula>`) for CSV saves without stored values; foreign `name:`
+ * definitions become `=#REF!` and foreign `condfmt:` lines are dropped.
+ */
+export function dropSheetReferences(save: string, ownRoom?: string): string {
+  const cellFieldValues = new Map([
+    ['vt', 2],
+    ['vtf', 3],
+    ['vtc', 3],
+    ['b', 4],
+  ]);
+  const SC = loadSocialCalc() as any;
+  const isForeign = (formula: string): boolean =>
+    hasIndirectCall(formula) || sheetReferences(formula).some((name) => name !== ownRoom);
+  // Same lines as `ParseSheetSave` sees: only LF and CRLF end one.
+  return save.replace(/(?<=^|\n)(?:cell|name|condfmt):[^\n]*?(?=\r?\n|$)/g, (line) => {
+    // Stryker disable next-line ConditionalExpression,StringLiteral : fast path
+    // only — lines without `!` or `INDIRECT` would be returned unchanged.
+    if (!line.includes('!') && !/indirect/i.test(line)) return line;
+    const parts = line.split(':');
+    if (parts[0] === 'condfmt') {
+      return '';
+    }
+    if (parts[0] === 'name') {
+      // Without a leading `=` the definition is read as a coordinate: `B2!sheet`.
+      const range: string = SC.decodeFromSave(parts[3]);
+      if (range.startsWith('=') ? isForeign(range.slice(1)) : range.includes('!')) {
+        parts[3] = '=#REF!';
+      }
+      return parts.join(':');
+    }
+    const kept = parts.slice(0, 2);
+    for (let at = 2; at < parts.length; ) {
+      const key = parts[at]!;
+      if (key === '') {
+        kept.push(...parts.slice(at));
+        break;
+      }
+      const next = at + 1 + (cellFieldValues.get(key) ?? 1);
+      const field = parts.slice(at, next);
+      const [, type, value, formula] = field;
+      if ((key === 'vtf' || key === 'vtc') && isForeign(SC.decodeFromSave(formula))) {
+        kept.push(ownRoom === undefined ? `t:=${formula}` : `vt:${type}:${value}`);
+      } else {
+        kept.push(...field);
+      }
+      at = next;
+    }
+    return kept.join(':');
+  });
 }
 
 /**
@@ -1084,7 +1176,9 @@ export function sheetReferences(formula: string): Array<string | null> {
 export type SheetRefImport = (formula: string) => string | null;
 
 /** A single-sheet import brings along none of the sheets such a formula names. */
-const importSheetRefAsValue: SheetRefImport = () => null;
+function importSheetRefAsValue(): null {
+  return null;
+}
 
 // Stryker disable all
 export function cellToCommand(
@@ -1260,11 +1354,14 @@ export function workbookToLoadClipboardCommand(
 export function csvToLoadClipboardCommand(
   csv: string,
   textLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
+  isPrivate = false,
 ): string | null {
   const SC = loadSocialCalc() as any;
   const clipboardSave: string = SC.ConvertOtherFormatToSave(csv, 'csv');
   if (clipboardSave === '') return null;
-  const encoded: string = SC.encodeForSave(clipboardSave);
+  const encoded: string = SC.encodeForSave(
+    isPrivate ? dropSheetReferences(clipboardSave) : clipboardSave,
+  );
   const command = `loadclipboard ${encoded}`;
   if (command.length > textLimit) {
     throw new ImportArchiveTooLargeError(command.length, textLimit);

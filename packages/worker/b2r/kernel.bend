@@ -120,3 +120,44 @@ def workbookRefusal(cells: Nat, merged: Nat, text: Nat, grid: Nat, +cellCap: Nat
     choose(Nat.is_le(merged, cellCap),
       choose(Nat.is_le(text, textCap),
         choose(Nat.is_le(grid, gridCap), 0n, 4n), 3n), 2n), 1n)
+
+# Room wipe mode for RoomDO.#deleteAllAndUnindex:
+#   accessKind: 0 absent, 1 public, 2 private, 3+ other/malformed
+#   hasAcl:     0 absent, 1+ present
+#   hasParent:  0 absent, 1+ present
+# Returns 0 to permit storage.deleteAll() (unparented public room with no ACL),
+# or 1 to require crash-safe tombstone-preserving deletion (NEVER deleteAll()).
+def roomWipeMode(accessKind: Nat, hasAcl: Nat, hasParent: Nat) -> Nat:
+  choose(
+    Bool.and(Nat.is_le(accessKind, 1n),
+      Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n))),
+    0n,
+    1n)
+
+# Per-key wipe deletion rule:
+#   wipeMode: 0 public (deleteAll), 1+ protected tombstone-preserving wipe
+#   keyKind:  0 data key (snapshot, chunks, log, audit, chat, ecell, other)
+#             1 tombstone metadata (meta:access, meta:acl, meta:parent,
+#               meta:next_child_index, meta:group)
+#             2 meta:updated_at (kept stale until wipe finishes so crash retries)
+# Returns 1 iff this key may be deleted during the wipe scan.
+def wipeDeletesKey(wipeMode: Nat, keyKind: Nat) -> Nat:
+  choose(Nat.is_eq(wipeMode, 0n), 1n,
+    choose(Nat.is_eq(keyKind, 0n), 1n, 0n))
+
+# Image-destination request gate (ANT-2026-5S7H8BK6):
+#   isImageDest: 0 other Sec-Fetch-Dest, 1+ Sec-Fetch-Dest == "image"
+#   assetOk:     0 missing/error asset, 1+ 2xx static asset
+#   isImageMime: 0 non-image Content-Type, 1+ Content-Type starts with "image/"
+# Returns 0 pass-through, 1 serve static image asset, 2 deny (403 Forbidden).
+def imageRequestAction(isImageDest: Nat, assetOk: Nat, isImageMime: Nat) -> Nat:
+  choose(Nat.is_eq(isImageDest, 0n), 0n,
+    choose(Bool.and(Nat.is_ge(assetOk, 1n), Nat.is_ge(isImageMime, 1n)), 1n, 2n))
+
+# Template copy formula-sanitization gate (ANT-2026-YTCUADOW):
+#   sourceIsPrivate: 0 public/unknown source room, 1+ private source room
+#   targetIsPrivate: 0 public destination, 1+ private destination
+# Returns 1 when an untrusted public/unknown template is copied to a private
+# room (must flatten vtf/vtc formulas and drop names/condfmt), 0 otherwise.
+def privateCopySanitizeMode(sourceIsPrivate: Nat, targetIsPrivate: Nat) -> Nat:
+  choose(Bool.and(Nat.is_eq(sourceIsPrivate, 0n), Nat.is_ge(targetIsPrivate, 1n)), 1n, 0n)

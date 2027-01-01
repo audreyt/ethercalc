@@ -603,6 +603,97 @@ describe("multi-sheet import — write verdict gating", () => {
   });
 });
 
+describe("CSV upload — references to other sheets", () => {
+  /** Does the room receive the upload as a live formula, and how many access checks did it take? */
+  async function upload(
+    method: string,
+    path: string,
+    contentType: string,
+    access: () => Response,
+    signedIn = true,
+  ): Promise<{ formula: boolean; checks: number }> {
+    const { env, calls } = makeFakeRoomNamespace((req) => {
+      if (req.url.includes("/_do/access")) return access();
+      if (!req.url.includes("/_do/import-append-toc")) return new Response("OK", { status: 201 });
+      const { requestId } = JSON.parse(req.bodyText ?? "{}") as { requestId: string };
+      const sheet = { subroom: "book.2", link: "/book.2", title: "CSV", row: 2 };
+      return Response.json({ requestId, firstIndex: 2, sheets: [sheet] }, { status: 201 });
+    });
+    const res = await buildApp().fetch(
+      new Request(`https://t.test${path}`, {
+        method,
+        headers: {
+          "Content-Type": contentType,
+          Origin: "https://t.test",
+          ...(signedIn ? { Cookie: AUTH_COOKIE } : {}),
+        },
+        body: "book.1,=A1!B2",
+      }),
+      withAuth(env) as never,
+    );
+    expect(res.ok).toBe(true);
+    const written = calls.find((call) => call.bodyText?.includes("A1!B2"))!.bodyText!;
+    return {
+      formula: written.includes("vtf"),
+      checks: calls.filter((call) => call.url.includes("/_do/access")).length,
+    };
+  }
+  const verdict = (isPrivate: boolean) => () =>
+    Response.json({ isPrivate, canRead: true, canWrite: true });
+
+  it.each([
+    ["POST", "/_/=book/csv", "text/csv"],
+    ["PUT", "/_/book.2", "text/csv"],
+    ["PUT", "/_/book.2", "Text/CSV; charset=utf-8"],
+    ["PUT", "/_/book.2", "text/x-ethercalc-csv-double-encoded"],
+    ["POST", "/_/book.2", "text/csv"],
+  ])("%s %s (%s) keeps them only when the room is public", async (method, path, contentType) => {
+    expect(await upload(method, path, contentType, verdict(true))).toEqual({ formula: false, checks: 1 });
+    expect(await upload(method, path, contentType, verdict(false))).toEqual({ formula: true, checks: 1 });
+  });
+
+  it.each(["PUT", "POST"])("%s /_/:room drops them when the room gives no verdict", async (method) => {
+    for (const access of [
+      () => new Response("busy", { status: 503 }),
+      () => new Response("not json"),
+      () => Response.json({}),
+    ]) {
+      expect((await upload(method, "/_/book.2", "text/csv", access)).formula).toBe(false);
+    }
+  });
+
+  it.each(["PUT", "POST"])("%s /_/:room makes no access check without a session", async (method) => {
+    expect(await upload(method, "/_/book.2", "text/csv", verdict(false), false)).toEqual({
+      formula: true,
+      checks: 0,
+    });
+  });
+  it("strips foreign sheet references from raw SocialCalc and JSON snapshot PUT uploads to private rooms", async () => {
+    for (const [ct, body] of [
+      ["text/x-socialcalc", "cell:A1:vtf:n:9:'book.1'!B2\n"],
+      ["application/json", JSON.stringify({ snapshot: "cell:A1:vtf:n:9:'book.1'!B2\n" })],
+    ] as const) {
+      const { env, calls } = makeFakeRoomNamespace((req) => {
+        if (req.url.includes("/_do/access")) {
+          return Response.json({ isPrivate: true, canRead: true, canWrite: true });
+        }
+        return new Response("OK", { status: 201 });
+      });
+      const res = await buildApp().fetch(
+        new Request("https://t.test/_/book.2", {
+          method: "PUT",
+          headers: { "Content-Type": ct, Cookie: AUTH_COOKIE },
+          body,
+        }),
+        withAuth(env) as never,
+      );
+      expect(res.status).toBe(201);
+      const putCall = calls.find((c) => c.method === "PUT");
+      expect(putCall?.bodyText).toBe("cell:A1:vt:n:9\n");
+    }
+  });
+});
+
 describe("workbook fan-out — a session that ends while the route waits", () => {
   beforeEach(() => {
     vi.useFakeTimers({ now: 1_700_000_000_000, toFake: ["Date"] });
@@ -1266,6 +1357,60 @@ describe("session mutation CSRF boundary", () => {
     );
     expect(response.status).toBe(201);
     expect(calls.length).toBeGreaterThan(0);
+  });
+});
+
+describe("image loads", () => {
+  const files = ["/images/sc_lock.png", "/favicon.ico", "/static/player.js"];
+  // The disk service of a standalone workerd calls every file octet-stream.
+  const ASSETS = {
+    fetch: async (request: Request) =>
+      files.includes(new URL(request.url).pathname)
+        ? new Response("file", { headers: { "Content-Type": "application/octet-stream" } })
+        : new Response("Not Found", { status: 404 }),
+  };
+  const get = (path: string, env: object, headers: Record<string, string>) =>
+    buildApp().fetch(new Request(`https://t.test${path}`, { headers }), { ...env, ASSETS } as never);
+  const asImage = { "Sec-Fetch-Dest": "image", Cookie: AUTH_COOKIE };
+
+  it.each(["/images/sc_lock.png", "/images/sc_lock.png?v=2", "/favicon.ico"])(
+    "serves %s",
+    async (path) => {
+      const response = await get(path, {}, asImage);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("file");
+    },
+  );
+
+  it.each([
+    "/_/other/csv",
+    "/_/other",
+    "/other",
+    "/other.csv",
+    "/images/other.csv",
+    "/favicon-other.png",
+    "/_new",
+    "/static/player.js",
+    `/socket.io/1/xhr-polling/${"0".repeat(32)}`,
+  ])("refuses %s before any room sees it", async (path) => {
+    const { env, calls } = makeFakeRoomNamespace(() => new Response("1"));
+    expect((await get(path, withAuth(env), asImage)).status).toBe(403);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("takes nothing from the rate-limit bucket", async () => {
+    const env = { ETHERCALC_RATELIMIT: "3600:1" };
+    const from = { "CF-Connecting-IP": "192.0.2.44" };
+    expect((await get("/images/sc_lock.png", env, { ...from, ...asImage })).status).toBe(200);
+    expect((await get("/other", env, { ...from, ...asImage })).status).toBe(403);
+    expect((await get("/robots.txt", env, from)).status).toBe(200);
+    expect((await get("/robots.txt", env, from)).status).toBe(429);
+  });
+
+  it.each(["document", "iframe", "empty"])("routes a %s request as before", async (dest) => {
+    const { env, calls } = makeFakeRoomNamespace(() => new Response("1"));
+    expect((await get("/other.csv", env, { "Sec-Fetch-Dest": dest })).status).toBe(200);
+    expect(calls).toHaveLength(1);
   });
 });
 

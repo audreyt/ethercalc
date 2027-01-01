@@ -25,7 +25,7 @@ does not include the full AnTT Mathlib tree.
 vp run b2r:build    # update sheet.wasm after reviewing a kernel / ABI change
 node --test scripts/check-sheet-abi.test.mjs scripts/verify-b2r.test.mjs
 vp run b2r:check    # regenerate in scratch; compare bytes and both call paths
-vp run b2r:prove    # prove source laws, then reject six deliberate faults
+vp run b2r:prove    # prove source laws, then reject ten deliberate faults
 vp run b2r:verify   # strict core, counterexamples and three backends
 vp run b2r:sequences # zero-axiom list and counting laws
 vp run b2r:mathlib  # isolated B2R only, separate trust policy below
@@ -103,8 +103,9 @@ independent byte-for-byte rebuild and static ABI checks remain mandatory.
 
 The fixture includes every two-letter and single-letter column and at least
 one case for each exported source function. For the original 30-law kernel
-the single comparison contained 726 cases; the expanded 52-law kernel has
-776. The six deliberate changes share their targets and counterexample
+the single comparison contained 726 cases; the expanded 59-law kernel has
+788 (adding protected-room wipe rules `roomWipeMode` and `wipeDeletesKey`).
+The ten deliberate changes share their targets and counterexample
 requirements with `b2r:prove` via `scripts/b2r-obligations.mjs`. The large
 comparison and the original operand order in `pack` are intentional: do
 not split the vector or rewrite the source inside the verification script.
@@ -199,7 +200,7 @@ not an npm payload. Use the same rustc and target to link it.
 ## Where the guarantees stop
 
 `LAWS.bend.in` is input to AnTT, not a Bend proof. `b2r:prove` refuses
-holes, axioms, cached proofs and changes to the 52 required law names.
+holes, axioms, cached proofs and changes to the 59 required law names.
 Natural-number primitives are trusted. Changing the paste rule to the
 smaller span must refute both coverage claims. Counting just one row and
 one column of a rectangle must refute `rectangle_exact`. Other controls

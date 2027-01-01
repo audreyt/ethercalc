@@ -1,5 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, test } from 'bun:test';
 import { webJQuery } from './web-jquery.ts';
 
@@ -72,7 +73,7 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).toContain("line.charAt(i - 1) == '!' ||");
     expect(patched).not.toContain("str.charAt(str.length - 1) == '!' ||");
     expect(patched).not.toMatch(/while \(\s*[\w.]+\.colattribs\.hide\[/);
-    expect(patched.match(/ < 702 && [\w.]+\.colattribs\.hide\[/g)).toHaveLength(9);
+    expect(patched.match(/ < 702 && [\w.]+\.colattribs\.hide\[/g)).toHaveLength(10);
     expect(patched).toContain('while (col > 0 && col < 702 &&');
     expect(patched).toContain('for (; value > 0 && isFinite(f); value--) {');
     expect(patched).not.toContain('for (; value > 0; value--) {');
@@ -92,6 +93,10 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).toContain(
       'if (range.hasrange || !TableEditorSC.IsSavedEditorRange(parts)) break;',
     );
+    expect(patched).toContain(
+      'if (SocialCalc.Callbacks.untrustedContent) TableEditorSC.ResetEditorView(editor);',
+    );
+    expect(patched).toContain('if (!SocialCalc.Callbacks.untrustedContent && clickedCell &&');
     expect(
       patched.split('if (parseinfo.some((token) => token.type === tokentype.error)) return formula;'),
     ).toHaveLength(4);
@@ -99,6 +104,39 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).toContain('for (num in sheetobj.layouts)');
     expect(patched).toContain("eresult = { value: 0, type: 'e#VALUE!', error: 'Formula failed' };");
     expect(patched).toContain('Object.prototype.hasOwnProperty.call(typelookup, type1)');
+    expect(patched).not.toContain('Math.random');
+  });
+
+  test('keeps each sendemail command on one line (ANT-2026-G85KALMA)', () => {
+    const input = readFileSync(
+      new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
+      'utf8',
+    );
+    const win: Record<string, any> = { navigator: { language: '', userAgent: '' } };
+    runInNewContext(patchSocialCalcRuntime(input), win);
+    const sheet = new win.SocialCalc.Sheet();
+    const scheduled: string[] = [];
+    sheet.ScheduleSheetCommands = (cmd: string) => scheduled.push(cmd);
+    win.spreadsheet = { sheet, editor: { context: { sheetobj: sheet }, StatusCallback: {} } };
+    sheet.GetAssuredCell('A1').datavalue = 'a\ndeleterow';
+    sheet.GetAssuredCell('A2').datavalue = 'b\r\nc';
+    sheet.GetAssuredCell('A3').datavalue = 'd\u2028e\u2029f g';
+
+    sheet.ioParameterList.C1 = Object.assign(
+      [
+        { type: 'coord', value: 'B1' },
+        { type: 'coord', value: 'A1' },
+        { type: 'range', value: 'A2|A3|' },
+        { type: 't', value: 'h\n\ni' },
+      ],
+      { function_name: 'EMAILONEDIT' },
+    );
+    win.SocialCalc.TriggerIoAction.Email('C1', 'B1');
+
+    expect(scheduled).toEqual([
+      'sendemail a%0Adeleterow d%E2%80%A8e%E2%80%A9f%20g h%0A%0Ai',
+      'sendemail a%0Adeleterow b%0D%0Ac h%0A%0Ai',
+    ]);
   });
 
   test('3.3: rejects a changed render path', () => {

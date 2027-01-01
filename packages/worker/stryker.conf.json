@@ -32,6 +32,6 @@
   },
   "timeoutMS": 5000,
   "concurrency": 4,
-  "maxTestRunnerReuse": 20,
+  "maxTestRunnerReuse": 100,
   "tempDirName": ".stryker-tmp"
 }

@@ -2,14 +2,17 @@ import { describe, expect, it } from 'vite-plus/test';
 import { JSDOM } from 'jsdom';
 import createDOMPurify from 'dompurify';
 
+import { createSocialCalcFactory } from '../../socialcalc-headless/src/socialcalc.bundled.ts';
 import {
   exceedsHtmlSanitizeCost,
+  installComputedImagePolicy,
   installSecurityPolicy,
   MAX_FORMATTING_REOPEN_WORK,
   MAX_TEXT_HTML_LENGTH,
   MAX_TEXT_HTML_NODES,
   MAX_UNLISTED_UNWRAP_WORK,
   TEXT_HTML_SANITIZE_CONFIG,
+  type CellSourceSheet,
   type PurifyLike,
   type SecurityPolicyHost,
 } from '../src/sanitize-html.ts';
@@ -250,5 +253,77 @@ describe('TEXT_HTML_SANITIZE_CONFIG with real DOMPurify (stored-XSS payloads)', 
     const out = sanitize(`<p>${open}${'x<p>'.repeat(40)}`);
     expect(out.startsWith('&lt;p&gt;&lt;a href=&quot;https://x?i=0&quot;&gt;')).toBe(true);
     expect(out).not.toContain('<');
+  });
+});
+
+describe('installComputedImagePolicy', () => {
+  const LOCK = 'data:image/png;base64,bG9jaw==';
+  const SocialCalc = createSocialCalcFactory() as unknown as Required<SecurityPolicyHost> & {
+    Sheet: new () => CellSourceSheet & { ParseSheetSave: (save: string) => void };
+    encodeForSave: (text: string) => string;
+  };
+  const purify = createDOMPurify(new JSDOM('').window as unknown as Window & typeof globalThis);
+  installSecurityPolicy(SocialCalc, purify);
+  installComputedImagePolicy(SocialCalc, purify, new Map([['images/sc_lock.png', LOCK]]));
+
+  /** The HTML of A1 holding `text`, either typed there or the result of a formula. */
+  function show(source: 'typed' | 'formula', format: string, text: string, scope = 'cell'): string {
+    const value = SocialCalc.encodeForSave(text);
+    const sheet = new SocialCalc.Sheet();
+    sheet.ParseSheetSave(
+      [
+        'version:1.5',
+        `cell:A1:${source === 'typed' ? `t:${value}` : `vtf:t:${value}:B1`}${scope === 'cell' ? ':tvf:1' : ''}`,
+        `sheet:c:1:r:1${scope === 'cell' ? '' : ':tvf:1'}`,
+        `valueformat:1:${SocialCalc.encodeForSave(format)}`,
+      ].join('\n'),
+    );
+    return SocialCalc.FormatValueForDisplay(sheet, text, 'A1');
+  }
+
+  it.each(['/_/other/csv', 'other', '?1', '/images/other.png', '//x/y.png', 'https://x/y.png'])(
+    'shows %s as text where a formula produced it',
+    (src) => {
+      expect(show('formula', 'text-html', `<img src="${src}">`)).toBe(src);
+      expect(show('formula', 'text-html', `<img src="${src}">`, 'sheet')).toBe(src);
+      expect(show('formula', 'text-image', src)).toBe(src);
+    },
+  );
+
+  it('does not let a custom format send the value it wraps', () => {
+    const format = 'text-custom:@s<img src="/_/@u/csv" alt="!">';
+    expect(show('typed', format, 'yes')).toBe('yes!');
+    expect(show('typed', format, 'yes', 'sheet')).toBe('yes!');
+  });
+
+  it('prefers alt, then title, and keeps that text inert and inside its link', () => {
+    expect(show('formula', 'text-html', '<img src=a alt=b title=c><img src=a title=c>')).toBe('bc');
+    expect(show('formula', 'text-html', '<a href="/b"><img src=a alt="<img src=c>"></a>')).toBe(
+      '<a href="/b">&lt;img src=c&gt;</a>',
+    );
+  });
+
+  it.each(['/images/sc_lock.png', './images/sc_lock.png', '/base/images/sc_lock.png?v=2'])(
+    'draws the icon %s inline where a formula chose it',
+    (src) => {
+      expect(show('formula', 'text-html', `<img src="${src}" title="t">`)).toBe(
+        `<img src="${LOCK}" title="t">`,
+      );
+      expect(show('formula', 'text-image', src)).toBe(`<img src="${LOCK}">`);
+    },
+  );
+
+  it('leaves inline images, typed images and other cells as they were', () => {
+    const inline = '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">';
+    expect(show('formula', 'text-html', inline)).toBe(inline);
+    expect(show('formula', 'text-link', '<https://x>')).toContain('<span style=');
+    expect(show('typed', 'text-html', '<img src="/static/a.png">')).toBe('<img src="/static/a.png">');
+    expect(show('typed', 'text-image', '/static/a.png')).toBe('<img src="/static/a.png">');
+  });
+
+  it('does nothing without a SocialCalc runtime', () => {
+    const host: SecurityPolicyHost = {};
+    installComputedImagePolicy(host, purify, new Map());
+    expect(host.FormatValueForDisplay).toBeUndefined();
   });
 });

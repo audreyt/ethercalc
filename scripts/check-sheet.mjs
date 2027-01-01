@@ -90,5 +90,31 @@ export function checkSheet(core, reference) {
   assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10), 1);
   assert.equal(core.grid_fits(100000, 100000, Infinity, NaN, 1e10 - 1), 0);
   assert.equal(core.fits(2 ** 60, 2 ** 61, 200000), 0);
-  console.log('A..ZZ (702), ranges, paste, budgets, storage batches, delimited text, capacity and workbook budgets: OK');
+  for (const accessKind of [0, 1, 2, 3]) {
+    for (const hasAcl of [0, 1]) {
+      for (const hasParent of [0, 1]) {
+        const expected = accessKind <= 1 && hasAcl === 0 && hasParent === 0 ? 0 : 1;
+        expect('roomWipeMode', [accessKind, hasAcl, hasParent], expected);
+      }
+    }
+  }
+  for (const wipeMode of [0, 1]) {
+    for (const keyKind of [0, 1, 2]) {
+      expect('wipeDeletesKey', [wipeMode, keyKind], wipeMode === 0 || keyKind === 0 ? 1 : 0);
+    }
+  }
+  for (const isImageDest of [0, 1]) {
+    for (const assetOk of [0, 1]) {
+      for (const isImageMime of [0, 1]) {
+        const expected = isImageDest === 0 ? 0 : assetOk === 1 && isImageMime === 1 ? 1 : 2;
+        expect('imageRequestAction', [isImageDest, assetOk, isImageMime], expected);
+      }
+    }
+  }
+  for (const sourceIsPrivate of [0, 1]) {
+    for (const targetIsPrivate of [0, 1]) {
+      expect('privateCopySanitizeMode', [sourceIsPrivate, targetIsPrivate], sourceIsPrivate === 0 && targetIsPrivate === 1 ? 1 : 0);
+    }
+  }
+  console.log('A..ZZ (702), ranges, paste, budgets, storage batches, delimited text, capacity, workbook budgets and room wipe rules: OK');
 }

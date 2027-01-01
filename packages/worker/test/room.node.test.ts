@@ -109,15 +109,22 @@ function fakeStorage(record: FakeStorageRecord): DurableObjectStorage {
     },
     async list(opts?: {
       prefix?: string;
+      startAfter?: string;
       end?: string;
       reverse?: boolean;
       limit?: number;
     }): Promise<Map<string, unknown>> {
       const out = new Map<string, unknown>();
       const prefix = opts?.prefix ?? '';
+      const startAfter = opts?.startAfter;
       const end = opts?.end;
       let keys = Array.from(m.keys())
-        .filter((k) => k.startsWith(prefix) && (end === undefined || k < end))
+        .filter(
+          (k) =>
+            k.startsWith(prefix) &&
+            (startAfter === undefined || k > startAfter) &&
+            (end === undefined || k < end),
+        )
         .sort();
       if (opts?.reverse) keys.reverse();
       if (opts?.limit !== undefined) keys = keys.slice(0, opts.limit);
@@ -502,7 +509,7 @@ const mockExportCell = vi.fn<(coord: string) => unknown>((coord) =>
   coord === 'A1' ? { v: 1 } : null,
 );
 const mockExportCSV = vi.fn<() => string>(() => 'a,b\n1,2\n');
-const mockCreateSheetHTML = vi.fn<(limit?: number) => string>(
+const mockCreateSheetHTML = vi.fn<(limit?: number, confine?: (html: string) => string) => string>(
   () => '<table><tr><td>1</td></tr></table>',
 );
 
@@ -540,7 +547,8 @@ vi.mock('@ethercalc/socialcalc-headless', () => ({
       resetSiblingSheets: () => mockResetSibling(),
       addSiblingSheet: (name: string, save: string) => mockAddSibling(name, save),
       recalc: () => mockRecalc(),
-      createSheetHTML: (limit?: number) => mockCreateSheetHTML(limit),
+      createSheetHTML: (limit?: number, confine?: (html: string) => string) =>
+        mockCreateSheetHTML(limit, confine),
     };
   },
 }));
@@ -2087,7 +2095,16 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
     expect(await res.text()).toBe('<table><tr><td>1</td></tr></table>');
-    expect(mockCreateSheetHTML).toHaveBeenCalledWith(64 * 1024 * 1024);
+    expect(mockCreateSheetHTML).toHaveBeenCalledWith(64 * 1024 * 1024, expect.any(Function));
+  });
+
+  it('GET /_do/html confines each cell independently', async () => {
+    mockCreateSheetHTML.mockImplementationOnce((_limit, confine) =>
+      ['a</td>', '<table>'].map(confine!).join('|'),
+    );
+    const res = await room.fetch(new Request('https://do/_do/html'));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('a|<table></table>');
   });
 
   it('GET /_do/html answers 413 when the export exceeds its size limit', async () => {
@@ -3831,6 +3848,38 @@ describe('RoomDO — effective parent access and trusted reads', () => {
     expect(trusted.status).toBe(200);
     expect(await trusted.text()).toBe('SECRET-SAVE');
     expect(requests).toHaveLength(0);
+
+    // Chunked snapshot also skips parent lookup on trustedParentRead and emits X-EC-Source-Private on direct private reads.
+    const chunkedRecord: FakeStorageRecord = { map: new Map(), alarm: null };
+    chunkedRecord.map.set(STORAGE_KEYS.metaParent, 'parent');
+    chunkedRecord.map.set(STORAGE_KEYS.snapshotMeta, { chunks: 1, bytes: 6 });
+    chunkedRecord.map.set(snapshotChunkKey(0), 'CHUNK0');
+    chunkedRecord.map.set(STORAGE_KEYS.metaUpdatedAt, 100);
+    const chunkedRoom = new RoomDO(
+      makeState('child-chunked', chunkedRecord),
+      makeEnvWithParentAccess(
+        () => Response.json({ isPrivate: true, canRead: true, canWrite: false }),
+        requests,
+      ),
+    );
+    const trustedChunked = await chunkedRoom.fetch(
+      new Request('https://do/_do/snapshot?name=child-chunked', {
+        headers: { 'X-EC-Parent-Read': 'parent' },
+      }),
+    );
+    expect(trustedChunked.status).toBe(200);
+    expect(await trustedChunked.text()).toBe('CHUNK0');
+    expect(trustedChunked.headers.get('X-EC-Source-Private')).toBeNull();
+    expect(requests).toHaveLength(0);
+
+    const directPrivateChunked = await chunkedRoom.fetch(
+      new Request('https://do/_do/snapshot?name=child-chunked', {
+        headers: { 'X-EC-Uid': 'owner-1' },
+      }),
+    );
+    expect(directPrivateChunked.status).toBe(200);
+    expect(await directPrivateChunked.text()).toBe('CHUNK0');
+    expect(directPrivateChunked.headers.get('X-EC-Source-Private')).toBe('1');
 
     const wrong = await room.fetch(
       new Request('https://do/_do/snapshot?name=child', {
@@ -11686,5 +11735,156 @@ describe('RoomDO — save bodies in flight across the isolate', () => {
     }
     expect(record.map.get(STORAGE_KEYS.snapshot)).toBe('SAVE-2');
     expect(record.map.get(STORAGE_KEYS.metaParent)).toBe('parent');
+  });
+});
+
+describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', () => {
+  it('never calls deleteAll() during private TTL expiry and survives a mid-wipe crash', async () => {
+    const record: FakeStorageRecord = { map: new Map(), alarm: null };
+    markPrivate(record);
+    record.map.set(STORAGE_KEYS.metaNextChildIndex, 3);
+    record.map.set(STORAGE_KEYS.snapshot, 'PRIVATE-TOC');
+    record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
+    for (let i = 0; i < 40; i++) {
+      record.map.set(logKey(i), `set A${i + 1} text t leaked-${i}`);
+      record.map.set(auditKey(i), `audit-${i}`);
+    }
+    const state = makeState('crash-private', record);
+    const deleteAllSpy = vi.spyOn(state.storage, 'deleteAll');
+    const listSizes: number[] = [];
+    const realList = state.storage.list.bind(state.storage) as (
+      opts?: unknown,
+    ) => Promise<Map<string, unknown>>;
+    Object.assign(state.storage, {
+      async list(opts?: unknown) {
+        const res = await realList(opts);
+        listSizes.push(res.size);
+        return res;
+      },
+    });
+    const realDelete = state.storage.delete.bind(state.storage) as (
+      key: string | string[],
+    ) => Promise<boolean | number>;
+    let snapshotDropped = false;
+    let deletesAfterSnapshot = 0;
+    Object.assign(state.storage, {
+      async delete(key: string | string[]) {
+        if (snapshotDropped) {
+          deletesAfterSnapshot += 1;
+          // Simulate an OOM crash mid-wipe right after snapshot headers and
+          // the first remaining page are dropped.
+          if (deletesAfterSnapshot === 2) {
+            throw new Error('simulated mid-wipe crash');
+          }
+        }
+        const res = await realDelete(key);
+        if (Array.isArray(key) && key.includes(STORAGE_KEYS.snapshot)) {
+          snapshotDropped = true;
+        }
+        return res;
+      },
+    });
+
+    const env: Env = {
+      ROOM: {} as DurableObjectNamespace,
+      ETHERCALC_EXPIRE: '60',
+    };
+    const room = new RoomDO(state, env);
+    await expect(room.alarm()).rejects.toThrow('simulated mid-wipe crash');
+
+    // Crash invariant: deleteAll() was NEVER invoked, every tombstone key
+    // stayed on disk throughout, snapshot is already gone, and meta:updated_at
+    // stayed stale so a retried alarm finishes cleanup.
+    expect(deleteAllSpy).not.toHaveBeenCalled();
+    expect(record.map.get(STORAGE_KEYS.metaAccess)).toBe('private');
+    expect(record.map.get(STORAGE_KEYS.metaAcl)).toEqual(PRIVATE_ACL);
+    expect(record.map.get(STORAGE_KEYS.metaGroup)).toBe('group-private');
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(3);
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+    expect(record.map.get(STORAGE_KEYS.metaUpdatedAt)).toBe(1);
+
+    // Every log:* entry must already have been removed BEFORE snapshot headers
+    // were dropped so #loadSpreadsheet() cannot resurrect deleted edits.
+    expect(Array.from(record.map.keys()).some((k) => k.startsWith(STORAGE_KEYS.logPrefix))).toBe(false);
+
+    // Anonymous /_do/access MUST still deny after the crash (simulating
+    // a workbook child P.1 querying P after restart), and an owner CSV read
+    // must observe an empty sheet rather than replayed log entries.
+    const recovered = new RoomDO(makeState('crash-private', record), env);
+    const anonAccess = await recovered.fetch(new Request('https://do/_do/access'));
+    expect(await anonAccess.json()).toMatchObject({
+      isPrivate: true,
+      canRead: false,
+      canWrite: false,
+    });
+    mockCreate.mockClear();
+    const ownerCsv = await recovered.fetch(
+      new Request('https://do/_do/csv', { headers: { 'X-EC-Uid': PRIVATE_ACL.owner } }),
+    );
+    expect(ownerCsv.status).toBe(200);
+    expect(mockCreate).toHaveBeenCalledWith({ log: [] });
+
+    // Retried alarm completes cleanup with bounded page sizes (<= 16) and
+    // refreshes meta:updated_at only after all data keys are gone.
+    await recovered.alarm();
+    expect(Math.max(...listSizes)).toBeLessThanOrEqual(16);
+    expect(record.map.get(STORAGE_KEYS.metaAccess)).toBe('private');
+    expect(record.map.get(STORAGE_KEYS.metaAcl)).toEqual(PRIVATE_ACL);
+    expect(record.map.get(STORAGE_KEYS.metaGroup)).toBe('group-private');
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(3);
+    expect(record.map.get(STORAGE_KEYS.metaUpdatedAt)).toBeGreaterThan(1);
+    for (const key of record.map.keys()) {
+      expect(
+        key === STORAGE_KEYS.metaAccess ||
+          key === STORAGE_KEYS.metaAcl ||
+          key === STORAGE_KEYS.metaGroup ||
+          key === STORAGE_KEYS.metaNextChildIndex ||
+          key === STORAGE_KEYS.metaUpdatedAt,
+      ).toBe(true);
+    }
+  });
+
+  it('never calls deleteAll() for parented, malformed-access, or ACL-only rooms', async () => {
+    const cases: Array<[string, Array<[string, unknown]>]> = [
+      ['parented child', [[STORAGE_KEYS.metaParent, 'parent-book']]],
+      ['malformed access', [[STORAGE_KEYS.metaAccess, 'restricted']]],
+      ['acl-only', [[STORAGE_KEYS.metaAcl, PRIVATE_ACL]]],
+    ];
+    for (const [label, entries] of cases) {
+      const record: FakeStorageRecord = { map: new Map(), alarm: null };
+      for (const [k, v] of entries) record.map.set(k, v);
+      record.map.set(STORAGE_KEYS.snapshot, 'SAVE');
+      record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
+      const state = makeState(`protected-${label}`, record);
+      const deleteAllSpy = vi.spyOn(state.storage, 'deleteAll');
+      const room = new RoomDO(state, {
+        ROOM: {} as DurableObjectNamespace,
+        ETHERCALC_EXPIRE: '60',
+      });
+      await room.alarm();
+      expect(deleteAllSpy, label).not.toHaveBeenCalled();
+      expect(record.map.has(STORAGE_KEYS.snapshot), label).toBe(false);
+      for (const [k, v] of entries) {
+        expect(record.map.get(k), `${label}:${k}`).toEqual(v);
+      }
+    }
+  });
+
+  it('still calls deleteAll() for unparented public rooms (absent or explicit public access)', async () => {
+    for (const explicitPublic of [false, true]) {
+      const record: FakeStorageRecord = { map: new Map(), alarm: null };
+      if (explicitPublic) record.map.set(STORAGE_KEYS.metaAccess, 'public');
+      record.map.set(STORAGE_KEYS.snapshot, 'PUBLIC-SAVE');
+      record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
+      const state = makeState(`public-${explicitPublic}`, record);
+      const deleteAllSpy = vi.spyOn(state.storage, 'deleteAll');
+      const room = new RoomDO(state, {
+        ROOM: {} as DurableObjectNamespace,
+        ETHERCALC_EXPIRE: '60',
+      });
+      await room.alarm();
+      expect(deleteAllSpy).toHaveBeenCalledOnce();
+      expect(record.map.size).toBe(0);
+    }
   });
 });

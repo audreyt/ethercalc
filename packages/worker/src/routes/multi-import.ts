@@ -613,7 +613,7 @@ async function appendWorkbook(
   suppliedAuth = "",
 ): Promise<Response> {
   const principal = await getSessionPrincipal(c);
-  const { errorResponse } = await getParentAccessInfo(c.env, base, principal, suppliedAuth);
+  const { isPrivate, errorResponse } = await getParentAccessInfo(c.env, base, principal, suppliedAuth);
   if (errorResponse) return errorResponse;
 
   let plan;
@@ -638,7 +638,7 @@ async function appendWorkbook(
     base,
     crypto.randomUUID(),
     plan.preferredTitles,
-    (firstIndex) => plan.materializeSaves(base, firstIndex),
+    (firstIndex) => plan.materializeSaves(base, firstIndex, isPrivate),
   );
   if (!result.ok) return result.response;
   return new Response("OK", {
