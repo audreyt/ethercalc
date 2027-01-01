@@ -2542,4 +2542,4 @@ export function xlsxToLoadClipboardCommands(
 // Stryker restore all
 
 /** @internal XML adapters: test their contracts separately from SheetJS parser versions. */
-export { chargeXmlSharedFormulaCopies, sheetJsText, boundXmlAttribute, ooxmlReadBytes };
+export { enforceOdfXmlLimits, chargeXmlSharedFormulaCopies, sheetJsText, boundXmlAttribute, ooxmlReadBytes };

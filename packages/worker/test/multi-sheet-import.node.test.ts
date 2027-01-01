@@ -1491,6 +1491,23 @@ describe('workbook sheets that may share one archive member', () => {
     expect(() => read(119)).toThrow(new ImportArchiveTooLargeError(120, 119, 'markup units'));
   });
 
+  it('charges and expands shared formulas separately on each logical sheet', () => {
+    const xml = `<worksheet xmlns="${MAIN}"><dimension ref="A1:B2"/><sheetData>` +
+      '<row r="1"><c r="A1"><f t="shared" si="1" ref="A1:B2">Z9+$Z$9</f><v>7</v></c></row>' +
+      '<row r="2"><c r="B2"><f t="shared" si="1"/><v>8</v></c></row></sheetData></worksheet>';
+    const bytes = sharedPartWorkbook(3, xml);
+    const read = (maxCells: number) => readBoundedWorkbook(bytes, undefined, undefined, {
+      ...DEFAULT_WORKBOOK_READ_LIMITS, maxCells,
+    });
+    expect(() => read(5)).toThrow(new ImportTooLargeError(6));
+    const { Sheets } = read(6);
+    for (const name of ['s1', 's2', 's3']) {
+      expect(Sheets[name]?.A1?.f).toBe('Z9+$Z$9');
+      expect(Sheets[name]?.B2?.f).toBe('AA10+$Z$9');
+    }
+    expect(Sheets.s1?.B2).not.toBe(Sheets.s2?.B2);
+  });
+
   it('accepts an ordinary shared-part workbook and rejects > MAX_MULTI_SHEETS entries', () => {
     const small = sharedPartWorkbook(3);
     const out = buildMultiSheetImport(small, 'room');
