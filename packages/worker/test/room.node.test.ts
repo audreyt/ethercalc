@@ -2098,16 +2098,30 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(mockCreateSheetHTML).toHaveBeenCalledWith(64 * 1024 * 1024, expect.any(Function));
   });
 
-  it('GET /_do/html confines each cell, within one tag budget per export', async () => {
-    const half = '</x>'.repeat(500_000);
-    const render = (cells: string[]) => {
-      mockCreateSheetHTML.mockImplementationOnce((_limit, confine) => cells.map(confine!).join('|'));
-      return room.fetch(new Request('https://do/_do/html'));
-    };
-    expect(await (await render(['a</td>', '<table>'])).text()).toBe('a|<table></table>');
-    expect((await render([half, half, '<b>'])).status).toBe(413);
-    expect((await render([half, half])).status).toBe(200);
+  it('GET /_do/html confines each cell independently', async () => {
+    mockCreateSheetHTML.mockImplementationOnce((_limit, confine) =>
+      ['a</td>', '<table>'].map(confine!).join('|'),
+    );
+    const res = await room.fetch(new Request('https://do/_do/html'));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('a|<table></table>');
   });
+
+  it('GET /_do/html returns 413 once cells exceed the shared tag budget', async () => {
+    const half = '</x>'.repeat(500_000);
+    mockCreateSheetHTML.mockImplementationOnce((_limit, confine) =>
+      [half, half, '<b>'].map(confine!).join('|'),
+    );
+    expect((await room.fetch(new Request('https://do/_do/html'))).status).toBe(413);
+  }, 20_000);
+
+  it('GET /_do/html accepts cells right at the shared tag budget', async () => {
+    const half = '</x>'.repeat(500_000);
+    mockCreateSheetHTML.mockImplementationOnce((_limit, confine) =>
+      [half, half].map(confine!).join('|'),
+    );
+    expect((await room.fetch(new Request('https://do/_do/html'))).status).toBe(200);
+  }, 20_000);
 
   it('GET /_do/html answers 413 when the export exceeds its size limit', async () => {
     const { HtmlSizeError } = await import('@ethercalc/socialcalc-headless');

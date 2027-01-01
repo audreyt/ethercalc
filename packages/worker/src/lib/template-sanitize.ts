@@ -59,7 +59,6 @@ export function flattenUntrustedTemplateLine(line: string): string | null {
  * Flatten an entire SocialCalc save string line-by-line without recalculating.
  */
 export function flattenUntrustedTemplateSave(save: string): string {
-  if (save.length === 0) return save;
   const lines = save.split('\n');
   const out: string[] = [];
   for (const line of lines) {
