@@ -1,3 +1,10 @@
+# 2027.01.01.0
+
+- Run the self-hosted CLI directly on workerd. Review the operator notes in Changes.txt before upgrading and back up persisted data.
+- Require the private workbook owner to link external public values explicitly. Existing links need approval; use **Link public values** in the account menu. Managed tabs remain linked. See [API.md](API.md).
+- Bound imports, formula work and exports; improve edit acknowledgements, recovery after workbook directory expiry and raw save loading.
+- Existing scheduled mail requires operator approval before delivery. SocialCalc remains at 3.3.3.
+
 # 2026.12.27.0
 
 - Use dynamic arrays, pivot tables and data validation in the browser and on the server with SocialCalc 3.3.3.
