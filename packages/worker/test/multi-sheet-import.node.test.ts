@@ -14,6 +14,8 @@ import {
   ImportUnsupportedFormatError,
 } from '../src/lib/multi-sheet-import.ts';
 import {
+  DEFAULT_WORKBOOK_READ_LIMITS,
+  readBoundedWorkbook,
   ImportArchiveTooLargeError,
   ImportColumnOutOfRangeError,
   ImportDimensionsTooLargeError,
@@ -1477,6 +1479,17 @@ describe('workbook sheets that may share one archive member', () => {
       ...extra,
     });
   }
+
+  it('charges each alias for the original markup, reporting the first excess token', () => {
+    const bytes = sharedPartWorkbook(3);
+    const read = (maxMarkup: number) => readBoundedWorkbook(bytes, undefined, undefined, {
+      ...DEFAULT_WORKBOOK_READ_LIMITS, maxMarkup,
+    });
+    // Package files cost 13 + 25 + 20; each sheet has 14 tags and one equals sign.
+    expect(read(145).SheetNames).toEqual(['s1', 's2', 's3']);
+    expect(() => read(144)).toThrow(new ImportArchiveTooLargeError(145, 144, 'markup units'));
+    expect(() => read(119)).toThrow(new ImportArchiveTooLargeError(120, 119, 'markup units'));
+  });
 
   it('accepts an ordinary shared-part workbook and rejects > MAX_MULTI_SHEETS entries', () => {
     const small = sharedPartWorkbook(3);

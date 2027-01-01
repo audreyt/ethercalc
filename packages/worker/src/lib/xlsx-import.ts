@@ -1580,7 +1580,7 @@ export const DEFAULT_WORKBOOK_READ_LIMITS: WorkbookReadLimits = {
  * it, and throws as soon as a total goes over its limit. The patterns are
  * stateful and so belong to the one read.
  */
-function workbookMarkupBudget(limits: WorkbookReadLimits): (text: string) => void {
+function workbookMarkupBudget(limits: WorkbookReadLimits) {
   const sheets = { limit: limits.maxSheets, unit: 'sheets', total: 0 };
   const markup = { limit: limits.maxMarkup, unit: 'markup units', total: 0 };
   const charges = [
@@ -1592,15 +1592,30 @@ function workbookMarkupBudget(limits: WorkbookReadLimits): (text: string) => voi
     [/[<&]|_x/gi, markup, 2],
     [/=/g, markup, 1],
   ] as const;
-  return (text) => {
+  // Record just five costs. Replaying them in order preserves the first
+  // over-limit token, including partial groups with a weight above one.
+  return (text: string) => {
+    const costs: number[] = [];
     for (const [token, budget, weight] of charges) {
+      const start = budget.total;
       while (token.test(text)) {
         budget.total += weight;
         if (budget.total > budget.limit) {
           throw new ImportArchiveTooLargeError(budget.total, budget.limit, budget.unit);
         }
       }
+      costs.push(budget.total - start);
     }
+    return () => {
+      for (const [index, [, budget, weight]] of charges.entries()) {
+        const next = budget.total + costs[index]!;
+        if (next > budget.limit) {
+          const fits = Math.floor((budget.limit - budget.total) / weight);
+          throw new ImportArchiveTooLargeError(budget.total + (fits + 1) * weight, budget.limit, budget.unit);
+        }
+        budget.total = next;
+      }
+    };
   };
 }
 
@@ -1778,8 +1793,21 @@ function readWithinByteBudget(
       const lookupLimit = Math.min(MAX_WORKBOOK_LOOKUP_CHARS, limits.maxLookupChars ?? MAX_WORKBOOK_LOOKUP_CHARS);
       if (!(readLimit >= 0 && lookupLimit >= 0)) throw new RangeError('Invalid workbook budget');
       let reads = 0;
+      const chargeRead = (amount: number) => {
+        reads += amount;
+        if (reads > readLimit) throw new ImportArchiveTooLargeError(reads, readLimit);
+      };
       let lookups = 0;
       let copied = 0;
+      // Only retain one decoded part. Repeated sheet references can reuse
+      // immutable XML, but each reference still pays the entire read cost.
+      let recent: {
+        index: number;
+        recharge: () => void;
+        result: string;
+        shared: string | undefined;
+        steps: number;
+      } | undefined;
       let lastRead: string | undefined;
       let cells = -1;
       let probed = false;
@@ -1824,20 +1852,25 @@ function readWithinByteBudget(
           }
           // Each read counts twice, for the member's bytes and for its text;
           // the limit allows for both.
-          reads += size + raw.length;
-          if (reads > readLimit) {
-            throw new ImportArchiveTooLargeError(reads, readLimit);
+          chargeRead(size + raw.length);
+          if (recent && recent.index === index) {
+            recent.recharge();
+            chargeRead(recent.steps);
+          } else {
+            recent = undefined;
+            const text = sheetJsText(raw);
+            const recharge = chargeMarkup(text);
+            const parsed = odf && name === 'content.xml' ? importedOdf(text) : importedOoxml(name, text);
+            const steps = odf ? 0 : countChartCacheSteps(parsed);
+            chargeRead(steps);
+            recent = {
+              index, recharge, steps,
+              shared: parsed.includes('t="shared"') ? parsed : undefined,
+              result: odf ? parsed : markSharedFormulas(parsed),
+            };
           }
-          const text = sheetJsText(raw);
-          chargeMarkup(text);
-          const parsed = odf && name === 'content.xml' ? importedOdf(text) : importedOoxml(name, text);
-          if (parsed.includes('t="shared"')) lastRead = parsed;
-          if (!odf) {
-            reads += countChartCacheSteps(parsed);
-            if (reads > readLimit) throw new ImportArchiveTooLargeError(reads, readLimit);
-            return markSharedFormulas(parsed);
-          }
-          return parsed;
+          lastRead = recent.shared;
+          return recent.result;
         });
       }
       // SheetJS reads `cellNF` once before it starts and then once for each
