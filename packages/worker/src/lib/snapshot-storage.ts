@@ -27,6 +27,7 @@
  */
 
 import {
+  padSeq,
   STORAGE_KEYS,
   snapshotChunkKey,
 } from '@ethercalc/shared/storage-keys';
@@ -38,12 +39,23 @@ export const SNAPSHOT_CHUNK_BYTES = 100 * 1024;
 /** Defense-in-depth cap for chunk-upload metadata (about 200 MiB). */
 export const MAX_SNAPSHOT_CHUNKS = 2_048;
 /**
- * UTF-8 ceiling for a snapshot produced by a command batch: the 25 MiB
- * request-body cap that already bounds an uploaded one. Range fills and
- * accumulated edits multiply their payload, so the 1 MiB command-body cap
- * does not bound the save they leave behind.
+ * UTF-8 ceiling for any snapshot a client gets stored, as a whole save or as
+ * the result of a command batch. It equals the 25 MiB request-body cap, but
+ * that cap says nothing about the save a request ends up storing: a range
+ * fill or a run of edits multiplies its payload, an import expands shared
+ * strings and computed values, invalid UTF-8 grows when decoded, and a
+ * template copy carries no request body at all.
  */
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Key prefix for the `exportUnsaved()` text, stored in pieces by the command
+ * that stores the snapshot. With both, a room can rebuild a sheet that it
+ * could not keep in memory.
+ */
+export const UNSAVED_PREFIX = 'unsaved:';
+/** Enough for the largest sheet with every cell blank and locked. */
+export const MAX_UNSAVED_CHARS = 4 * 1024 * 1024;
 
 /** Shape of the `snapshot:meta` value when chunking is in use. */
 export interface SnapshotMeta {
@@ -124,18 +136,122 @@ export async function readSnapshot(
 }
 
 /**
- * Whether a command batch may replace the `stored` snapshot with `next`.
- * Rooms already over {@link MAX_SNAPSHOT_BYTES} (chunked migrations, edits
- * that predate the ceiling) stay editable, but can no longer grow.
+ * One formula cell in a save, split into the text up to its cached result,
+ * that result (type and value), the formula with its read-only marker, and
+ * the error text of the result.
  */
-export function isSnapshotWithinSizeLimit(
+const FORMULA_CELL =
+  /(\ncell:[A-Z]+\d+:vtf:)([^:\n]*:[^:\n]*)(:[^:\n]*(?::ro:yes)?)(:e:[^:\n]*)?/g;
+/** How the engine saves a formula whose text went over its budget. */
+const LIMIT_RESULT = 'e#VALUE!:0';
+const LIMIT_RESULT_ERROR = ':e:Formula exceeds resource limits';
+
+interface FormulaResult {
+  readonly offset: number;
+  readonly bytes: number;
+  readonly isError: boolean;
+}
+
+function formulaResults(save: string): FormulaResult[] {
+  return Array.from(save.matchAll(FORMULA_CELL), (cell) => ({
+    offset: cell.index,
+    bytes: utf8Bytes(cell[2]! + (cell[4] ?? '')),
+    isError: cell[2]!.startsWith('e'),
+  }));
+}
+
+function totalBytes(results: readonly FormulaResult[]): number {
+  return results.reduce((total, result) => total + result.bytes, 0);
+}
+
+/**
+ * What a command batch may store in place of the `stored` snapshot: `next`,
+ * a trimmed copy of it, or `null` when it is too large. Rooms already over
+ * {@link MAX_SNAPSHOT_BYTES} (chunked migrations, edits that predate the
+ * ceiling) stay editable, but can no longer grow.
+ *
+ * On a `linked` sheet the formula results repeat what other rooms contain,
+ * and whoever writes those rooms needs no access to this one. Such a batch is
+ * therefore refused over the remainder of the save alone. To make the save
+ * fit, every long error and then the longest values, one by one, are stored
+ * as the limit error. A result that is no longer than that error stays, as it
+ * does in a recalculation, so the save may end up over the ceiling by up to
+ * that much per formula; the sheet's own content can never grow into the
+ * excess.
+ */
+export function fitSnapshotToSizeLimit(
   next: string,
   stored: string | null,
-): boolean {
+  linked: boolean,
+): string | null {
+  const bytes = utf8Bytes(next);
+  if (bytes <= MAX_SNAPSHOT_BYTES) return next;
+  const storedBytes = utf8Bytes(stored ?? '');
+  const results = formulaResults(next);
+  const ownBytes = bytes - totalBytes(results);
+  if (
+    ownBytes > MAX_SNAPSHOT_BYTES &&
+    ownBytes > storedBytes - totalBytes(formulaResults(stored ?? ''))
+  ) {
+    return null;
+  }
+  let excess = bytes - Math.max(MAX_SNAPSHOT_BYTES, storedBytes);
+  if (excess <= 0) return next;
+  if (!linked) return null;
+
+  const limitBytes = LIMIT_RESULT.length + LIMIT_RESULT_ERROR.length;
+  const longest = results
+    .filter((result) => result.bytes > limitBytes)
+    .sort((a, b) => Number(b.isError) - Number(a.isError) || b.bytes - a.bytes);
+  const replaced = new Set<number>();
+  for (const result of longest) {
+    if (!result.isError && excess <= 0) break;
+    replaced.add(result.offset);
+    excess -= result.bytes - limitBytes;
+  }
+  return next.replace(
+    FORMULA_CELL,
+    (cell: string, head: string, _result, formula: string, _error, offset: number) =>
+      replaced.has(offset) ? head + LIMIT_RESULT + formula + LIMIT_RESULT_ERROR : cell,
+  );
+}
+
+export function isSnapshotWithinSizeLimit(next: string, stored: string | null): boolean {
+  if (next.length > snapshotSizeLimit(stored)) return false;
   const bytes = utf8Bytes(next);
   // Only encode the previous snapshot if the normal ceiling was crossed.
   const previous = bytes > MAX_SNAPSHOT_BYTES && stored !== null ? utf8Bytes(stored) : 0;
   return core.fits(previous, bytes, MAX_SNAPSHOT_BYTES);
+}
+
+/** Bound code units before encoding, independently of the UTF-8 ceiling. */
+export function snapshotSizeLimit(stored: string | null): number {
+  return Math.max(MAX_SNAPSHOT_BYTES, stored?.length ?? 0);
+}
+
+/** Cell properties whose text goes into a save every time they are set. */
+const CELL_TEXT_KEYS = ['datavalue', 'valuetype', 'errors', 'comment', 'cssc', 'csss', 'mod'];
+
+/**
+ * Whether the text held by `cells` could still fit a save under that ceiling.
+ * Cells filled from a single value all point at one string, and the serializer
+ * writes it out again for each of them, so ask this before creating the save.
+ */
+export function isCellTextWithinSizeLimit(
+  cells: Readonly<Record<string, unknown>>,
+  stored: string | null,
+): boolean {
+  let chars = 0;
+  const count = (text: unknown): void => {
+    if (typeof text === 'string') chars += text.length;
+  };
+  for (const cell of Object.values(cells) as Record<string, unknown>[]) {
+    for (const key of CELL_TEXT_KEYS) count(cell[key]);
+    // A formula left behind on a cell that now holds a plain value is not saved.
+    if (cell['datatype'] === 'f' || cell['datatype'] === 'c') count(cell['formula']);
+  }
+  if (chars <= MAX_SNAPSHOT_BYTES) return true;
+  return chars <= snapshotSizeLimit(stored);
 }
 
 /**
@@ -157,11 +273,11 @@ export function snapshotEntries(snapshot: string): Record<string, unknown> {
   }
   const chunks = chunkString(snapshot, SNAPSHOT_CHUNK_BYTES);
   // Defense in depth only: `#postSnapshotChunk` already refuses uploads
-  // declaring more than MAX_SNAPSHOT_CHUNKS chunks, command batches are held
-  // to `isSnapshotWithinSizeLimit`, and every other caller is bounded by the
-  // 25 MiB request-body cap, so no reachable input reaches 200 MiB. The
-  // chunker is O(n) over code units; this guard is a hard ceiling, not a
-  // performance hot path.
+  // declaring more than MAX_SNAPSHOT_CHUNKS chunks, and RoomDO holds the
+  // saves a client causes (command batches, uploads, imports, copies) to
+  // `isSnapshotWithinSizeLimit`, so no client input reaches 200 MiB; operator
+  // seeds are not held to that limit. The chunker is O(n) over code units;
+  // this guard is a hard ceiling, not a performance hot path.
   /* istanbul ignore next -- @preserve: unreachable below the upload caps */
   if (chunks.length > MAX_SNAPSHOT_CHUNKS) {
     throw new RangeError('snapshot exceeds chunk limit');
@@ -176,6 +292,24 @@ export function snapshotEntries(snapshot: string): Record<string, unknown> {
     out[snapshotChunkKey(i)] = chunks[i];
   }
   return out;
+}
+
+/**
+ * Storage entries holding `unsaved` in pieces (no entries when it is null),
+ * plus the keys left over from a longer earlier text that the new pieces do
+ * not replace and that the caller therefore has to delete.
+ */
+export async function unsavedEntries(
+  storage: DurableObjectStorage,
+  unsaved: string | null,
+): Promise<{ entries: Record<string, string>; stale: string[] }> {
+  const chunks = unsaved === null ? [] : chunkString(unsaved, SNAPSHOT_CHUNK_BYTES);
+  const key = (i: number): string => UNSAVED_PREFIX + padSeq(i);
+  const leftover = await storage.list({ prefix: UNSAVED_PREFIX, start: key(chunks.length) });
+  return {
+    entries: Object.fromEntries(chunks.map((chunk, i) => [key(i), chunk])),
+    stale: [...leftover.keys()],
+  };
 }
 
 /**
@@ -255,6 +389,6 @@ function chunkString(s: string, maxBytes: number): string[] {
  * same code path runs inside the DO, where `Buffer` is only available
  * via the `nodejs_compat` flag.
  */
-function utf8Bytes(s: string): number {
+export function utf8Bytes(s: string): number {
   return new TextEncoder().encode(s).byteLength;
 }

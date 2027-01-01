@@ -180,6 +180,16 @@ export interface Env {
   readonly ETHERCALC_ROOM_CREATE_LIMIT?: string;
 
   /**
+   * Says who wrote `CF-Connecting-IP`, and so whether the per-IP limiters
+   * key on it or on the rightmost `X-Forwarded-For` hop. Not bound on
+   * Cloudflare → the header is the platform's and wins. Bound by
+   * `workerd/config.capnp`; bound but unset or false-like → never read.
+   * `bin/ethercalc` sets `fallback` unless told otherwise. See
+   * `src/lib/rate-limit.ts`.
+   */
+  readonly ETHERCALC_TRUST_CF_CONNECTING_IP?: string | null;
+
+  /**
    * When truthy, honour Sandstorm `X-Sandstorm-Permissions` (SH-6).
    * Set by `run_grain.sh`; inert on Cloudflare/Docker self-host.
    */
@@ -189,10 +199,22 @@ export interface Env {
    * Most rooms that may be awake at once under standalone workerd, where
    * every awake room holds three of the process's file descriptors. Bound
    * by `workerd/config.capnp` and set by the launchers from `ulimit -n`;
-   * bound but unset → 300. Not bound on Cloudflare → no limit. See
+   * bound but unset → 282. Not bound on Cloudflare → no limit. See
    * `src/lib/live-rooms.ts`.
    */
   readonly ETHERCALC_LIVE_ROOM_LIMIT?: string | null;
+
+  /**
+   * Passed by `bin/ethercalc` only: under `wrangler dev` one workerd process
+   * serves every room too, yet `wrangler.toml` binds no live-room limit.
+   */
+  readonly ETHERCALC_SINGLE_PROCESS?: string;
+  /**
+   * Marks a Worker that runs inside a local workerd process. A fixed value
+   * bound by `workerd/config.capnp` and by `bin/ethercalc`, never by an
+   * operator and never on Cloudflare. Read by `src/lib/ws-lifeline.ts`.
+   */
+  readonly ETHERCALC_SELF_HOSTED?: string;
 }
 
 /** Shared Hono binding and request-local identity types for every route. */

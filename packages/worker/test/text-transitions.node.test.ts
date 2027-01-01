@@ -51,7 +51,7 @@ function resume(from: Reader, chunk: Uint8Array, format: 'csv' | 'tsv'): Reader 
       s.quoted = false;
     }
     if (held === 'cr' && byte === 10) continue;
-    if (!s.quoted && (byte === 44 || (format === 'tsv' && byte === 9))) {
+    if (!s.quoted && byte === (format === 'tsv' ? 9 : 44)) {
       s.columns++;
       s.field = 0;
     } else if (!s.quoted && (byte === 10 || byte === 13)) {
@@ -63,7 +63,7 @@ function resume(from: Reader, chunk: Uint8Array, format: 'csv' | 'tsv'): Reader 
       s.peak = Math.max(s.peak, ++s.field);
       if (byte === 34) {
         if (s.quoted) s.held = 'quote';
-        else s.quoted = true;
+        else if (format === 'csv' || s.field === 1) s.quoted = true;
       }
     }
   }
@@ -96,7 +96,7 @@ function expectMeasured(input: Uint8Array, format: 'csv' | 'tsv', reader: Reader
 }
 
 function generatedSplitInputs(separator: string): string[] {
-  let inputs = [''];
+  let inputs = separator === '\t' ? ['', 'a,'] : [''];
   for (let i = 0; i < 4; i++) {
     inputs = inputs.flatMap((text) => ['"', separator, '\r', '\n', 'x'].map((ch) => text + ch));
   }
@@ -130,8 +130,8 @@ function assertSplitsAgree(format: 'csv' | 'tsv', texts: readonly string[]): voi
 const SPLIT_INPUT_CHUNK = 50;
 
 describe('text import transitions', () => {
-  it.each([['csv', ','], ['tsv', '\t']] as const)('%s generated split corpus has 625 strings', (_format, separator) => {
-    expect(generatedSplitInputs(separator)).toHaveLength(625);
+  it.each([['csv', ','], ['tsv', '\t']] as const)('%s generated split corpus includes all four-byte combinations', (_format, separator) => {
+    expect(generatedSplitInputs(separator)).toHaveLength(separator === '\t' ? 1250 : 625);
   });
 
   it.each(

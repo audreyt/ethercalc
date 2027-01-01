@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import cliPolicy from '../b2r/kernel.mjs';
 
-import { buildLaunchPlan, formatSocketAddr } from '../src/map.ts';
+import { buildLaunchPlan, formatSocketAddr, standaloneRoomLimit } from '../src/map.ts';
 import { CliError } from '../src/parse.ts';
 
 describe('formatSocketAddr', () => {
@@ -204,4 +204,14 @@ describe('buildLaunchPlan — delegates policy decisions to proved Bend kernel',
     vi.spyOn(cliPolicy, 'roomIndexDefault').mockReturnValue(0);
     expect(buildLaunchPlan({}).env['ETHERCALC_DISABLE_ROOM_INDEX']).toBeUndefined();
   });
+});
+
+it('bounds the standalone default by the soft limit, host memory and an upper ceiling', () => {
+  const gib = 1024 ** 3;
+  expect(standaloneRoomLimit('1024\n', 8*gib)).toBe('282');
+  expect(standaloneRoomLimit('unlimited', 8*gib)).toBe('512');
+  expect(standaloneRoomLimit('unlimited', 64*gib)).toBe('1024');
+  expect(standaloneRoomLimit(null, 8*gib)).toBe('282');
+  expect(standaloneRoomLimit('0', 8*gib)).toBe('282');
+  expect(standaloneRoomLimit('1', 8*gib)).toBe('1');
 });

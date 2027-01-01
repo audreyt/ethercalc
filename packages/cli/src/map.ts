@@ -214,3 +214,12 @@ const IPV4_LOOPBACK_RE =
 function isLoopbackHost(host: string): boolean {
   return host === 'localhost' || host === '::1' || IPV4_LOOPBACK_RE.test(host);
 }
+
+/** Default for native workerd when the operator did not set a room limit. */
+export function standaloneRoomLimit(softLimit: string | null, memoryBytes: number): string {
+  const raw = softLimit?.trim();
+  const files = raw === 'unlimited' ? 1048576 : Number(raw);
+  const slots = Number.isSafeInteger(files) && files > 0 ? Math.floor(files * 8 / 29) : 282;
+  const memorySlots = Math.floor(memoryBytes / (16 * 1024 * 1024));
+  return String(Math.max(1, Math.min(1024, slots, memorySlots)));
+}

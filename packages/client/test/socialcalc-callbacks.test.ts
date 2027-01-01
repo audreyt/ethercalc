@@ -1,12 +1,16 @@
-import { describe, expect, it } from 'vite-plus/test';
-import { MAX_CROSS_SHEET_REFS } from '@ethercalc/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+import { MAX_CROSS_SHEET_REFS, MAX_WS_ROOM_CHARS } from '@ethercalc/shared';
+import { installFormulaLimits } from '../../socialcalc-headless/src/formula-limits.ts';
+import { createSocialCalcFactory } from '../../socialcalc-headless/src/socialcalc.bundled.ts';
 import {
   parseQuery,
   installCallbacks,
   installBroadcast,
   installRecalcLoader,
   uninstallCallbacks,
+  RECALC_ALLOWANCE_MS,
 } from '../src/socialcalc-callbacks.ts';
+import type { SheetObject, SocialCalcGlobal, SpreadsheetLike } from '../src/types.ts';
 import { makeSocialCalc, makeEditor, makeSheet } from './mock-socialcalc.ts';
 
 describe('parseQuery', () => {
@@ -23,11 +27,21 @@ describe('parseQuery', () => {
   });
   it('ignores empty key entries', () => {
     expect(parseQuery('&a=1&')).toEqual({ a: '1' });
+    expect(parseQuery('=x&a=1')).toEqual({ a: '1' });
   });
-  it('skips malformed encoding and prototype-shaped keys', () => {
+  it('skips prototype-shaped keys', () => {
     expect(
-      parseQuery('?ok=1&bad=%E0%A4%A&__proto__=x&constructor=y&after=2'),
+      parseQuery('?ok=1&__proto__=x&prototype=z&constructor=y&after=2'),
     ).toEqual({ ok: '1', after: '2' });
+  });
+  it('keeps the first of a repeated key, as the entry route does', () => {
+    expect(parseQuery('?auth=1&auth=0')).toEqual({ auth: '1' });
+    expect(parseQuery('?%61uth=0&auth=1')).toEqual({ auth: '0' });
+    expect(parseQuery('?auth&auth=0')).toEqual({ auth: '' });
+  });
+  it('keeps a key whose value is malformed, as the entry route does', () => {
+    expect(parseQuery('?view=%zz&auth=0')).toEqual({ view: '%zz', auth: '0' });
+    expect(parseQuery('?bad=%E0%A4%A&after=2')).toEqual({ bad: '\uFFFD%A', after: '2' });
   });
 });
 
@@ -473,7 +487,7 @@ describe('installRecalcLoader', () => {
     const sc = makeSocialCalc();
     const calls: Array<[string, Record<string, unknown> | undefined]> = [];
     const b = (t: string, d?: Record<string, unknown>): void => void calls.push([t, d]);
-    installRecalcLoader(sc, b);
+    installRecalcLoader(sc, b, () => true, () => {});
     sc.RecalcInfo.LoadSheet!('MYROOM');
     expect(calls).toEqual([['ask.recalc', { room: 'myroom' }]]);
   });
@@ -482,7 +496,7 @@ describe('installRecalcLoader', () => {
     const sc = makeSocialCalc();
     const rooms: unknown[] = [];
     const b = (_t: string, d?: Record<string, unknown>): void => void rooms.push(d?.room);
-    installRecalcLoader(sc, b);
+    installRecalcLoader(sc, b, () => true, () => {});
     const names = Array.from({ length: MAX_CROSS_SHEET_REFS + 5 }, (_, i) => `Sheet-${i}`);
     for (const name of names) sc.RecalcInfo.LoadSheet!(name);
     const admitted = names.slice(0, MAX_CROSS_SHEET_REFS).map((name) => name.toLowerCase());
@@ -493,6 +507,189 @@ describe('installRecalcLoader', () => {
     sc.RecalcInfo.LoadSheet!('SHEET-0');
     sc.RecalcInfo.LoadSheet!(names[MAX_CROSS_SHEET_REFS]!);
     expect(rooms).toEqual([...admitted, 'sheet-0']);
+  });
+
+  describe('on the SocialCalc engine', () => {
+    type Page = SocialCalcGlobal & {
+      SpreadsheetControl: new () => SpreadsheetLike;
+      RecalcInfo: { firstRenderScheduled: boolean };
+      RecalcSetTimeout: () => void;
+    };
+    type Cells = Record<string, { datavalue: unknown }>;
+    const names = [...'abcdefghijklmnop'];
+    const fixed = names.map((name) => `"${name}"!A1`);
+    // The sheet name of each reference is computed from the value of the one
+    // above it, so a recalculation can discover only one new name.
+    const chained = names.map((name, row) => `(IF(${row ? `B${row}` : 1},"${name}"))!A1`);
+    // DDB loops once per period: this uses up `iterations` of the 10,000 that
+    // one recalculation is allowed.
+    const spend = (iterations: number): string => `DDB(1,0,10000,${iterations})`;
+
+    /**
+     * Open room `home` in a tab. As the real server does, every `ask.recalc`
+     * is answered with the save of the room itself, whatever name was asked.
+     */
+    function openTab(formulas: string[], { manual = false, renderMs = 0 } = {}) {
+      const save =
+        'version:1.5\ncell:A1:v:1\n' +
+        formulas.map((f, row) => `cell:B${row + 1}:vtf:e#REF!:0:${f.replaceAll(':', '\\c')}\n`).join('') +
+        `sheet:c:2:r:${formulas.length}${manual ? ':recalc:off' : ''}\n`;
+      const page = createSocialCalcFactory() as unknown as Page;
+      installFormulaLimits(page);
+      page._room = 'Home';
+      page.RecalcInfo.firstRenderScheduled = true;
+      let timer = false;
+      page.RecalcSetTimeout = () => void (timer = true);
+      page.DoRenderStep = () => vi.advanceTimersByTime(renderMs);
+      const started: SheetObject[] = [];
+      const recalcSheet = page.RecalcSheet!;
+      page.RecalcSheet = (sheet) => {
+        if (page.RecalcInfo.currentState === 0) started.push(sheet);
+        recalcSheet(sheet);
+      };
+      const asked: string[] = [];
+      installRecalcLoader(page, (_type, data) => asked.push(data!.room as string), () => true, () => {});
+      const ss = new page.SpreadsheetControl();
+      ss.ParseSheetSave(save);
+      const sheet = ss.context.sheetobj;
+      Object.assign(sheet, { statuscallback: null });
+      const run = (): void => {
+        while (timer) {
+          timer = false;
+          page.RecalcTimerRoutine!();
+        }
+        page.DoRenderStep!();
+      };
+      let answered = 0;
+      const answer = (): void => {
+        const room = asked[answered++]!;
+        page.RecalcInfo.LoadSheetReply!(room, page.Formula!.AddSheetToCache!(room, save), sheet);
+      };
+      const tab = {
+        page,
+        sheet,
+        asked,
+        answer,
+        run,
+        edit(): void {
+          page.RecalcSheet!(sheet);
+          run();
+        },
+        answerOneByOne(): void {
+          while (answered < asked.length) {
+            answer();
+            run();
+          }
+        },
+        values: () => formulas.map((_, row) => (sheet.cells as Cells)[`B${row + 1}`]!.datavalue),
+        runs: () => started.filter((s) => s === sheet).length,
+        copies: () => started.filter((s) => s !== sheet),
+      };
+      tab.edit();
+      return tab;
+    }
+
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    it('recalculates the copies, then the sheet once, when all replies are in', () => {
+      for (const references of [fixed, chained]) {
+        const tab = openTab(references);
+        tab.answerOneByOne();
+        expect(tab.values()).toEqual(names.map(() => 1));
+        expect(tab.copies()).toHaveLength(16);
+        expect(tab.runs()).toBe(2);
+      }
+    });
+
+    it('follows names that only the sheet itself reveals while that is cheap', () => {
+      const tab = openTab(chained, { manual: true });
+      tab.answerOneByOne();
+      expect(tab.values()).toEqual(names.map(() => 1));
+      expect(tab.copies()).toEqual([]);
+    });
+
+    it('does not let each reply buy a set of formula budgets', () => {
+      for (const manual of [false, true]) {
+        const tab = openTab([...chained, spend(9_999)], { manual });
+        tab.answerOneByOne();
+        expect(tab.copies()).toHaveLength(manual ? 0 : 1);
+        expect(tab.runs()).toBe(2);
+        expect(tab.values().at(-1)).toBeCloseTo(0, 3);
+
+        // An edit opens a new allowance for the replies that follow it.
+        tab.edit();
+        tab.answerOneByOne();
+        expect(tab.copies()).toHaveLength(manual ? 0 : 2);
+        expect(tab.runs()).toBe(4);
+      }
+    });
+
+    it('adds up what cheaper recalculations spend', () => {
+      const tab = openTab([...chained, spend(2_000)], { manual: true });
+      tab.answerOneByOne();
+      expect(tab.runs()).toBe(4);
+    });
+
+    it('counts the time taken by work that no budget meters', () => {
+      const tab = openTab(chained, { manual: true, renderMs: RECALC_ALLOWANCE_MS / 2 });
+      tab.answerOneByOne();
+      expect(tab.runs()).toBe(3);
+    });
+
+    it('gives a costly sheet whole budgets, and the copy of itself the first turn', () => {
+      const tab = openTab(['"x"!A1', '"home"!A1*2', '"home"!B2+1', spend(10_000)]);
+      tab.answerOneByOne();
+      expect(tab.values().slice(0, 3)).toEqual([1, 2, 3]);
+      expect(tab.values()[3]).toBeCloseTo(0, 3);
+      expect(tab.copies()).toHaveLength(1);
+      expect(tab.runs()).toBe(2);
+    });
+
+    it('waits for a running recalculation, and repeats one that came before the copies', () => {
+      const tab = openTab(['"a"!A1*2', '"a"!B1+"b"!A1']);
+      tab.answer();
+      tab.edit();
+      tab.page.RecalcSheet!(tab.sheet);
+      tab.page.RecalcSheet!(tab.sheet);
+      tab.answer();
+      expect(tab.copies()).toEqual([]);
+      tab.run();
+      expect(tab.values()).toEqual([2, 3]);
+      expect(tab.runs()).toBe(5);
+    });
+
+    it('asks at once for every sheet a formula spells out', () => {
+      const count = (name: string): string => `COUNTIF(${name}!A1:A1,1)`;
+      const long = 'x'.repeat(MAX_WS_ROOM_CHARS + 1);
+      const tab = openTab(
+        [
+          '"c"',
+          ['"a"', 'other', 'B1', '"A"'].map(count).join('+'),
+          ['"d"', '"a"', '""', 'Z9', `"${long}"`].map(count).join('+'),
+          `"${long}"!A1`,
+          spend(10_000),
+        ],
+        { manual: true },
+      );
+      expect(tab.asked).toEqual(['a', 'other', 'c', 'd']);
+      for (let reply = 0; reply < 4; reply += 1) tab.answer();
+      tab.run();
+      expect(tab.values()[1]).toBe(4);
+    });
+
+    it('survives a sheet name that cannot be evaluated', () => {
+      const tab = openTab(['"a"!A1+other!A1']);
+      delete tab.page.Formula!.SheetCache!.sheets!.a;
+      const { OperandAsSheetName } = tab.page.Formula!;
+      tab.page.Formula!.OperandAsSheetName = (sheet, operand) => {
+        if (operand.at(-1)!.type === 'name') throw new Error('boom');
+        return OperandAsSheetName!(sheet, operand);
+      };
+      tab.edit();
+      expect(tab.asked).toEqual(['a', 'other', 'a']);
+      expect(tab.values()).toEqual([0]);
+    });
   });
 });
 
@@ -556,4 +753,23 @@ describe('uninstallCallbacks', () => {
     expect(sc.OrigSizeSSDiv).toBeUndefined();
     expect(sc.OrigScheduleSheetCommands).toBeUndefined();
   });
+});
+
+it('only looks up names admitted by the sheet request policy', () => {
+  const sc = makeSocialCalc();
+  const lookup = vi.fn((name:string) => name);
+  sc.Formula = { FindInSheetCache: lookup };
+  installRecalcLoader(sc, vi.fn(), () => true, vi.fn());
+  expect(sc.Formula.FindInSheetCache!('Book')).toBe('Book');
+  expect(sc.Formula.FindInSheetCache!('x'.repeat(10000))).toBeNull();
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
+it('keeps browser email callbacks local and returns no pending commands', () => {
+  const sc = makeSocialCalc();
+  sc.TriggerIoAction = { Email: vi.fn() };
+  const broadcast = vi.fn();
+  installCallbacks(sc, {broadcast});
+  expect(sc.TriggerIoAction.Email!()).toEqual([]);
+  expect(broadcast).not.toHaveBeenCalled();
 });

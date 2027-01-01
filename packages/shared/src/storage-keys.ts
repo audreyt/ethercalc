@@ -29,10 +29,17 @@ export const STORAGE_KEYS = {
   /**
    * Number — ms since epoch. Updated on every snapshot write. The
    * housekeeping alarm also sets it once on a room that has stored keys
-   * but no timestamp (chat / cursors only), so `ETHERCALC_EXPIRE` has a
-   * clock to run against.
+   * but no timestamp (chat / cursors / append reservations only), so
+   * `ETHERCALC_EXPIRE` has a clock to run against.
    */
   metaUpdatedAt: "meta:updated_at",
+  /**
+   * String — the room's raw name (as typed, not URI-encoded), i.e. the
+   * value its D1 rows are keyed by. Write paths store it only when D1 is
+   * bound; the housekeeping alarm, which is never handed the name, reads
+   * it back to remove those rows when `ETHERCALC_EXPIRE` lapses.
+   */
+  metaName: "meta:name",
   /**
    * String — room access mode. Absent on legacy/public rooms (the
    * default). Set to `'private'` by `POST /_do/init-private`.

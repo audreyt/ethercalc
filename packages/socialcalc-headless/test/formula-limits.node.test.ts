@@ -1009,3 +1009,50 @@ describe('withSharedRecalcBudget', () => {
     expect(withSharedRecalcBudget({}, () => 'done')).toBe('done');
   });
 });
+it("limits direct references independently of rectangles without keeping edges", () => {
+  const raw = createSocialCalcFactory();
+  installFormulaLimits(raw, 1);
+  const host = raw as unknown as {
+    RecalcDirectAllowed: (s: string, p: object) => boolean;
+    RecalcRangeAllowed: (r: object, p: object) => boolean;
+  };
+  const range = {
+    cr1: { row: 1, col: 1 },
+    cr2: { row: 100000, col: 2 },
+    r1: 1,
+    c1: 1,
+    r2: 100000,
+    c2: 2,
+  };
+  expect(host.RecalcDirectAllowed("A1", {})).toBe(true);
+  for (let i = 0; i < 50; i++) expect(host.RecalcRangeAllowed(range, {})).toBe(true);
+  expect(host.RecalcRangeAllowed(range, {})).toBe(false);
+  expect(host.RecalcDirectAllowed("A2", {})).toBe(true);
+  const small = createSocialCalcFactory();
+  installFormulaLimits(small, 1 / 10000000);
+  const one = small as unknown as typeof host;
+  expect(one.RecalcDirectAllowed("A1", {})).toBe(true);
+  expect(one.RecalcDirectAllowed("A2", {})).toBe(false);
+  const sheet = createSpreadsheet();
+  expect(
+    sheet.executeCommand("set A1 value n 10\nset A2 formula A1+1\nset A3 formula SUM(A1:A2)"),
+  ).toBe(true);
+  expect((sheet.exportCell("A3") as CellResult).datavalue).toBe(21);
+});
+
+it('shares sibling text credit across sheets without resetting ordinary text reads', () => {
+  const host = createSocialCalcFactory() as unknown as {
+    ChargeTextRead(s: string): void;
+    Formula: { AddSheetToCache(name: string, save: string): { cells: Record<string, CellResult> } };
+  };
+  installFormulaLimits(host, 1 / 1_000_000);
+  host.ChargeTextRead('x'.repeat(64));
+  const load = (name: string) => host.Formula.AddSheetToCache(name,
+    `version:1.5\ncell:A1:t:${'a'.repeat(32)}\nsheet:c:1:r:1\n`).cells;
+  const a = load('first');
+  const b = load('second');
+  expect(a.A1?.datavalue).toBe('a'.repeat(32));
+  expect(b.A1?.datavalue).toBe('a'.repeat(32));
+  expect(() => a.A1).toThrow('Formula exceeds resource limits');
+  expect(() => host.ChargeTextRead('x'.repeat(64))).toThrow('Formula exceeds resource limits');
+});

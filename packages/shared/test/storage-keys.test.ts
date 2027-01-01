@@ -20,6 +20,7 @@ describe('STORAGE_KEYS', () => {
       snapshotMeta: 'snapshot:meta',
       snapshotChunkPrefix: 'snapshot:chunk:',
       metaUpdatedAt: 'meta:updated_at',
+      metaName: 'meta:name',
       metaAccess: 'meta:access',
       metaAcl: 'meta:acl',
       metaParent: 'meta:parent',

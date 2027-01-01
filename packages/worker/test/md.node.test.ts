@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vite-plus/test';
 
-import { csvToMarkdown, renderMarkdownTable } from '../src/lib/md.ts';
+import { ExportSizeError } from '@ethercalc/socialcalc-headless';
+
+import { ExportWriter } from '../src/lib/export-writer.ts';
+import { renderMarkdownTable as renderChunks } from '../src/lib/md.ts';
+
+const renderMarkdownTable = (grid: string[][], out?: ExportWriter): string =>
+  Buffer.concat(renderChunks(grid, out)).toString();
 
 /**
  * Pure unit tests for the GFM markdown renderer.
@@ -96,23 +102,22 @@ describe('renderMarkdownTable', () => {
   it('replaces lone CR with <br>', () => {
     expect(renderMarkdownTable([['a\rb']])).toBe('| a<br>b |\n| --- |');
   });
-});
 
-describe('csvToMarkdown', () => {
-  it('is equivalent to parseCSV + renderMarkdownTable', () => {
-    // End-to-end: compose via the public API.
-    expect(csvToMarkdown('a,b\n1,2\n')).toBe(
-      '| a | b |\n| --- | --- |\n| 1 | 2 |',
+  it('splits autolinks next to escaped characters and only there', () => {
+    expect(renderMarkdownTable([['*@@ @', 'a:/b//c', 'ww.a', ':///', 'a\n@']])).toBe(
+      '| \\*<wbr/>@<wbr/>@ @ | a:/b//c | ww.a | :<wbr/>/// | a<br>@ |\n| --- | --- | --- | --- | --- |',
     );
   });
 
-  it('handles empty CSV', () => {
-    expect(csvToMarkdown('')).toBe('');
+  it('renders more rows than a call takes arguments', () => {
+    const table = renderMarkdownTable(Array.from({ length: 200_000 }, () => ['a']));
+    expect(table).toBe(`| a |\n| --- |${'\n| a |'.repeat(199_999)}`);
   });
 
-  it('handles quoted CSV with commas', () => {
-    expect(csvToMarkdown('"a,b",c\n1,2\n')).toBe(
-      '| a,b | c |\n| --- | --- |\n| 1 | 2 |',
+  it('stops once the escapes outgrow their budget', () => {
+    expect(renderMarkdownTable([['a@'], ['*']], new ExportWriter(7))).toBe(
+      '| a<wbr/>@ |\n| --- |\n| \\* |',
     );
+    expect(() => renderMarkdownTable([['a@'], ['*']], new ExportWriter(6))).toThrow(ExportSizeError);
   });
 });

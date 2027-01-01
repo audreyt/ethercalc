@@ -386,3 +386,24 @@ describe('parseServerMessage', () => {
     expect(parseServerMessage('not json')).toBeNull();
   });
 });
+it("negotiates receipts and admits only positive safe sequence numbers", () => {
+  const base = { room: "r", user: "u" };
+  expect(parseClientMessageValue({ ...base, type: "ask.log", receipts: true })).toMatchObject({
+    receipts: true,
+  });
+  const edit = { ...base, type: "execute", cmdstr: "set A1 value n 5" };
+  expect(parseClientMessageValue({ ...edit, receipt: 7 })).toMatchObject({ receipt: 7 });
+  for (const receipt of [0, "7", 0.5])
+    expect(parseClientMessageValue({ ...edit, receipt })).toBeNull();
+});
+it("keeps bounded receive checkpoints separate from presence events", () => {
+  const msg = { type: "ask.ecell", user: "u", room: "r" };
+  expect(parseClientMessageValue({ ...msg, received: "x" })).toEqual(msg);
+  const checkpoint = { ...msg, received: "x".repeat(36) };
+  expect(parseClientMessageValue(checkpoint)).toEqual(checkpoint);
+});
+
+import { siblingRecords } from "../src/messages.ts";
+it("counts stored records with or without a final newline", () => {
+  expect(["", "a", "a\n", "a\r\nb", "a\nb\n"].map(siblingRecords)).toEqual([0, 1, 1, 2, 2]);
+});

@@ -86,8 +86,9 @@ vp run @ethercalc/oracle-harness#replay \
 
 Pinning `wrangler.toml` keeps a prior Vite deploy redirect from serving a stale
 `dist/` bundle during local replay. `--worker-divergences` accepts the keyless
-worker's anonymous `DELETE` 403 and the missing `stopHuddle` broadcast. Leave
-it off when replaying against the legacy oracle.
+worker's anonymous `DELETE` 403, the missing `stopHuddle` broadcast and cell
+JSON without `displaystring`. Leave it off when replaying against the legacy
+oracle.
 
 
 

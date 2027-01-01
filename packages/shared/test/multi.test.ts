@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 import {
+  holdsLiteral,
   isSafeMultiSheetLink,
   isWorkbookChildLink,
   MAX_MULTI_SHEET_LINK_LENGTH,
@@ -70,4 +71,11 @@ describe('multi-sheet trust policy', () => {
     expect(isWorkbookChildLink('/book.01', 'book')).toBe(false);
     expect(isWorkbookChildLink('/book.1.extra', 'book')).toBe(false);
   });
+});
+
+it('distinguishes literal titles from formula results and absent cells', () => {
+  expect(holdsLiteral({ datatype: 't', datavalue: '表' }, '表')).toBe(true);
+  expect(holdsLiteral({ datatype: 'f', datavalue: '表' }, '表')).toBe(false);
+  expect(holdsLiteral({ datatype: 't', datavalue: '表' }, '書')).toBe(false);
+  expect(holdsLiteral(null, '表')).toBe(false);
 });

@@ -23,11 +23,12 @@
  * their TOC rows are committed. Private replacements choose unused child
  * names when an existing room cannot be safely reused.
  */
+import { reserveConversion } from '../lib/import-capacity.ts';
 import type { Context, Hono } from "hono";
 
 import type { Env, EtherCalcHonoEnv } from "../env.ts";
 import { verifyAuth } from "../lib/auth.ts";
-import { doFetch } from "../lib/do-dispatch.ts";
+import { doFetch, paceRoomVisit } from "../lib/do-dispatch.ts";
 import { encodeRoom, isValidRoomName } from "../lib/room-name.ts";
 import { getFreshSessionPrincipal, getSessionPrincipal } from "../lib/session-middleware.ts";
 import type { SessionPrincipal } from "../lib/session.ts";
@@ -77,6 +78,21 @@ async function parentedProtocolFetch(
   } catch {
     return null;
   }
+}
+
+/**
+ * The runtime abandons a request once its client has disconnected, and an
+ * import now takes more than one event-loop turn. Hold it open to the end:
+ * a dropped connection must not leave a workbook replaced by halves, nor a
+ * reservation that nobody commits.
+ */
+function finishWithoutClient<T>(c: Context<EtherCalcHonoEnv>, work: Promise<T>): Promise<T> {
+  try {
+    c.executionCtx.waitUntil(work.catch(() => undefined));
+  } catch {
+    // Called without an ExecutionContext (bare `app.fetch`): no request is dropped there.
+  }
+  return work;
 }
 
 /**
@@ -218,7 +234,7 @@ async function preferredPrivateFirstIndex(
   base: string,
   principal: SessionPrincipal | null,
 ): Promise<number | Response> {
-  const toc = await parentedProtocolFetch(env, base, "/_do/csv.json", {}, principal);
+  const toc = await parentedProtocolFetch(env, base, "/_do/csv.json?toc=1", {}, principal);
   if (toc === null) return parentedChildSkewResponse();
   if (toc.status === 404) return 1;
   const denied = await authVerdict(toc);
@@ -250,14 +266,15 @@ function freshPrivateFirstIndex(): number {
 }
 
 async function probePrivateChildren(
-  env: Env,
+  c: Context<EtherCalcHonoEnv>,
   base: string,
-  principal: SessionPrincipal | null,
   subSheets: ReadonlyArray<{ readonly subroom: string }>,
 ): Promise<"available" | "occupied" | Response> {
   for (const { subroom } of subSheets) {
+    await paceRoomVisit();
+    const principal = await getFreshSessionPrincipal(c);
     const probe = await parentedProtocolFetch(
-      env,
+      c.env,
       subroom,
       "/_do/child-snapshot",
       {
@@ -283,12 +300,30 @@ async function probePrivateChildren(
   return "available";
 }
 
+// Keep small payloads wire-compatible. Large saves travel unescaped so a
+// second JSON string and its decoded object never coexist with the workbook.
+export function childUpload(parent: string, snapshot: string, requestId?: string): RequestInit {
+  const mode = requestId ? 'create' : 'replace';
+  const headers = new Headers();
+  if (requestId) headers.set('X-EC-Allocation', requestId);
+  if (snapshot.length <= 65536) {
+    headers.set('Content-Type', 'application/json');
+    return {method:'POST', headers, body:JSON.stringify({parent, snapshot, mode})};
+  }
+  headers.set('Content-Type', 'application/x-ethercalc-sheet');
+  headers.set('X-EC-Child-Parent', encodeRoom(parent));
+  headers.set('X-EC-Child-Mode', mode);
+  // In Unicode mode this matches isolated surrogate code units only.
+  return {method:'POST', headers, body:snapshot.replace(/[\uD800-\uDFFF]/gu, '\uFFFD')};
+}
+
 async function reserveInitializeCommit(
   c: Context<EtherCalcHonoEnv>,
   base: string,
   requestId: string,
   titles: readonly string[],
   materializeSaves: (firstIndex: number) => readonly string[],
+  seed?: true,
 ): Promise<{ ok: true; sheets: CommittedSheet[] } | { ok: false; response: Response }> {
   const env = c.env;
   // Every room answers in its own time, the caller's access check included,
@@ -304,6 +339,7 @@ async function reserveInitializeCommit(
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
         phase: "reserve",
+        seed,
         requestId,
         // `sheets` is intentionally incompatible with the old one-phase
         // `{titles}` contract, which would publish TOC rows too early.
@@ -386,20 +422,16 @@ async function reserveInitializeCommit(
   }
   for (let index = 0; index < sheets.length; index++) {
     const sheet = sheets[index]!;
+    // The parent verifies the surviving child's immutable parent before
+    // publishing. Do not write an empty sheet over it or change its owner.
+    if (seed && 'recover' in allocation && allocation.recover === true) continue;
+    await paceRoomVisit();
     principal = await getFreshSessionPrincipal(c);
     const child = await parentedProtocolFetch(
       env,
       sheet.subroom,
       "/_do/child-snapshot",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          parent: base,
-          snapshot: saves[index] ?? "",
-          mode: "create",
-        }),
-      },
+      childUpload(base, saves[index] ?? "", requestId),
       principal,
     );
     if (child === null) {
@@ -415,6 +447,19 @@ async function reserveInitializeCommit(
         ok: false,
         response: new Response(await child.text().catch(() => "import failed"), {
           status: child.status >= 400 ? child.status : 500,
+          headers: { "Content-Type": TEXT_CT },
+        }),
+      };
+    }
+    // Every upload reserves under a fresh request id. A child that existed
+    // before it is therefore a sheet missing from the TOC, and that child
+    // kept its own content instead of storing the upload.
+    const initialized = (await child.json().catch(() => null)) as { created?: unknown } | null;
+    if (saves[index] && initialized?.created === false) {
+      return {
+        ok: false,
+        response: new Response("Child room is occupied", {
+          status: 409,
           headers: { "Content-Type": TEXT_CT },
         }),
       };
@@ -510,9 +555,15 @@ async function importWorkbook(
   let principal = await getSessionPrincipal(c);
   const { isPrivate, errorResponse } = await getParentAccessInfo(env, base, principal, suppliedAuth);
   if (errorResponse) return errorResponse;
+  const busy = reserveConversion(bytes.byteLength);
+  if (busy) return busy;
 
   let firstIndex = 1;
   if (isPrivate) {
+    // The access check waited on the parent room, long enough perhaps for a
+    // sign-out. The TOC read and every probe below confirm the session again,
+    // as the writes further down already do.
+    principal = await getFreshSessionPrincipal(c);
     const preferred = await preferredPrivateFirstIndex(env, base, principal);
     if (preferred instanceof Response) return preferred;
     firstIndex = preferred;
@@ -531,7 +582,7 @@ async function importWorkbook(
       if (last && !isValidRoomName(last)) {
         return new Response("child room namespace exhausted", { status: 413, headers: { "Content-Type": TEXT_CT } });
       }
-      const probe = await probePrivateChildren(env, base, principal, subSheets);
+      const probe = await probePrivateChildren(c, base, subSheets);
       if (probe instanceof Response) return probe;
       if (probe === "available") break;
       if (attempt === 4) {
@@ -548,7 +599,9 @@ async function importWorkbook(
     throw err;
   }
 
+  let firstManaged = firstIndex === 1;
   for (const { subroom, save } of subSheets) {
+    await paceRoomVisit();
     // The access check, the probes and every earlier sheet each waited for
     // a room that may have been kept busy. Confirm the session again before
     // each write, so a sign-out stops the sheets that are still unsent.
@@ -557,11 +610,7 @@ async function importWorkbook(
       env,
       subroom,
       "/_do/child-snapshot",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ parent: base, snapshot: save, mode: "replace" }),
-      },
+      childUpload(base, save),
       principal,
     );
     if (res === null) return parentedChildSkewResponse();
@@ -569,6 +618,7 @@ async function importWorkbook(
     // Existing public workbooks may predate parent markers. Keep their
     // established write behavior while private replacements use fresh names.
     if (res.status === 409 && !isPrivate) {
+      if (subroom === `${base}.1`) firstManaged = false;
       principal = await getFreshSessionPrincipal(c);
       res = await doFetch(env, subroom, "/_do/snapshot", { method: "PUT", body: save }, principal);
     }
@@ -587,7 +637,10 @@ async function importWorkbook(
     env,
     base,
     "/_do/snapshot",
-    { method: "PUT", body: tocSave },
+    { method: "PUT", body: tocSave, headers: {
+      "X-EC-Next-Child": String(firstIndex + subSheets.length),
+      ...(firstManaged ? {"X-EC-First-Child": "1"} : {}),
+    } },
     principal,
   );
   const tocDenied = await authVerdict(toc);
@@ -615,6 +668,8 @@ async function appendWorkbook(
   const principal = await getSessionPrincipal(c);
   const { isPrivate, errorResponse } = await getParentAccessInfo(c.env, base, principal, suppliedAuth);
   if (errorResponse) return errorResponse;
+  const busy = reserveConversion(bytes.byteLength);
+  if (busy) return busy;
 
   let plan;
   try {
@@ -633,12 +688,11 @@ async function appendWorkbook(
       headers: { "Content-Type": TEXT_CT, "Content-Length": "2" },
     });
   }
-  const result = await reserveInitializeCommit(
+  const result = await finishWithoutClient(
     c,
-    base,
-    crypto.randomUUID(),
-    plan.preferredTitles,
-    (firstIndex) => plan.materializeSaves(base, firstIndex, isPrivate),
+    reserveInitializeCommit(c, base, crypto.randomUUID(), plan.preferredTitles, (firstIndex) =>
+      plan.materializeSaves(base, firstIndex, isPrivate),
+    ),
   );
   if (!result.ok) return result.response;
   return new Response("OK", {
@@ -662,11 +716,11 @@ export function registerMultiSheetImport(app: Hono<EtherCalcHonoEnv>): void {
     const room = c.req.param("room") ?? "";
     if (!room.startsWith("=")) return next();
     const base = room.slice(1);
-    // Keep no parsed body in this scope (or in Hono's `c.req.json()` cache):
+    // Keep neither the body text nor its parse here (nor in Hono's body cache):
     // an async handler holds its locals until the last DO call has answered.
     let sheetRequest: ReturnType<typeof parseAddSheetRequest>;
     try {
-      sheetRequest = parseAddSheetRequest(await c.req.text());
+      sheetRequest = parseAddSheetRequest(await c.req.raw.text());
     } catch {
       return new Response("sheet body must be valid JSON", {
         status: 400,
@@ -682,12 +736,9 @@ export function registerMultiSheetImport(app: Hono<EtherCalcHonoEnv>): void {
     const principal = await getSessionPrincipal(c);
     const { errorResponse } = await getParentAccessInfo(c.env, base, principal, c.req.query("auth") ?? "");
     if (errorResponse) return errorResponse;
-    const result = await reserveInitializeCommit(
+    const result = await finishWithoutClient(
       c,
-      base,
-      sheetRequest.requestId,
-      [sheetRequest.title],
-      () => [""],
+      reserveInitializeCommit(c, base, sheetRequest.requestId, [sheetRequest.title], () => [""], true),
     );
     if (!result.ok) return result.response;
     const sheet = result.sheets[0];
@@ -707,7 +758,10 @@ export function registerMultiSheetImport(app: Hono<EtherCalcHonoEnv>): void {
     }
     const base = room.slice(1);
     const bytes = new Uint8Array(await c.req.raw.arrayBuffer());
-    return importWorkbook(c, base, bytes, fmt as WorkbookImportFormat, c.req.query("auth") ?? "");
+    return finishWithoutClient(
+      c,
+      importWorkbook(c, base, bytes, fmt as WorkbookImportFormat, c.req.query("auth") ?? ""),
+    );
   });
 
   // 2. `/=:room.<fmt>` form — suffix form (workbook replace only).
@@ -722,7 +776,7 @@ export function registerMultiSheetImport(app: Hono<EtherCalcHonoEnv>): void {
     }
     const base = room.slice(1, room.length - fmt.length - 1);
     const bytes = new Uint8Array(await c.req.raw.arrayBuffer());
-    return importWorkbook(c, base, bytes, fmt, c.req.query("auth") ?? "");
+    return finishWithoutClient(c, importWorkbook(c, base, bytes, fmt, c.req.query("auth") ?? ""));
   });
 
   // 3. `POST /_/:room/:fmt` append form — workbook + text formats.

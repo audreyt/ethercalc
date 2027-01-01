@@ -171,3 +171,7 @@ describe('resolveViteApiBase', () => {
     expect(resolveViteApiBase(undefined, 42)).toBe('');
   });
 });
+
+it('retains a literal trailing percent sign in a workbook name', () => {
+  expect(parseMultiEnv(loc('https://example.com/=50%')).index).toBe('50%');
+});

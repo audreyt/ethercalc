@@ -112,13 +112,14 @@ var sheet_to_socialcalc = (function() {
         // cell's value.
         var sheetref = /"[^"]*"|'((?:[^']|'')*)'(!?)|([\w.\[\]\u0080-\uffff]+)(!?)/g;
         var loneref = /(?:^|[&(*+,\-\/:<=>^]) *('[^'"!]*'!) *[a-z_$][\w$]{0,15} *(?=$|[%&)*+,\-\/:<=>^])|["'][^"']*["']|#(?:N\/A|NAME\?|[^!]*)/gi;
-        var rewriterefs = function(f, refs) {
+        var rewriterefs = function(f, refs, used) {
                 if (!refs) return f;
                 var written = 0;
                 var out = f.replace(sheetref, function(match, quoted, quotedref, bare, bareref) {
                         var name = quotedref ? quoted.replace(/''/g, "'") : bareref ? bare : null;
                         if(name === null || !Object.prototype.hasOwnProperty.call(refs, name)) return match;
                         if(refs[name]) written++;
+                        if(used) used[name] = true;
                         return refs[name];
                 });
                 var alone = 0;
@@ -126,7 +127,7 @@ var sheet_to_socialcalc = (function() {
                 return out.split('!').length - 1 === written && alone === written ? out : null;
         };
 
-        var scsave = function scsave(ws, refs) {
+        var scsave = function scsave(ws, refs, used) {
                 if(!ws || !ws['!ref']) return "";
                 var o = [], oo = [], cell, coord, formula;
                 var r = XLSX.utils.decode_range(ws['!ref']);
@@ -142,7 +143,7 @@ var sheet_to_socialcalc = (function() {
                                                 // DateTime) under the type of a number. Only a real number may go
                                                 // into the line-based save unescaped; anything else is text.
                                                 if(typeof cell.v !== 'number') { oo.push(scencode(String(cell.v))); break; }
-                                                formula = cell.f ? rewriterefs(cell.f, refs) : null;
+                                                formula = cell.f ? rewriterefs(cell.f, refs, used) : null;
                                                 if(formula) {
                                                         oo[2] = 'vtf';
                                                         oo.push('n');
@@ -163,8 +164,8 @@ var sheet_to_socialcalc = (function() {
                 return o.join("\n");
         };
 
-        return function socialcalcify(ws, refs) {
-                return [header, sep, meta, sep, scsave(ws, refs), end].join("\n");
+        return function socialcalcify(ws, refs, used) {
+                return [header, sep, meta, sep, scsave(ws, refs, used), end].join("\n");
         };
 })();
 
@@ -186,12 +187,34 @@ function importFailed() {
 	dropStatus.textContent = 'Import failed \u2014 check the file and try again.';
 }
 
-function putSheet(id, contentType, body) {
-	return fetch('./_/' + id, {
+// anonymousWhenFramed from packages/shared/src/framing.ts, redone for a classic script.
+function anonymousWhenFramed(url) {
+	try {
+		for (var w = window; w.parent !== w; w = w.parent) void w.parent.location.href;
+		return url;
+	} catch (e) {
+		url = url.replace(/#.*/, '');
+		return url + (url.indexOf('?') < 0 ? '?' : '&') + 'anonymous=1';
+	}
+}
+
+function putSheet(id, contentType, body, retries) {
+	return fetch(anonymousWhenFramed('./_/' + id), {
 		method: 'PUT',
 		headers: { 'content-type': contentType },
 		body: body
 	}).then(function (res) {
+		// Each PUT spends a token of ETHERCALC_ROOM_CREATE_LIMIT; a 429 from
+		// it names the seconds until the next one, so wait and ask again.
+		var wait = res.status === 429 && Number(res.headers.get('retry-after'));
+		retries = retries || 0;
+		if (wait > 0 && retries < 3) {
+			dropStatus.textContent = 'Working\u2026 the server asks to wait ' + wait + ' s.';
+			return new Promise(function (resolve) { setTimeout(resolve, wait * 1000); }).then(function () {
+				dropStatus.textContent = 'Working\u2026';
+				return putSheet(id, contentType, body, retries + 1);
+			});
+		}
 		if (!res.ok) throw new Error('PUT ' + id + ' \u2192 ' + res.status);
 		return res;
 	});
@@ -203,21 +226,52 @@ function process_wb(wb, id) {
 	var refs = Object.create(null);
 	if (wb.SheetNames.length > 1) {
 		var toc = '"#url","#title"\n';
-		var names = [].concat(wb.SheetNames);
-		var idx = 0;
+		var names = wb.SheetNames;
 		// Each sheet becomes the room id.N. A room name holding a quote or
 		// `!` cannot be written as a reference.
 		if (!/['"!]/.test(id)) {
 			for (var i = 0; i < names.length; i++) refs[names[i]] = "'" + id + '.' + (i+1) + "'!";
 		}
+		var sheets = names.map(function (k, i) {
+			var room = id + '.' + (i+1), used = Object.create(null);
+			output = sheet_to_socialcalc(wb.Sheets[k], refs, used);
+			toc += '"/' + room + '",';
+			toc += '"' + k.replace(/"/g, '""') + '"\n';
+			return { title: k, room: room, ref: "'" + room + "'!", save: output, used: Object.keys(used) };
+		});
+		// A stored reference reads whatever its room holds, and the import ends
+		// at the first refused PUT with every room it did not reach left as it
+		// was. So a save may name only the rooms in `sent`: a sheet goes after
+		// the sheets it refers to. Sheets that refer to each other cannot all
+		// wait, so one goes first with the values of the references it may not
+		// write yet, and goes `again` with them once every sheet is stored.
+		var sent = Object.create(null), again = [];
+		var missing = function (sheet) {
+			return sheet.used.filter(function (k) { return !sent[k] && refs[k] !== sheet.ref; });
+		};
+		// Index of the first sheet that waits for nothing; if every one waits,
+		// of the sheet that most of the others wait for.
+		var next = function () {
+			var waiting = Object.create(null), best = 0;
+			for (var i = 0; i < sheets.length; i++) {
+				var titles = missing(sheets[i]);
+				if (!titles.length) return i;
+				titles.forEach(function (k) { waiting[refs[k]] = (waiting[refs[k]] || 0) + 1; });
+			}
+			sheets.forEach(function (sheet, i) {
+				if (waiting[sheet.ref] > (waiting[sheets[best].ref] || 0)) best = i;
+			});
+			return best;
+		};
 		var step = function(){
-			if (names.length) {
-				idx++;
-				var k = names.shift();
-				output = sheet_to_socialcalc(wb.Sheets[k], refs);
-				toc += '"/' + id + '.' + idx + '",';
-				toc += '"' + k.replace(/"/g, '""') + '"\n';
-				putSheet(id + '.' + idx, 'text/x-socialcalc; charset=utf-8', output).then(step, importFailed);
+			var sheet = sheets.length ? sheets.splice(next(), 1)[0] : again.shift();
+			if (sheet) {
+				// Formulas name the last room of a repeated title, so only that
+				// room makes the title available.
+				if (refs[sheet.title] === sheet.ref) sent[sheet.title] = sheet.ref;
+				output = missing(sheet).length ? sheet_to_socialcalc(wb.Sheets[sheet.title], sent) : sheet.save;
+				if (output !== sheet.save) again.push(sheet);
+				putSheet(sheet.room, 'text/x-socialcalc; charset=utf-8', output).then(step, importFailed);
 			}
 			else {
 				putSheet(id, 'text/csv; charset=utf-8', toc).then(function () {
@@ -248,7 +302,10 @@ function newId (len, radix) {
     radix = radix || chars.length;
     len = len || 22;
 
-    for (i = 0; i < len; i++) newId[i] = chars[0 | Math.random()*radix];
+    // A public room is guarded by its name alone and Math.random can be
+    // predicted; getRandomValues (not randomUUID) also works over plain HTTP.
+    var random = crypto.getRandomValues(new Uint32Array(len));
+    for (i = 0; i < len; i++) newId[i] = chars[random[i] % radix];
 
     return newId.join('');
 };

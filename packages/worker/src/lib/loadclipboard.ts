@@ -4,8 +4,8 @@
  * below is a tight, side-effect-free port of one branch of the legacy
  * main.ls 406-446 POST handler.
  *
- * The Hono glue in routes/rooms.ts composes these together; the
- * individual helpers are coverage-gated in
+ * The Hono glue in routes/rooms.ts composes these together (the append
+ * row is derived by RoomDO); the individual helpers are coverage-gated in
  * test/lib-loadclipboard.node.test.ts.
  */
 

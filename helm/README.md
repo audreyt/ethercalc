@@ -49,6 +49,7 @@ See `values.yaml` for the full list. Common overrides:
 | `config.defaultRoom`     | `""`                     | Redirect `/` to this room.                            |
 | `config.expire`          | `""`                     | Seconds before inactive rooms are pruned.             |
 | `config.rateLimit`       | `""`                     | Optional in-Worker per-IP limit (`1` = 10 req/s).     |
+| `config.trustCfConnectingIp` | `false` | Key the per-IP limits on `CF-Connecting-IP` (when Cloudflare fronts the ingress). |
 | `config.auth.enabled` | `false` | Enable passkey accounts and private rooms. |
 | `config.auth.rpId` | `""` | WebAuthn RP domain; required when auth is enabled. |
 | `config.auth.rpName` | `"EtherCalc"` | Display name shown by passkey clients. |
@@ -76,7 +77,10 @@ Leave `config.disableRoomIndex=true` unless you deliberately want public
 room enumeration. For public scratch deployments, consider setting
 `config.expire`, for example `2592000` for a 30-day inactivity TTL.
 Optionally set `config.rateLimit=1` for an extra in-Worker cap when
-ingress rate limits are already in place.
+ingress rate limits are already in place. The Worker's per-IP limits take
+the client's address from the last `X-Forwarded-For` hop, so the ingress
+has to write it there; if all traffic reaches the ingress through
+Cloudflare, set `config.trustCfConnectingIp=true` instead.
 TLS should be terminated by your Ingress or load balancer.
 
 Passkeys require an exact, externally visible WebAuthn trust anchor. Enable

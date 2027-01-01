@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { HttpScenario, WsScenario, WsStep } from '@ethercalc/shared/oracle-scenarios';
 
 import { diffHeaders, headersToRecord, normalizeHeaders } from './headers.ts';
-import { dispatchMatcher } from './matchers.ts';
+import { decodeBase64, dispatchMatcher, encodeBase64 } from './matchers.ts';
 import { applyNormalizer } from './normalize.ts';
 import { buildScenarioRequestInit, defaultFetcher, type RecordedFile } from './record.ts';
 import { ALL_SCENARIOS } from './scenarios/index.ts';
@@ -25,7 +25,8 @@ export interface ReplayOptions {
   readonly ioClientFactory?: import('./ws-transport.ts').IoClientFactory;
   /**
    * Accept intentional worker divergences from the legacy oracle: anonymous
-   * DELETE is 403, and `stopHuddle` does not broadcast without a room key.
+   * DELETE is 403, `stopHuddle` does not broadcast without a room key, and
+   * cell JSON comes without `displaystring`.
    * Legacy replay must leave this unset.
    */
   readonly workerDivergences?: boolean;
@@ -75,9 +76,14 @@ function hasRecordedWsExpectations(scenario: WsScenario): boolean {
  * Rewrite recorded expectations that the keyless worker deliberately does
  * not match. Legacy EtherCalc deletes anonymously and echoes `stopHuddle`;
  * the worker refuses both unless a room key or private writer is present.
+ * Legacy cell JSON also carries the `displaystring` cached by an HTML export.
  */
 export function applyWorkerDivergences<T extends HttpScenario | WsScenario>(scenario: T): T {
   if (scenario.kind === 'http') {
+    if (scenario.name.startsWith('exports/get-cell') && scenario.expect?.bodyBase64) {
+      const bodyBase64 = dropDisplayStrings(scenario.expect.bodyBase64);
+      return { ...scenario, expect: { ...scenario.expect, bodyBase64 } };
+    }
     if (!scenario.name.startsWith('room-crud/delete-') || !scenario.expect) return scenario;
     return {
       ...scenario,
@@ -97,6 +103,14 @@ export function applyWorkerDivergences<T extends HttpScenario | WsScenario>(scen
     ...scenario,
     steps: scenario.steps.filter((step) => !isStopHuddleExpect(step)),
   };
+}
+
+function dropDisplayStrings(bodyBase64: string): string {
+  const cells: unknown = JSON.parse(new TextDecoder().decode(decodeBase64(bodyBase64)));
+  const json = JSON.stringify(cells, (key, value: unknown) =>
+    key === 'displaystring' ? undefined : value,
+  );
+  return encodeBase64(new TextEncoder().encode(json));
 }
 
 function isStopHuddleExpect(step: WsStep): boolean {

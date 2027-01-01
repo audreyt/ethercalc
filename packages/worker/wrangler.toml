@@ -7,7 +7,9 @@ compatibility_date = "2026-07-21"
 # client's permessage-deflate offer on `/_ws` and the legacy `/socket.io`
 # upgrade, and inflates a ~30 KB frame to as much as 32 MiB before RoomDO's
 # MAX_WS_FRAME_CHARS check can see its size. Keep in step with
-# workerd/config.capnp (scripts/vite-workflow.test.ts).
+# workerd/config.capnp (scripts/vite-workflow.test.ts). The flag covers this
+# Worker only; under `wrangler dev` the handshake is answered by Miniflare's
+# entry Worker, which is given the flag by third-party/patches.
 compatibility_flags = ["nodejs_compat", "no_web_socket_compression"]
 
 # Disable the `*.workers.dev` hostname for production (L-14). It serves the

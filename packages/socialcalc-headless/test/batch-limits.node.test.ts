@@ -48,6 +48,82 @@ describe('command batch text limits', () => {
     },
   );
 
+  it.each([
+    ['another column', 'sort B1:B100 A up'],
+    ['reversed columns', 'sort B1:A100 A up'],
+    ['a repeated key', 'sort B1:B20 A up A up A up A up'],
+    ['many small sorts', Array(100).fill('sort B1 A up B up B up B up').join('\n')],
+  ])('charges sort keys outside the range: %s', (_name, command) => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sheet = sheetWithLargeValue();
+
+    expect(sheet.executeCommand(`filldown A1:A100 all\n${command}`)).toBe(false);
+    expect(loggedErrors(errors)).toEqual([`Error: ${LIMIT_ERROR}`]);
+  });
+
+  it.each(['t', 'n', 'e'])('charges a lower-case sort key of value type %s', (type) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sheet = createSpreadsheet();
+    sheet.exportCells()['a1'] = { datavalue: '0'.repeat(MIB), datatype: 't', valuetype: type };
+    const sort = 'sort A1 a up a up a up a up';
+
+    expect(sheet.executeCommand(Array(16).fill(sort).join('\n'))).toBe(true);
+    expect(sheet.executeCommand(Array(17).fill(sort).join('\n'))).toBe(false);
+  });
+
+  it('charges a sort key inside the range only as a cell of the range', () => {
+    const sheet = sheetWithLargeValue();
+
+    expect(
+      sheet.executeCommand('filldown A1:A60 all\nsort A1:A60 A up A up A up A up'),
+    ).toBe(true);
+  });
+
+  it('sorts by keys outside the range without storing blank key cells', () => {
+    const sheet = createSpreadsheet();
+    sheet.executeCommand(
+      [
+        'set A1 text t x',
+        'set A2 text t y',
+        'set A3 text t z',
+        'set B1 value n 10',
+        'set B2 text n 9.0',
+      ].join('\n'),
+    );
+
+    expect(sheet.executeCommand('sort A1:A3 C up B up a up')).toBe(true);
+
+    expect(['A1', 'A2', 'A3'].map((coord) => cell(sheet, coord).datavalue)).toEqual([
+      'y',
+      'x',
+      'z',
+    ]);
+    expect(Object.keys(sheet.exportCells()).sort()).toEqual(['A1', 'A2', 'A3', 'B1', 'B2']);
+  });
+
+  it.each(['sort A0:A2 A up', 'sort A1:A2  up A up'])(
+    'still refuses "%s", whose keys are not cells',
+    (command) => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const sheet = createSpreadsheet();
+      sheet.executeCommand('set A1 value n 2\nset A2 value n 1');
+
+      sheet.executeCommand(command);
+
+      expect(loggedErrors(errors)[0]).toMatch(/^Error: Invalid cell coordinate/);
+      expect(sheet.exportCSV()).toBe('2\n1\n');
+    },
+  );
+
+  it('ends a batch at the line that exceeds the budget', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sheet = sheetWithLargeValue();
+
+    sheet.executeCommand('filldown A1:A100 all\ncopy A1:A100 all\nset B1 value n 1');
+
+    expect(sheet.exportCell('B1')).toBeNull();
+  });
+
   it('charges a batch as a whole and starts the next one afresh', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const sheet = createSpreadsheet();
@@ -103,7 +179,7 @@ describe('command batch text limits', () => {
       return toLowerCase.call(this);
     });
 
-    sheet.executeCommand('filldown A1:A100 all\nsort B1:B100 A up');
+    expect(sheet.executeCommand('filldown A1:A60 all\nsort B1:B60 A up')).toBe(true);
 
     expect(largeKeys).toBe(1);
   });

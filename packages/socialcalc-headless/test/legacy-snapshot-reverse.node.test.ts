@@ -8,7 +8,7 @@ import {
   transformSocialCalcSource,
   wrapSocialCalcSource,
 } from '../scripts/build.js';
-import { createSpreadsheet } from '../src/index.js';
+import { createSpreadsheet, newSocialCalcNamespace } from '../src/index.js';
 
 
 /**
@@ -276,14 +276,12 @@ describe('tvf:undefined serialisation characterisation', () => {
   });
 
   it('is a dangling-index artifact of the oracle fixture, not a general write bug', () => {
-    // (a) Loading the oracle fixture (sheet:…:tvf:1 with NO valueformat:1:… line)
-    // leaves defaulttextvalueformat=1 while valueformats[1] is missing.
-    // Both 3.0.8 and the current engine stringify that hole as the literal "undefined".
+    // (a) The oracle fixture carries sheet:…:tvf:1 but NO valueformat:1:… line.
+    // On load the patched engine clears a style number whose table has no entry.
     const afterLegacy = createSpreadsheet({ snapshot: LEGACY_ORACLE_SCSAVE }).createSpreadsheetSave();
-    expect(afterLegacy).toContain('tvf:undefined');
-    expect(afterLegacy).toContain('valueformat:1:undefined');
+    expect(afterLegacy.includes('undefined')).toBe(false);
 
-    // Same artifact from genuine 3.0.8 resave of the same fixture.
+    // Genuine 3.0.8 keeps the hole and resaves it as the literal "undefined".
     const from308 = hydrate(factory308, LEGACY_ORACLE_SCSAVE);
     expect(from308.err).toBeNull();
     expect(from308.save).toContain('tvf:undefined');
@@ -312,3 +310,83 @@ describe('tvf:undefined serialisation characterisation', () => {
     expect(realSave).toContain('ntvf:1');
   });
 });
+
+describe('style table round trips', () => {
+  it('resolves an undo style by text on a tab with different slot numbers', () => {
+    const tab = createSpreadsheet();
+    expect(tab.executeCommand('set A1 text t kept\nset A1 color red')).toBe(true);
+    const engine = newSocialCalcNamespace() as unknown as {
+      Sheet: new () => { GetStyleNum: (kind: string, value: string) => number };
+      DefineStyles: (sheet: unknown, commands: string) => string;
+    };
+    const source = new engine.Sheet();
+    expect(source.GetStyleNum('color', 'blue')).toBe(1);
+    const undo = 'set B1:C1 all :t:restored:c:1';
+    const definitions = engine.DefineStyles(source, undo);
+    expect(definitions).toBe('set style\nset style color 1 blue\n');
+    expect(tab.executeCommand(definitions + undo)).toBe(true);
+    const saved = tab.createSpreadsheetSave();
+    const reopened = createSpreadsheet({ snapshot: saved });
+    const cells = reopened.exportCells() as Record<string, { color: number }>;
+    const colors = new Map(Array.from(saved.matchAll(/^color:(\d+):([^\n]+)/gm), (m) => [Number(m[1]), m[2]]));
+    expect(colors.get(cells.A1!.color)).toBe('red');
+    expect(colors.get(cells.B1!.color)).toBe('blue');
+    expect(cells.C1!.color).toBe(cells.B1!.color);
+  });
+
+  it('saves the current slot text even when its earlier name is reused', () => {
+    const snapshot = LEGACY_ORACLE_SCSAVE.replace('cell:A1:t:oracle',
+      'cell:A1:t:oracle:c:1\ncolor:1:red\ncolor:1:blue');
+    const tab = createSpreadsheet({ snapshot });
+    tab.executeCommand('set B1 text t next\nset B1 color red');
+    const saved = tab.createSpreadsheetSave();
+    expect(saved).toMatch(/^color:\d+:blue$/m);
+    expect(saved).toMatch(/^color:\d+:red$/m);
+  });
+});
+it("keeps text indexes local to one host object and clears the full index on reset", () => {
+  const engine = newSocialCalcNamespace() as unknown as {
+    TextIndex: new () => {
+      set(k: string, n: number): void;
+      get(k: string): number | undefined;
+      clear(): void;
+      has(k: string): boolean;
+    };
+  };
+  const a = new engine.TextIndex();
+  const b = new engine.TextIndex();
+  const keys = Array.from({ length: 4096 }, (_, i) => String((i * 991) % 4096).padStart(5, "0"));
+  for (const [i, k] of keys.entries()) a.set(k, i);
+  expect(keys.map((k) => a.get(k))).toEqual(keys.map((_, i) => i));
+  expect(b.has("00000")).toBe(false);
+  a.set("00000", 128);
+  expect(a.get("00000")).toBe(128);
+  a.clear();
+  expect(keys.some((k) => a.has(k))).toBe(false);
+});
+it("discards replaced style keys while preserving live slot ownership", () => {
+  const engine = newSocialCalcNamespace() as unknown as {
+    Sheet: new () => {
+      ParseSheetSave(s: string): void;
+      colorhash: { get(k: string): number | undefined };
+    };
+  };
+  const sheet = new engine.Sheet();
+  sheet.ParseSheetSave("version:1.5\ncolor:1:blue\ncolor:1:green\ncolor:2:red\n");
+  expect(sheet.colorhash.get("blue")).toBeUndefined();
+  expect(sheet.colorhash.get("green")).toBe(1);
+  expect(sheet.colorhash.get("red")).toBe(2);
+});
+
+it.each(["", "\uFEFF", "socialcalc:", "\uFEFFsocialcalc:"])(
+  "retains the first cell of a raw room through an edit and multipart reopen (%j)",
+  (prefix) => {
+    const raw = prefix + "version:1.5\r\ncell:A1:v:40\r\nsheet:c:1:r:1\r\n";
+    const book = createSpreadsheet({ snapshot: raw });
+    expect(book.exportCell("A1")).toMatchObject({ datavalue: 40 });
+    expect(book.executeCommand("set B1 formula A1+2")).toBe(true);
+    const reopened = createSpreadsheet({ snapshot: book.createSpreadsheetSave() });
+    expect(reopened.exportCell("A1")).toMatchObject({ datavalue: 40 });
+    expect(reopened.exportCell("B1")).toMatchObject({ datavalue: 42 });
+  },
+);

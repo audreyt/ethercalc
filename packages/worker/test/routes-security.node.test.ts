@@ -944,16 +944,13 @@ describe("workbook fan-out — a session that ends while the route waits", () =>
     ]);
   });
 
-  it("POST /_/:room drops the signed-out uid after waiting on loadclipboard snapshot", async () => {
+  it("POST /_/:room drops the signed-out uid after waiting for access/body", async () => {
     let signOut = (): void => {};
     const { env, calls } = makeFakeRoomNamespace((req) => {
       if (req.url.includes("/_do/access")) {
-        return Response.json({ isPrivate: true, canRead: true, canWrite: true });
-      }
-      if (req.url.includes("/_do/snapshot")) {
         signOut();
         keptWaiting();
-        return new Response("version:1.5\n");
+        return Response.json({ isPrivate: true, canRead: true, canWrite: true });
       }
       if (req.uid === null) return new Response("Forbidden", { status: 403 });
       return new Response(null, { status: 202 });
@@ -975,8 +972,7 @@ describe("workbook fan-out — a session that ends while the route waits", () =>
     expect(res.status).toBe(403);
     expect(calls.map((call) => [new URL(call.url).pathname, call.uid])).toEqual([
       ["/_do/access", AUTH_UID],
-      ["/_do/snapshot", AUTH_UID],
-      ["/_do/commands", null],
+      ["/_do/append-rows", null],
     ]);
   });
 });

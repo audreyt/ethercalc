@@ -261,6 +261,22 @@ describe('session guard status handling', () => {
     expect(views.at(-1)).toMatchObject({ kind: 'sign-in' });
   });
 
+  it('keeps a refused edit on screen across the reconnect until dismissed', () => {
+    const { guard, views } = setup();
+    guard.onStatus({ type: 'edit_refused' });
+    expect(views.at(-1)).toEqual({ kind: 'unsaved' });
+    guard.onStatus({ type: 'reconnecting', attempt: RECONNECTING_NOTICE_ATTEMPT });
+    expect(views.at(-1)).toEqual({ kind: 'unsaved' });
+    guard.onStatus({ type: 'reconnect_failed' });
+    expect(views.at(-1)).toEqual({ kind: 'unreachable' });
+    guard.onStatus({ type: 'open' });
+    expect(views.at(-1)).toEqual({ kind: 'unsaved' });
+    expect(guard.shouldWarnOnUnload()).toBe(true);
+    guard.dismiss();
+    expect(views.at(-1)).toBeNull();
+    expect(guard.shouldWarnOnUnload()).toBe(false);
+  });
+
   it('retry clears the unreachable notice and reconnects', () => {
     const { guard, adapter, views } = setup();
     guard.onStatus({ type: 'reconnecting', attempt: RECONNECTING_NOTICE_ATTEMPT });
@@ -270,7 +286,7 @@ describe('session guard status handling', () => {
     expect(adapter.reconnectNow).toHaveBeenCalledTimes(1);
   });
 
-  it('warns on unload exactly while sheet edits are queued', () => {
+  it('warns on unload while sheet edits are queued', () => {
     const { guard, adapter } = setup();
     expect(guard.shouldWarnOnUnload()).toBe(false);
     adapter.queuedEditCount = 2;
@@ -318,5 +334,13 @@ describe('describeSessionGuardView', () => {
   it('offers retry only when the adapter gave up', () => {
     expect(describeSessionGuardView({ kind: 'unreachable' }).action?.kind).toBe('retry');
     expect(describeSessionGuardView({ kind: 'reconnecting' }).action).toBeNull();
+    expect(describeSessionGuardView({ kind: 'unsaved' }).action?.kind).toBe('dismiss');
   });
+});
+
+it('keeps an oversized edit warning visible with recovery advice', () => {
+  const {guard,views} = setup();
+  guard.onStatus({type:'edit_too_large'});
+  expect(views.at(-1)).toEqual({kind:'edit-too-large'});
+  expect(describeSessionGuardView({kind:'edit-too-large'}).message).toContain('too large to save');
 });

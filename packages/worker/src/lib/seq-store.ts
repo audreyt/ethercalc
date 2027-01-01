@@ -40,6 +40,23 @@ const ROWS_PER_INSERT = 25;
 export const AUDIT_HISTORY_KEEP = 1024;
 export const CHAT_HISTORY_KEEP = 500;
 
+/**
+ * Upper bound on one `audit_log` body. D1 is a single database shared by
+ * all rooms, and an import command is generated server-side from an upload
+ * that can be hundreds of times smaller. The full text of the same tail
+ * stays in the room's own `audit:` keys.
+ */
+export const MAX_AUDIT_BODY_CHARS = 1024;
+
+function auditExcerpt(body: string): string {
+  if (body.length <= MAX_AUDIT_BODY_CHARS) return body;
+  const note = `\n[truncated: ${body.length} UTF-16 code units]`;
+  const head = body.slice(0, MAX_AUDIT_BODY_CHARS - note.length);
+  // A cut between the halves of a surrogate pair leaves a lone high
+  // surrogate, which cannot be encoded as valid UTF-8; drop it.
+  return head.replace(/[\ud800-\udbff]$/, '') + note;
+}
+
 async function appendRows(
   db: D1Database,
   withSchema: <T>(db: D1Database, op: () => Promise<T>) => Promise<T>,
@@ -86,13 +103,14 @@ async function deleteRows(
   });
 }
 
-/** Mirror audit rows into D1 `audit_log` (idempotent). */
+/** Mirror audit rows into D1 `audit_log` (idempotent); long bodies are stored as excerpts. */
 export async function appendAuditRows(
   db: D1Database,
   room: string,
   rows: readonly SeqRow[],
 ): Promise<void> {
-  await appendRows(db, withAuditSchema, 'audit_log', room, rows, AUDIT_HISTORY_KEEP);
+  const excerpts = rows.map((row) => ({ ...row, body: auditExcerpt(row.body) }));
+  await appendRows(db, withAuditSchema, 'audit_log', room, excerpts, AUDIT_HISTORY_KEEP);
 }
 
 /** Mirror chat rows into D1 `chat_log` (idempotent). */

@@ -31,6 +31,7 @@ export interface MyEcellMessage {
 }
 
 export interface ExecuteClientMessage {
+  receipt?: number;
   type: 'execute';
   room: string;
   user: string;
@@ -39,6 +40,7 @@ export interface ExecuteClientMessage {
 }
 
 export interface AskLogMessage {
+  receipts?: true;
   type: 'ask.log';
   room: string;
   user: string;
@@ -85,6 +87,7 @@ export interface EcellClientMessage {
  * peer scrolled. Found during the 2026-04-20 browser smoke sweep.
  */
 export interface AskEcellClientMessage {
+  received?: string;
   type: 'ask.ecell';
   room: string;
   user: string;
@@ -130,11 +133,25 @@ export const MAX_COMMAND_UTF8_BYTES = 120 * 1024;
  * bounds on how many names are followed and how much sheet text is kept.
  */
 export const MAX_CROSS_SHEET_REFS = 16;
+// Each record creates parse-time objects independently of the save's byte
+// size. Count line boundaries directly; never allocate a list of lines.
+export const MAX_SIBLING_RECORDS = 100_000;
+export function siblingRecords(save: string): number {
+  let records = 0;
+  for (let at = 0; at < save.length;) {
+    records++;
+    const end = save.indexOf('\n', at);
+    if (end < 0) break;
+    at = end + 1;
+  }
+  return records;
+}
 export const MAX_CROSS_SHEET_TOTAL_CHARS = 4 * 1024 * 1024;
 
 // ─── Server → Client ───────────────────────────────────────────────────────
 
 export interface LogServerMessage {
+  receipts?: true;
   type: 'log';
   room: string;
   log: readonly string[];
@@ -143,6 +160,7 @@ export interface LogServerMessage {
 }
 
 export interface RecalcServerMessage {
+  savedCopy?: true;
   type: 'recalc';
   room: string;
   log: readonly string[];
@@ -182,6 +200,9 @@ export interface ConfirmEmailSentMessage {
 }
 
 export interface IgnoreMessage {
+  checkpoint?: string;
+  receipt?: number;
+  outcome?: 'stored' | 'busy' | 'refused';
   type: 'ignore';
 }
 
@@ -313,7 +334,10 @@ export function parseClientMessageValue(value: unknown): ClientMessage | null {
       ) {
         return null;
       }
+      const receipt = parsed['receipt'];
+      if (receipt !== undefined && (!Number.isSafeInteger(receipt) || Number(receipt) <= 0)) return null;
       return {
+        ...(typeof receipt === 'number' ? { receipt } : {}),
         type,
         room,
         user,
@@ -325,6 +349,9 @@ export function parseClientMessageValue(value: unknown): ClientMessage | null {
     case 'ask.ecell': {
       const user = parsed['user'];
       if (!isBoundedString(user, MAX_WS_USER_CHARS)) return null;
+      const received = parsed['received'];
+      if (type === 'ask.ecell' && typeof received === 'string' && received.length === 36) return {type,room,user,received};
+      if (type === 'ask.log' && parsed['receipts'] === true) return { type, room, user, receipts: true };
       return { type, room, user };
     }
     case 'stopHuddle': {

@@ -35,6 +35,7 @@ services:
       # basepath behind it produces broken links.
       ETHERCALC_EXPIRE: "${ETHERCALC_EXPIRE:-2592000}"
       ETHERCALC_ROOM_CREATE_LIMIT: "${ETHERCALC_ROOM_CREATE_LIMIT:-1}"
+      ETHERCALC_TRUST_CF_CONNECTING_IP: "${ETHERCALC_TRUST_CF_CONNECTING_IP:-}"
       ETHERCALC_MIGRATE_TOKEN: "${ETHERCALC_MIGRATE_TOKEN:-}"
       # Passkey trust anchors. All four must be set together; the public
       # origin must be the HTTPS URL users actually visit through this proxy.

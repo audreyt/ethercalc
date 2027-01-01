@@ -7,6 +7,9 @@
  * standard `/_do/snapshot` route; these helpers handle the orchestration
  * (pure / testable) so `room.ts` stays focused on I/O.
  */
+import { SiblingBusyError } from './snapshot-budget.ts';
+import { siblingRecords, MAX_SIBLING_RECORDS } from '@ethercalc/shared/messages';
+import { Utf8Blocks } from './utf8-blocks.ts';
 import {
   MAX_CROSS_SHEET_REFS,
   MAX_CROSS_SHEET_TOTAL_CHARS,
@@ -59,12 +62,12 @@ export async function readBoundedResponseText(
     Number.isFinite(Number(declared)) &&
     Number(declared) > maxBytes
   ) {
+    await response.body?.cancel().catch(() => undefined);
     return null;
   }
   if (response.body === null) return '';
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  const chunks: string[] = [];
+  const chunks = new Utf8Blocks();
   let received = 0;
   while (true) {
     const part = await reader.read();
@@ -74,10 +77,9 @@ export async function readBoundedResponseText(
       await reader.cancel().catch(() => undefined);
       return null;
     }
-    chunks.push(decoder.decode(part.value, { stream: true }));
+    chunks.push(part.value);
   }
-  chunks.push(decoder.decode());
-  return chunks.join('');
+  return chunks.finish();
 }
 
 /**
@@ -98,7 +100,9 @@ export type SiblingSaves = ReadonlyMap<string, string | null>;
  * `ownName` is the current room's name (from the `?name=` query param);
  * it's used to skip self-references which would be re-entrant DO calls.
  * Pass `undefined` when the caller doesn't know the name (e.g. unit
- * tests).
+ * tests). Sheets of the room's own workbook (`book.1`, `book.2`, …) are
+ * fetched ahead of any other room, so the budget cannot be used up by an
+ * unrelated room before they are reached.
  */
 export async function fetchSiblingSaves(
   refs: readonly string[],
@@ -108,7 +112,10 @@ export async function fetchSiblingSaves(
   const saves = new Map<string, string | null>();
   let attempted = 0;
   let totalChars = 0;
-  for (const ref of refs) {
+  const workbook = (name: string): string => name.replace(/\.[1-9]\d*$/, '');
+  const isOwn = (ref: string): boolean =>
+    ownName !== undefined && [ownName, workbook(ownName)].includes(workbook(ref));
+  for (const ref of [...refs.filter(isOwn), ...refs.filter((ref) => !isOwn(ref))]) {
     saves.set(ref, null);
     if (ownName && ref === ownName) continue;
     if (ref.length === 0 || ref.length > MAX_CROSS_SHEET_NAME_CHARS) continue;
@@ -145,25 +152,31 @@ export function applySiblingSaves(
   saves: SiblingSaves,
 ): number {
   ss.resetSiblingSheets();
-  let added = 0;
-  for (const ref of refs) {
-    const save = saves.get(ref);
-    if (!save) continue;
-    try {
-      ss.addSiblingSheet(ref, extractSheetSave(save));
-    } catch {
-      // SocialCalc's ParseSheetSave throws on a save it cannot parse, and
-      // the sibling's save is whatever its writers last stored. Leave the
-      // ref unresolved rather than fail this room's request.
-      continue;
+  try {
+    let added = 0;
+    let left = MAX_SIBLING_RECORDS;
+    for (const ref of refs) {
+      const save = saves.get(ref);
+      if (!save) continue;
+      const data = extractSheetSave(save);
+      left -= siblingRecords(data);
+      if (left < 0) throw new SiblingBusyError();
+      try {
+        ss.addSiblingSheet(ref, data);
+      } catch {
+        // SocialCalc's ParseSheetSave throws on a save it cannot parse, and
+        // the sibling's save is whatever its writers last stored. Leave the
+        // ref unresolved rather than fail this room's request.
+        continue;
+      }
+      added++;
     }
-    added++;
+    ss.recalc();
+    return added;
+  } finally {
+    // Even a failed calculation must drop parsed dependencies immediately.
+    ss.resetSiblingSheets();
   }
-  ss.recalc();
-  // Release parsed sibling snapshots once recalculation finishes so cached
-  // rooms do not retain up to MAX_CROSS_SHEET_TOTAL_CHARS each in memory.
-  ss.resetSiblingSheets();
-  return added;
 }
 
 /**

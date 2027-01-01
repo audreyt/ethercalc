@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import {
+  MAX_SNAPSHOT_BODY_BYTES,
   MAX_SNAPSHOT_BYTES_IN_FLIGHT,
   setSnapshotBytesInFlightLimit,
   SNAPSHOT_HOLD_MS,
@@ -170,7 +171,7 @@ describe('withSnapshotBody', () => {
     await first.response;
   });
 
-  it('never refuses the only body in flight, whatever its size', async () => {
+  it('lets the only body in flight pass the budget', async () => {
     const store = vi.fn(async (body: string) => new Response(String(body.length), { status: 201 }));
     const res = await withSnapshotBody(
       requestOf(...bytes(BUDGET + 1)).request,
@@ -178,6 +179,20 @@ describe('withSnapshotBody', () => {
     );
     expect(res.status).toBe(201);
     expect(await res.text()).toBe(String(BUDGET + 1));
+  });
+
+  it('refuses the only body in flight once it passes the body limit', async () => {
+    expect(MAX_SNAPSHOT_BODY_BYTES).toBe(150 * 1024 * 1024 + 1024);
+    const store = vi.fn(ok);
+    // One read delivers the whole limit, so the reader never steps through it in pieces.
+    const { request, state } = requestOf(new Uint8Array(MAX_SNAPSHOT_BODY_BYTES), ...bytes(20));
+    const refused = await withSnapshotBody(request, store);
+    expect(refused.status).toBe(413);
+    expect(refused.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+    expect(await refused.text()).toBe('snapshot exceeds sheet limits');
+    expect(store).not.toHaveBeenCalled();
+    // A body of exactly the limit is taken; the byte after it is refused and the rest unread.
+    expect(state).toEqual({ reads: 2, cancelled: true });
   });
 
   it('releases its bytes when the store fails', async () => {
@@ -241,4 +256,17 @@ describe('withSnapshotBody', () => {
     later.release();
     await later.response;
   });
+});
+
+it('copies fragmented input before a producer reuses its buffer', async () => {
+  const chunk = new Uint8Array(1024);
+  let n = 0;
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (n === 16) return controller.close();
+      controller.enqueue(chunk.fill(65 + n++));
+    },
+  }, { highWaterMark: 0 });
+  const result = await withSnapshotBody({ body }, async text => new Response(text));
+  expect(await result.text()).toBe(Array.from('ABCDEFGHIJKLMNOP', c => c.repeat(1024)).join(''));
 });

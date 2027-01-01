@@ -5,10 +5,13 @@
  * dimensions and command-target ranges with synchronous loops. This preflight
  * parses only command argument positions; cell text and formula payloads are
  * intentionally opaque so ordinary content cannot be mistaken for a range.
+ * Their length alone is measured, wherever a range repeats it.
  */
+import { MAX_SHEET_FORMULA_CHARS } from '@ethercalc/socialcalc-headless';
 
 import { core, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './sheet-core.ts';
 import { columnNumber as parseColumn } from './columns.ts';
+import { MAX_SNAPSHOT_BYTES } from './snapshot-storage.ts';
 
 export { MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW };
 
@@ -20,8 +23,37 @@ export const MAX_LEGACY_SHEET_CELLS = MAX_SHEET_CELLS * 2;
 /** Maximum statically visible range work in one command batch. */
 export const MAX_COMMAND_RANGE_WORK = MAX_SHEET_CELLS;
 
+/**
+ * Maximum characters the `set` commands of one batch may make SocialCalc read:
+ * it parses a command's payload afresh, numbers included, for each cell of the
+ * target range, so a command counts its length once per cell.
+ */
+export const MAX_COMMAND_SET_CHARS = 64 * 1024 * 1024;
+
 /** Maximum entries whole-sheet verbs may walk in one command batch. */
 export const MAX_COMMAND_SHEET_WORK = MAX_SHEET_CELLS * 10;
+
+/**
+ * Maximum payload the `set` commands of one batch may spread, charged once
+ * for every cell, row or column they target. Each target scans its payload
+ * and writes it to the save separately, and a save cannot hold more than this.
+ */
+export const MAX_COMMAND_PAYLOAD_CHARS = MAX_SNAPSHOT_BYTES;
+
+/** `set` attributes kept once in a sheet-wide table; cells store an index. */
+const STYLE_TABLE_ATTRIBUTES: ReadonlySet<string> = new Set([
+  'bt',
+  'br',
+  'bb',
+  'bl',
+  'color',
+  'bgcolor',
+  'layout',
+  'cellformat',
+  'font',
+  'textvalueformat',
+  'nontextvalueformat',
+]);
 
 /**
  * Verbs SocialCalc runs over the whole sheet whatever their target. `copy`
@@ -29,8 +61,12 @@ export const MAX_COMMAND_SHEET_WORK = MAX_SHEET_CELLS * 10;
  * range and row setting, which each `paste` parses again; structural edits
  * shift the declared area and rewrite every formula and named range; `pane`
  * steps over every hidden row.
+ *
+ * An array rather than a `Set`: V8 interns every string a `Set` is asked for,
+ * in a single table per isolate, and a client can pick the first word of a
+ * line so that it collides there.
  */
-const WHOLE_SHEET_VERBS: ReadonlySet<string> = new Set([
+const WHOLE_SHEET_VERBS: readonly string[] = [
   'copy',
   'cut',
   'paste',
@@ -41,7 +77,7 @@ const WHOLE_SHEET_VERBS: ReadonlySet<string> = new Set([
   'movepaste',
   'moveinsert',
   'pane',
-]);
+];
 
 export interface SheetDimensions {
   readonly rows: number;
@@ -52,6 +88,12 @@ export interface SheetDimensions {
    * `set sheet lastrow 1` shrinks the area without dropping anything.
    */
   readonly entries?: number;
+  /**
+   * The rectangle a save of the sheet would cover. Inserting or deleting rows
+   * and columns first grows the declared area to it, so it is measured only
+   * when one of those verbs asks.
+   */
+  readonly saved?: () => SheetDimensions;
 }
 
 interface MutableDimensions {
@@ -102,7 +144,9 @@ function columnNumber(name: string): number {
 }
 
 function isValidDimension(value: string, maximum: number): boolean {
-  if (value === '') return false;
+  // A whitespace-only word is 0 to `Number`, but SocialCalc coerces everything
+  // left on the line, so it would pick up whatever number comes after it.
+  if (!value || /^\s/.test(value)) return false;
   const parsed = Number(value);
   return (
     Number.isSafeInteger(parsed) &&
@@ -113,9 +157,8 @@ function isValidDimension(value: string, maximum: number): boolean {
 
 /**
  * Seed the model from the size the sheet reports. A size past the addressable
- * maximum is kept, not reset: `paste` and `movepaste` at ZZ leave `lastcol`
- * beyond 702, SocialCalc's loops run to that value, and judging the sheet as
- * one column wide would multiply the area limit by it.
+ * maximum is kept, not reset: SocialCalc's loops run to that value, and
+ * judging the sheet as one column wide would multiply the area limit by it.
  */
 function initialDimension(value: number | undefined): number {
   return Number.isSafeInteger(value) && value !== undefined && value >= 1
@@ -304,14 +347,14 @@ export function planPaste(
 /**
  * Range declared by a `loadclipboard` save, read the way `paste` reads it:
  * decodeFromSave, then ParseSheetSave's last `copiedfrom:<from>:<to>` record
- * handed to ParseRange, which takes a missing range as A1:A1.
+ * handed to ParseRange, which takes a missing range as A1:A1. `\b` stays as
+ * it is: cell text may carry millions of them, and a range is free of backslashes decoded or not.
  */
 function parseClipboardRange(line: string): TargetAnalysis | null {
   const save = line
     .slice(line.indexOf(' ') + 1)
     .replace(/\\c/g, ':')
-    .replace(/\\n/g, '\n')
-    .replace(/\\b/g, '\\');
+    .replace(/\\n/g, '\n');
   let found = analyzeTarget('A1');
   for (const record of save.split(/\r\n|\n/)) {
     const parts = record.split(':');
@@ -340,24 +383,38 @@ export function isCommandBatchWithinLimits(
     rows: initialDimension(initial?.rows),
     columns: initialDimension(initial?.columns),
   };
+  let setChars = 0;
   let budget: CommandBudget = {
     range: 0,
     sheet: 0,
     size: Math.max(initial?.entries ?? 0, declaredArea(dimensions)),
   };
   let clipboard: TargetAnalysis | null = null;
+  // Upper bound on what the batch itself has stored; `set sheet` declares a
+  // smaller area but removes nothing.
+  const written: MutableDimensions = { rows: 1, columns: 1 };
+  let saved: SheetDimensions | undefined;
+  const coverSavedArea = (): boolean => {
+    saved ??= initial?.saved?.() ?? written;
+    dimensions.rows = Math.max(dimensions.rows, written.rows, saved.rows);
+    dimensions.columns = Math.max(dimensions.columns, written.columns, saved.columns);
+    return boundedStructuralSheet(dimensions);
+  };
+  let payloadChars = 0;
 
   for (const line of command.split('\n')) {
-    const parts = line.split(' ', 4);
+    const parts = line.split(' ', 3);
     // `String.prototype.split` always yields at least one element, so the
     // verb needs no default — the argument positions do.
     const verb = parts[0]!;
     const first = parts[1] ?? '';
     const second = parts[2] ?? '';
-    const third = parts[3] ?? '';
+    // SocialCalc turns the whole remainder of a `set sheet` line into the
+    // number, so the model reads that remainder rather than a single word.
+    const rest = line.slice(verb.length + first.length + second.length + 3);
     let work = 0;
     let names = 0;
-    let wholeSheet = WHOLE_SHEET_VERBS.has(verb);
+    let wholeSheet = WHOLE_SHEET_VERBS.includes(verb);
     switch (verb) {
       case 'set': {
         // SocialCalc matches `sheet` and its attribute names exactly. Any
@@ -367,35 +424,35 @@ export function isCommandBatchWithinLimits(
         if (first === 'sheet') {
           const dimension = second;
           if (dimension === 'lastrow') {
-            if (!isValidDimension(third, MAX_SOCIALCALC_ROW)) return false;
+            if (!isValidDimension(rest, MAX_SOCIALCALC_ROW)) return false;
             if (
               !setDimensions(
                 dimensions,
-                Math.max(1, Number(third)),
+                Math.max(1, Number(rest)),
                 dimensions.columns,
               )
             ) {
               return false;
             }
           } else if (dimension === 'lastcol') {
-            if (!isValidDimension(third, MAX_SOCIALCALC_COL)) return false;
+            if (!isValidDimension(rest, MAX_SOCIALCALC_COL)) return false;
             if (
               !setDimensions(
                 dimensions,
                 dimensions.rows,
-                Math.max(1, Number(third)),
+                Math.max(1, Number(rest)),
               )
             ) {
               return false;
             }
           } else if (
             dimension === 'usermaxrow' &&
-            !isValidDimension(third, MAX_SOCIALCALC_ROW)
+            !isValidDimension(rest, MAX_SOCIALCALC_ROW)
           ) {
             return false;
           } else if (
             dimension === 'usermaxcol' &&
-            !isValidDimension(third, MAX_SOCIALCALC_COL)
+            !isValidDimension(rest, MAX_SOCIALCALC_COL)
           ) {
             return false;
           } else if (
@@ -414,6 +471,12 @@ export function isCommandBatchWithinLimits(
         const target = analyzeTarget(first, OPAQUE_TARGET);
         if (target === null || !expandForTarget(dimensions, target)) return false;
         work = target.work;
+        setChars += target.work * line.length;
+        if (setChars > MAX_COMMAND_SET_CHARS) return false;
+        if (!STYLE_TABLE_ATTRIBUTES.has(second)) {
+          payloadChars += target.work * (line.length - verb.length - first.length - second.length);
+          if (payloadChars > MAX_COMMAND_PAYLOAD_CHARS) return false;
+        }
         break;
       }
       case 'copy': {
@@ -446,7 +509,7 @@ export function isCommandBatchWithinLimits(
       }
       case 'insertrow':
       case 'insertcol': {
-        if (!boundedStructuralSheet(dimensions)) return false;
+        if (!coverSavedArea()) return false;
         const target = analyzeTarget(first);
         if (target === null || !expandForTarget(dimensions, target)) return false;
         work = target.work;
@@ -466,7 +529,7 @@ export function isCommandBatchWithinLimits(
       }
       case 'deletecol':
       case 'deleterow': {
-        if (!boundedStructuralSheet(dimensions)) return false;
+        if (!coverSavedArea()) return false;
         const target = analyzeTarget(first);
         // SocialCalc shifts by `start - end - 1` without ordering the corners,
         // so a reversed range adds rows/columns (`deleterow A284:A1` inserts
@@ -582,6 +645,10 @@ export function isCommandBatchWithinLimits(
     );
     if (next === null) return false;
     budget = next;
+    if (verb !== "set" || first !== "sheet") {
+      written.rows = Math.max(written.rows, dimensions.rows);
+      written.columns = Math.max(written.columns, dimensions.columns);
+    }
   }
 
   return true;
@@ -640,11 +707,14 @@ export function isSnapshotWithinSheetLimits(
         columns > MAX_SOCIALCALC_COL ||
         !Number.isSafeInteger(rows) ||
         rows < 1 ||
-        rows > MAX_SOCIALCALC_ROW ||
-        rows * columns > maxArea
+        rows > MAX_SOCIALCALC_ROW
       ) return false;
-      declaredColumns = columns;
-      declaredRows = rows;
+      // The engine loads the `sheet:` record of the sheet part only, and a row
+      // or column edit then grows it to content that a different record
+      // covered: the widest and the tallest claim are bounded as one area.
+      declaredColumns = Math.max(declaredColumns, columns);
+      declaredRows = Math.max(declaredRows, rows);
+      if (declaredRows * declaredColumns > maxArea) return false;
       continue;
     }
 
@@ -675,6 +745,25 @@ export function isSnapshotWithinSheetLimits(
 }
 
 /**
+ * Cap the formula text of a save before it is stored as a new room. A sheet
+ * that loads with more than the cap is allowed by the engine to stay that
+ * large, so an oversized save would make its own size the room's limit.
+ */
+export function isSnapshotWithinFormulaLimit(snapshot: string): boolean {
+  // `vtf:<type>:<value>:<formula>`. The match consumes the marker alone, so
+  // the fields after a value that happens to read `vtf` are still examined.
+  const formulaField = /:vtf(?=:[^:\n]*:[^:\n]*:([^:\n]*))/g;
+  let chars = 0;
+  let match: RegExpExecArray | null;
+  while ((match = formulaField.exec(snapshot)) !== null) {
+    // Each save escape decodes to one character; a CRLF's CR is not loaded.
+    chars += match[1]!.replace(/\\[cnb]/g, ' ').replace(/\r$/, '').length;
+    if (chars > MAX_SHEET_FORMULA_CHARS) return false;
+  }
+  return true;
+}
+
+/**
  * Entries a stored save gives whole-sheet verbs to walk: its declared area,
  * which contains every saved cell and row or column setting, plus its named
  * ranges.
@@ -682,9 +771,13 @@ export function isSnapshotWithinSheetLimits(
 export function storedSnapshotEntries(snapshot: string): number {
   let area = 0;
   let names = 0;
-  for (const match of snapshot.matchAll(/(?:^|[\r\n])(?:name:|sheet:c:(\d+):r:(\d+)(?=[:\r\n]|$))/g)) {
+  for (const match of snapshot.matchAll(/(?:^|\n)(?:name:|sheet:c:(\d+):r:(\d+)(?=[:\r\n]|$))/g)) {
     if (match[1] === undefined) names += 1;
-    else area = Math.max(area, Number(match[1]) * Number(match[2]));
+    else {
+      const count = Number(match[1]) * Number(match[2]);
+      if (!Number.isSafeInteger(count)) return MAX_COMMAND_SHEET_WORK + 1;
+      area = Math.max(area, count);
+    }
   }
   return area + names;
 }

@@ -58,7 +58,8 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).toContain('      SocialCalc.special_chars(whichpart) +');
     expect(patched).toContain("SocialCalc.CtrlSEditorDone('socialcalc-editbox', whichpart);");
     expect(patched).not.toContain('onclick="SocialCalc.CtrlSEditorDone');
-    expect(patched).toContain("s.replace(/\\r\\n?|[\\n\\u2028\\u2029]/g, '\\\\n')");
+    expect(patched).toContain("ReplaceSaveEscapes(s, /\\r\\n?|[\\n\\u2028\\u2029]/g, '\\\\n')");
+    expect(patched.match(/SocialCalc\.ReplaceSaveEscapes\(/g)).toHaveLength(6);
     expect(patched).toContain('SocialCalc.ExecAtSaveLineStart(boundaryregex, str)');
     expect(patched).not.toContain('boundaryregex.exec(str)');
     expect(patched).not.toContain('lastregex.exec(str)');

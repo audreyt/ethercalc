@@ -2,21 +2,22 @@ import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/share
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
 import * as XLSX from '@e965/xlsx';
 import { core, type TextStep } from './sheet-core.ts';
-import { csvToSocialCalc } from './csv.ts';
+import { csvToSocialCalc, tsvToSocialCalc } from './csv.ts';
 import { MAX_SHEET_CELLS, MAX_SOCIALCALC_COL, MAX_SOCIALCALC_ROW } from './command-limits.ts';
+import { utf8Bytes } from './snapshot-storage.ts';
 import {
   countWorksheetCells,
   countWorksheetMergedCells,
   countWorksheetText,
   dropSheetReferences,
   enforceImportArchiveLimit,
-  enforceActualImportArchiveLimit,
   enforceSocialCalcColumnLimit,
   ImportArchiveTooLargeError,
   ImportDimensionsTooLargeError,
   ImportTooLargeError,
   MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
   MAX_IMPORT_CELLS,
+  newFormulaTextBudget,
   readBoundedWorkbook,
   sheetReferences,
   textRowsToSave,
@@ -125,6 +126,29 @@ function sheetReferenceStart(body: string, bang: number): number {
   return -1;
 }
 
+/**
+ * Looks a key up the way a `Map` built from `entries` would, but by binary
+ * search. V8 interns every string a `Map` or `Set` is asked for, in a single
+ * table per isolate, and an uploader can pick names that collide in it.
+ * Comparing two strings interns neither of them.
+ */
+function lookupByComparison<T>(
+  entries: Array<readonly [string, T]>,
+): (key: string) => T | undefined {
+  // A stable sort keeps equal keys in order, so the last one wins as in a `Map`.
+  entries.sort(([a], [b]) => Number(a > b) - Number(a < b));
+  return (key) => {
+    let low = 0;
+    let high = entries.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (entries[mid]![0] <= key) low = mid + 1;
+      else high = mid;
+    }
+    return low > 0 && entries[low - 1]![0] === key ? entries[low - 1]![1] : undefined;
+  };
+}
+
 function sheetReferenceRewriter(
   sheetNames: readonly string[],
   room: string,
@@ -133,20 +157,31 @@ function sheetReferenceRewriter(
   byteLimit: number,
 ): (body: string) => string {
   if (sheetNames.length === 0) return (body) => body;
-  const targets = new Map(
+  const targetOf = lookupByComparison(
     sheetNames.map((name, offset) => [name, `'${room}.${firstIndex + offset}'!`]),
   );
   let growth = priorGrowth;
   return (body) => {
     const pieces: string[] = [];
     let copied = body.length;
+    // Formula strings can themselves contain text like Prices!A1. Mark
+    // quoted spans once instead of rescanning the prefix at each bang.
+    // A bang *following* a quoted sheet name remains a reference operator.
+    const quoted = new Uint8Array(body.length);
+    for (const m of body.matchAll(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g)) {
+      quoted.fill(1, m.index, m.index + m[0].length);
+    }
     let bang = body.lastIndexOf('!');
     while (bang > 0) {
+      if (quoted[bang]) {
+        bang = body.lastIndexOf('!', bang - 1);
+        continue;
+      }
       const start = sheetReferenceStart(body, bang);
       const target =
         start === -1
           ? undefined
-          : targets.get(
+          : targetOf(
               body[start] === "'"
                 ? body.slice(start + 1, bang - 1).replace(/''/g, "'")
                 : body.slice(start, bang),
@@ -189,23 +224,26 @@ function workbookSheetsToSaves(
   firstIndex: number,
   byteLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string[] {
-  const childRooms = new Set(sheetNames.map((_, offset) => `${room}.${firstIndex + offset}`));
+  const isChildRoom = lookupByComparison(
+    sheetNames.map((_, offset) => [`${room}.${firstIndex + offset}`, true]),
+  );
   const toChildRooms = sheetReferenceRewriter(sheetNames, room, firstIndex, 0, byteLimit);
   const importSheetRef = (formula: string): string | null => {
     const rewritten = toChildRooms(formula);
     const inside = sheetReferences(rewritten).every(
-      (name) => name !== null && childRooms.has(name),
+      (name) => name !== null && isChildRoom(name),
     );
     return inside ? rewritten : null;
   };
   const sc = newSocialCalcNamespace();
+  const chargeFormulaText = newFormulaTextBudget();
   let totalSaveBytes = 0;
   return withSharedRecalcBudget(
     sc,
     () =>
       sheetNames.map((name) => {
-        const save = worksheetToSave(wb.Sheets[name]!, importSheetRef, sc);
-        totalSaveBytes += save.length;
+        const save = worksheetToSave(wb.Sheets[name]!, importSheetRef, sc, chargeFormulaText, byteLimit);
+        totalSaveBytes += utf8Bytes(save);
         if (totalSaveBytes > byteLimit) {
           throw new ImportArchiveTooLargeError(totalSaveBytes, byteLimit);
         }
@@ -221,12 +259,25 @@ function enforceWorkbookSheetBudgets(
   textLimit: number,
 ): void {
   const totals = { cells: 0, merged: 0, text: 0, grid: 0 };
+  // Several names may point at the same sheet. Measure that object once,
+  // but count each appearance so refusal order and totals stay workbook-wide.
+  const measured = new Map<XLSX.WorkSheet, typeof totals>();
   for (const name of names) {
     const ws = wb.Sheets[name]!;
-    totals.grid += enforceSocialCalcColumnLimit(ws);
-    totals.cells += countWorksheetCells(ws);
-    totals.merged += countWorksheetMergedCells(ws);
-    totals.text += countWorksheetText(ws);
+    let cost = measured.get(ws);
+    if (!cost) {
+      cost = {
+        grid: enforceSocialCalcColumnLimit(ws),
+        cells: countWorksheetCells(ws),
+        merged: countWorksheetMergedCells(ws),
+        text: totals.text <= textLimit ? countWorksheetText(ws, textLimit - totals.text) : 0,
+      };
+      measured.set(ws, cost);
+    }
+    totals.grid += cost.grid;
+    totals.cells += cost.cells;
+    totals.merged += cost.merged;
+    if (totals.text <= textLimit) totals.text += cost.text;
   }
   const caps = { cells: MAX_IMPORT_CELLS, text: textLimit, grid: MAX_WORKBOOK_GRID_POSITIONS };
   switch (core.workbookRefusal(totals, caps)) {
@@ -273,14 +324,14 @@ export function enforceTextImportLimits(
   // Latin-1 maps each byte 1:1 to a code unit so regex offsets stay byte counts,
   // avoiding a per-byte JS loop over megabyte fields.
   const text = new TextDecoder('latin1').decode(bytes);
-  const special = format === 'tsv' ? /[",\t\r\n]/g : /[",\r\n]/g;
+  const special = format === 'tsv' ? /["\t\r\n]/g : /[",\r\n]/g;
   const steps = core.textSteps();
   let rows = 0;
   let columns = 1;
   let widest = 0;
   let fieldBytes = 0;
   let quoted = false;
-  let pos = 0;
+  let pos = text.startsWith("\xEF\xBB\xBF") ? 3 : 0;
   const setFieldBytes = (size: number): void => {
     fieldBytes = size;
     if (fieldBytes > limits.maxFieldBytes) {
@@ -299,6 +350,11 @@ export function enforceTextImportLimits(
   while (special.test(text)) {
     const at = special.lastIndex - 1;
     setFieldBytes(fieldBytes + at - pos);
+    if (format === 'tsv' && !quoted && fieldBytes > 0 && text[at] === '"') {
+      setFieldBytes(fieldBytes + 1);
+      pos = special.lastIndex;
+      continue;
+    }
     // One scalar call per delimiter, not per byte. The kernel's steps decide
     // what it does to the quotes, column, field budget and scan position.
     const step: TextStep | undefined = steps[core.delimiter(quoted, text, at)];
@@ -323,15 +379,22 @@ export function enforceTextImportLimits(
 function uniqueTitle(
   preferred: string,
   nextIdx: number,
-  currentTitles: readonly string[],
+  taken: ReadonlySet<string>,
 ): string {
   let title = preferred.trim() || `Sheet${nextIdx}`;
-  if (currentTitles.map((t) => t.toLowerCase()).includes(title.toLowerCase())) {
+  if (taken.has(title.toLowerCase())) {
     title = `${title}_${nextIdx}`;
   }
   return title;
 }
 
+/**
+ * Copy out the leading {@link MAX_MULTI_SHEET_TITLE_LENGTH} code units of a
+ * title. A bare `slice` is a view in V8 and pins the whole text it came from.
+ */
+function clampTitle(title: string): string {
+  return [...title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH)].join('');
+}
 
 export function buildMultiSheetImport(
   bytes: Uint8Array,
@@ -344,8 +407,7 @@ export function buildMultiSheetImport(
     throw new RangeError('firstIndex must be a positive safe integer');
   }
   enforceImportArchiveLimit(bytes);
-  const readable = enforceActualImportArchiveLimit(bytes);
-  const wb = readBoundedWorkbook(readable, readFn, { type: 'array', cellFormula: true });
+  const wb = readBoundedWorkbook(bytes, readFn, { type: 'array', cellFormula: true });
   const names: string[] = Array.isArray(wb.SheetNames) ? wb.SheetNames : [];
   if (names.length > MAX_MULTI_SHEETS) {
     throw new ImportTooManySheetsError(names.length);
@@ -393,7 +455,7 @@ export function parseAddSheetRequest(
   ) {
     return null;
   }
-  return { title: raw.title, requestId: raw.requestId };
+  return { title: clampTitle(raw.title), requestId: raw.requestId };
 }
 
 /**
@@ -403,11 +465,25 @@ export function parseAddSheetRequest(
  */
 export interface AppendImportPlan {
   readonly count: number;
-  /** Names used for cross-sheet formula rewrite (workbook sheet names). */
-  readonly referenceNames: readonly string[];
   /** Preferred display titles before live TOC uniqueness is applied. */
   readonly preferredTitles: readonly string[];
   materializeSaves(room: string, firstIndex: number, isPrivate?: boolean): readonly string[];
+}
+
+function readAppendWorkbook(
+  readable: Uint8Array,
+  readFn: typeof XLSX.read,
+  textLimit: number,
+): { readonly wb: XLSX.WorkBook; readonly present: readonly string[] } {
+  const wb = readBoundedWorkbook(readable, readFn, { type: 'array', cellFormula: true });
+  const names: string[] = Array.isArray(wb.SheetNames) ? wb.SheetNames : [];
+  const present = names.filter((name) => Boolean(wb.Sheets[name]));
+  if (present.length > MAX_MULTI_SHEETS) {
+    throw new ImportTooManySheetsError(present.length);
+  }
+
+  enforceWorkbookSheetBudgets(wb, present, textLimit);
+  return { wb, present };
 }
 
 export function prepareAppendImportPlan(
@@ -428,7 +504,6 @@ export function prepareAppendImportPlan(
     const referenceNames = [preferred];
     return {
       count: 1,
-      referenceNames,
       preferredTitles: [preferred],
       materializeSaves(room: string, firstIndex: number, isPrivate = false): readonly string[] {
         if (fmt === 'socialcalc') {
@@ -437,8 +512,7 @@ export function prepareAppendImportPlan(
           return [isPrivate ? dropSheetReferences(save, `${room}.${firstIndex}`) : save];
         }
         const text = new TextDecoder('utf-8').decode(bytes);
-        const csvText = fmt === 'tsv' ? text.replace(/\t/g, ',') : text;
-        return [csvToSocialCalc(csvText, isPrivate)];
+        return [fmt === 'tsv' ? tsvToSocialCalc(text, isPrivate) : csvToSocialCalc(text, isPrivate)];
       },
     };
   }
@@ -448,21 +522,16 @@ export function prepareAppendImportPlan(
   }
 
   enforceImportArchiveLimit(bytes);
-  const readable = enforceActualImportArchiveLimit(bytes);
-  const wb = readBoundedWorkbook(readable, readFn, { type: 'array', cellFormula: true });
-  const names: string[] = Array.isArray(wb.SheetNames) ? wb.SheetNames : [];
-  const present = names.filter((name) => Boolean(wb.Sheets[name]));
-  if (present.length > MAX_MULTI_SHEETS) {
-    throw new ImportTooManySheetsError(present.length);
-  }
-
-  enforceWorkbookSheetBudgets(wb, present, textLimit);
+  // Callers hold the plan across their `await`s, so it must not reach the
+  // parsed workbook, whose sheet names and other metadata are uncapped. Keep
+  // only the upload and the short titles, and parse again for the saves.
+  const preferredTitles = readAppendWorkbook(bytes, readFn, textLimit).present.map(clampTitle);
 
   return {
-    count: present.length,
-    referenceNames: present,
-    preferredTitles: present.map((name) => name),
+    count: preferredTitles.length,
+    preferredTitles,
     materializeSaves(room: string, firstIndex: number): readonly string[] {
+      const { wb, present } = readAppendWorkbook(bytes, readFn, textLimit);
       return workbookSheetsToSaves(wb, present, room, firstIndex, textLimit);
     },
   };
@@ -491,14 +560,14 @@ export function buildMultiSheetAppendImport(
   const startMax = getMaxSubsheetIndex(existingLinks, room);
   const firstIndex = startMax + 1;
   const saves = plan.materializeSaves(room, firstIndex);
-  const currentTitles = [...existingTitles];
+  const taken = new Set(existingTitles.map((t) => t.toLowerCase()));
   const subSheets: MultiSheetAppendSheet[] = [];
 
   for (let i = 0; i < plan.count; i++) {
     const nextIdx = firstIndex + i;
     const subroom = `${room}.${nextIdx}`;
-    const title = uniqueTitle(plan.preferredTitles[i]!, nextIdx, currentTitles);
-    currentTitles.push(title);
+    const title = uniqueTitle(plan.preferredTitles[i]!, nextIdx, taken);
+    taken.add(title.toLowerCase());
     subSheets.push({
       subroom,
       save: saves[i]!,

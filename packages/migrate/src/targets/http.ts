@@ -247,7 +247,9 @@ export class HttpTarget implements MigrationTarget {
         );
       }
       // 5xx and we have attempts left: sleep with jitter, then retry.
-      const backoffMs = 200 * attempt + Math.floor(Math.random() * 100);
+      // Standalone room leases last 20 seconds. The ordinary sub-second
+      // retry loop would exhaust all three attempts inside a single lease.
+      const backoffMs = (res.status === 503 && res.headers.get('Retry-After') === '1' ? 21_000 : 200 * attempt) + Math.floor(Math.random() * 100);
       await new Promise((r) => setTimeout(r, backoffMs));
     }
     // Unreachable — the loop always either returns or throws on the

@@ -196,6 +196,10 @@
       },
     },
   },
+  "patchedDependencies": {
+    "miniflare@4.20260714.0": "third-party/patches/miniflare@4.20260714.0.patch",
+    "@e965/xlsx@0.20.3": "third-party/patches/@e965%2Fxlsx@0.20.3.patch",
+  },
   "overrides": {
     "emitter": "file:./third-party/emitter",
     "vite": "catalog:",

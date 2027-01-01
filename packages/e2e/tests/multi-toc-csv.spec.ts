@@ -28,13 +28,13 @@ function sheetCreateUrl(base: string, room: string): string {
 }
 
 function isGuardedSheetCreate(response: Response, sheetUrl: string): boolean {
-  if (response.url() !== sheetUrl) return false;
+  if (response.url().split('?')[0] !== sheetUrl) return false;
   if (response.request().method() !== 'POST') return false;
   return response.request().headers()['content-type'] === SHEET_CONTENT_TYPE;
 }
 
 function isLegacyParentCsvPost(response: Response, roomUrl: string): boolean {
-  if (response.url() !== roomUrl) return false;
+  if (response.url().split('?')[0] !== roomUrl) return false;
   if (response.request().method() !== 'POST') return false;
   return response.request().headers()['content-type'] === 'text/csv';
 }

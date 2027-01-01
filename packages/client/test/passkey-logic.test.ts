@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   copyToPrivate,
+  pageWindow, strayFrame, type FramedWindow,
   currentRoom,
   decideMount,
   logout,
@@ -573,4 +574,28 @@ describe('decideMount', () => {
       kind: 'private-readable-viewonly',
     });
   });
+});
+
+it('reports a failed logout response', async () => {
+  const host = makeHost({ fetch: async () => new Response(null, {status:503}) });
+  await expect(logout(host)).rejects.toThrow('logout failed');
+});
+
+it('selects the outer document and checks each workbook or ordinary tab', () => {
+  function page(pathname: string, parent?: FramedWindow, frameElement: object = {}): FramedWindow {
+    return {
+      location: { pathname, href: `https://example.test${pathname}`, assign: vi.fn(), replace: vi.fn() },
+      frameElement: parent ? frameElement : null,
+      get parent(): FramedWindow { return parent ?? this; },
+    };
+  }
+  const outer = page('/home');
+  const book = page('/=notes', outer, { src: '/=notes' });
+  const sheet = page('/notes.1', book);
+  expect(pageWindow(sheet)).toBe(outer);
+  expect(strayFrame(sheet)).toBeNull();
+  for (const child of [page('/other.1', book), page('/notes', book), page('/', book), page('/notes', outer, {src:'/other'})]) {
+    expect(strayFrame(child)).toBe(child);
+  }
+  expect(strayFrame(page('/notes', outer))).toBeNull();
 });

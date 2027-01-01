@@ -100,6 +100,8 @@ export interface SheetObject {
   ResetSheet: () => void;
   cells: Record<string, unknown>;
   recalconce?: boolean;
+  attribs?: { recalc?: string };
+  recalcdata?: { nextcalc: string };
 }
 
 export interface SpreadsheetLike {
@@ -170,8 +172,27 @@ export interface SocialCalcGlobal {
   RecalcInfo: {
     LoadSheet?: (ref: string) => void;
     LoadSheetCache?: Record<string, string>;
+    /**
+     * An `ask.recalc` needs no more waiting for. `copy` is the sheet the reply
+     * put in the cache, `stale` the sheet whose values that makes out of date.
+     */
+    LoadSheetReply?: (room: string, copy?: SheetObject | null, stale?: SheetObject) => void;
+    /** The WebSocket has just opened (`true`) or closed (`false`). */
+    LoadSheetSocket?: (open: boolean) => void;
+    sheet?: SheetObject | null;
+    currentState?: number;
+    state?: { idle: number };
   };
-  Formula?: { SheetCache?: { sheets?: Record<string, unknown> } };
+  Formula?: {
+    FindInSheetCache?: (ref: string) => unknown;
+    SheetCache?: { sheets?: Record<string, unknown> };
+    AddSheetToCache?: (room: string, sheetdata: string) => SheetObject | null;
+    OperandAsSheetName?: (
+      sheet: SheetObject,
+      operand: Array<{ type: string; value: string }>,
+    ) => { value: string; error?: string };
+    TokenType?: Record<'coord' | 'op' | 'name' | 'string', number>;
+  };
   Keyboard?: { passThru?: boolean };
   CurrentSpreadsheetControlObject?: SpreadsheetLike;
 
@@ -199,6 +220,7 @@ export interface SocialCalcGlobal {
     saveundo: boolean,
     isRemote: boolean,
   ) => void;
+  TriggerIoAction?: { Email: (...args: unknown[]) => unknown };
   EditedTriggerCell?: (...args: unknown[]) => void;
   MoveECell?: (editor: EditorObject, newcell: string) => string;
   GetEditorCellElement?: (
@@ -208,7 +230,11 @@ export interface SocialCalcGlobal {
   ) => CellElement | undefined;
   coordToCr?: (coord: string) => ECellInfo;
   EditorSheetStatusCallback?: (a: unknown, kind: string, arg: unknown, editor: EditorObject) => void;
-  RecalcLoadedSheet?: (room: string, sheetdata: string, recalc: boolean) => void;
+  RecalcSheet?: (sheet: SheetObject) => void;
+  RecalcTimerRoutine?: (...args: unknown[]) => unknown;
+  DoRenderStep?: (...args: unknown[]) => unknown;
+  /** The meter that `installFormulaLimits` adds to the engine. */
+  RecalcBudgetsSpent?: () => number;
 
   // `SocialCalc.Sheet` is used as a class — we only need to access `.prototype`.
   Sheet?: { prototype: SheetProto };

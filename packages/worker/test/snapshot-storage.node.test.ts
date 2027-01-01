@@ -11,8 +11,8 @@ import {
   MAX_SNAPSHOT_BYTES,
   MAX_SNAPSHOT_CHUNKS,
   SNAPSHOT_CHUNK_BYTES,
+  fitSnapshotToSizeLimit,
   hasSnapshot,
-  isSnapshotWithinSizeLimit,
   readSnapshot,
   readSnapshotMeta,
   snapshotEntries,
@@ -286,34 +286,103 @@ describe('snapshotEntries', () => {
   );
 });
 
-describe('isSnapshotWithinSizeLimit', () => {
+describe('fitSnapshotToSizeLimit', () => {
+  const LIMIT_ERROR = 'Formula exceeds resource limits';
+  /** A save holding `cells`, padded by its text cell to `bytes` overall. */
+  const saveOf = (bytes: number, cells: readonly string[]): string => {
+    const head = 'version:1.5\ncell:A1:t:';
+    const tail = `\n${cells.join('\n')}\n`;
+    return head + 'x'.repeat(bytes - Buffer.byteLength(head + tail)) + tail;
+  };
+  const cellsOf = (save: string | null): string[] => save!.split('\n').slice(2, -1);
+
   it('pins the ceiling to the 25 MiB request-body cap', () => {
     expect(MAX_SNAPSHOT_BYTES).toBe(26_214_400);
   });
 
-  it('accepts a new room up to the ceiling and refuses one byte more', () => {
-    const atLimit = 'x'.repeat(MAX_SNAPSHOT_BYTES);
-    expect(isSnapshotWithinSizeLimit(atLimit, null)).toBe(true);
-    expect(isSnapshotWithinSizeLimit(`${atLimit}x`, null)).toBe(false);
-  });
+  it.each([false, true])(
+    'accepts a new room up to the ceiling and refuses one byte more (linked: %s)',
+    (linked) => {
+      const atLimit = 'x'.repeat(MAX_SNAPSHOT_BYTES);
+      expect(fitSnapshotToSizeLimit(atLimit, null, linked) === atLimit).toBe(true);
+      expect(fitSnapshotToSizeLimit(`${atLimit}x`, null, linked)).toBeNull();
+    },
+  );
 
   it('measures UTF-8 bytes rather than UTF-16 code units', () => {
     // é = 2 UTF-8 bytes: half as many code units already fill the ceiling.
     const atLimit = 'é'.repeat(MAX_SNAPSHOT_BYTES / 2);
-    expect(isSnapshotWithinSizeLimit(atLimit, null)).toBe(true);
-    expect(isSnapshotWithinSizeLimit(`${atLimit}x`, null)).toBe(false);
+    expect(fitSnapshotToSizeLimit(atLimit, null, false) === atLimit).toBe(true);
+    expect(fitSnapshotToSizeLimit(`${atLimit}x`, null, false)).toBeNull();
   });
 
   it('lets a room that is already over the ceiling edit or shrink, not grow', () => {
     const stored = 'x'.repeat(MAX_SNAPSHOT_BYTES + 2);
-    expect(isSnapshotWithinSizeLimit(stored, stored)).toBe(true);
-    expect(isSnapshotWithinSizeLimit(stored.slice(1), stored)).toBe(true);
-    expect(isSnapshotWithinSizeLimit(`${stored}x`, stored)).toBe(false);
+    expect(fitSnapshotToSizeLimit(stored, stored, false) === stored).toBe(true);
+    expect(fitSnapshotToSizeLimit(stored.slice(1), stored, false)).toHaveLength(
+      stored.length - 1,
+    );
+    expect(fitSnapshotToSizeLimit(`${stored}x`, stored, false)).toBeNull();
   });
 
   it('does not extend that allowance to a room below the ceiling', () => {
     const next = 'x'.repeat(MAX_SNAPSHOT_BYTES + 1);
-    expect(isSnapshotWithinSizeLimit(next, 'small')).toBe(false);
+    expect(fitSnapshotToSizeLimit(next, 'small', false)).toBeNull();
+  });
+
+  it('counts the formula results of a sheet that reads no other room', () => {
+    const next = saveOf(MAX_SNAPSHOT_BYTES + 1, [`cell:B1:vtf:t:${'y'.repeat(99)}:A9`]);
+    expect(fitSnapshotToSizeLimit(next, null, false)).toBeNull();
+  });
+
+  it('replaces long errors, then the longest values until a linked save fits', () => {
+    const type = `e${'中'.repeat(20)}`;
+    const next = saveOf(MAX_SNAPSHOT_BYTES + 200, [
+      `cell:B1:vtf:t:${'y'.repeat(100)}:"r"!A1`,
+      `cell:B2:vtf:t:${'中'.repeat(60)}:"r"!A2:f:1`,
+      `cell:B3:vtf:${type}:0:"r"!A3:ro:yes:e:${type.slice(1)}:f:2`,
+      'cell:B4:vtf:n:42:"r"!A4',
+      'cell:B5:vtf:e#DIV/0!:0:1/0:e:#DIV/0!',
+      `cell:AA6:vt:${type}:0`,
+    ]);
+    const fitted = fitSnapshotToSizeLimit(next, null, true);
+    expect(cellsOf(fitted)).toEqual([
+      `cell:B1:vtf:t:${'y'.repeat(100)}:"r"!A1`,
+      `cell:B2:vtf:e#VALUE!:0:"r"!A2:e:${LIMIT_ERROR}:f:1`,
+      `cell:B3:vtf:e#VALUE!:0:"r"!A3:ro:yes:e:${LIMIT_ERROR}:f:2`,
+      'cell:B4:vtf:n:42:"r"!A4',
+      'cell:B5:vtf:e#DIV/0!:0:1/0:e:#DIV/0!',
+      `cell:AA6:vt:${type}:0`,
+    ]);
+    expect(Buffer.byteLength(fitted!)).toBeLessThanOrEqual(MAX_SNAPSHOT_BYTES);
+  });
+
+  it('replaces every long error, also once the save fits', () => {
+    const error = (row: number) => `cell:B${row}:vtf:e${'z'.repeat(50)}:0:"r"!A1`;
+    const next = saveOf(MAX_SNAPSHOT_BYTES + 1, [error(1), error(20)]);
+    expect(cellsOf(fitSnapshotToSizeLimit(next, null, true))).toEqual([
+      `cell:B1:vtf:e#VALUE!:0:"r"!A1:e:${LIMIT_ERROR}`,
+      `cell:B20:vtf:e#VALUE!:0:"r"!A1:e:${LIMIT_ERROR}`,
+    ]);
+  });
+
+  it('keeps results no longer than the limit error, and no own content in their place', () => {
+    const short = `cell:B1:vtf:t:${'y'.repeat(42)}:"r"!A1`;
+    const stored = saveOf(MAX_SNAPSHOT_BYTES + 44, [short]);
+    expect(fitSnapshotToSizeLimit(stored, null, true) === stored).toBe(true);
+    expect(fitSnapshotToSizeLimit(`${stored}x`, stored, true)).toBeNull();
+    const converted = saveOf(MAX_SNAPSHOT_BYTES + 44, ['cell:B1:v:1']);
+    expect(fitSnapshotToSizeLimit(converted, stored, false)).toBeNull();
+  });
+
+  it('keeps a linked room that is over the ceiling editable while its results grow', () => {
+    const stored = saveOf(MAX_SNAPSHOT_BYTES + 100, ['cell:B1:vtf:n:1:"r"!A1']);
+    const next = stored.replace('n:1:', `t:${'y'.repeat(99)}:`);
+    expect(cellsOf(fitSnapshotToSizeLimit(next, stored, true))).toEqual([
+      `cell:B1:vtf:e#VALUE!:0:"r"!A1:e:${LIMIT_ERROR}`,
+    ]);
+    expect(fitSnapshotToSizeLimit(next, next, true) === next).toBe(true);
+    expect(fitSnapshotToSizeLimit(`${next}x`, stored, true)).toBeNull();
   });
 });
 

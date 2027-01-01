@@ -29,7 +29,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { main } from '../packages/cli/src/run.ts';
-import type { LaunchPlan } from '../packages/cli/src/map.ts';
+import { standaloneRoomLimit, type LaunchPlan } from '../packages/cli/src/map.ts';
 import { main as migrateMain } from '../packages/migrate/src/cli.ts';
 import { RespClient } from '../packages/migrate/src/resp-client.ts';
 
@@ -242,6 +242,13 @@ async function launchWorkerd(plan: LaunchPlan): Promise<number> {
     }
 
     const childEnv: Record<string, string | undefined> = { ...process.env, ...plan.env };
+    childEnv["ETHERCALC_SELF_HOSTED"] = "1";
+    if (!childEnv.ETHERCALC_LIVE_ROOM_LIMIT) {
+      // Read the inherited soft descriptor ceiling; never raise a host limit.
+      const probe = spawnSync('/bin/sh', ['-c', 'ulimit -n'], { encoding: 'utf8' });
+      childEnv.ETHERCALC_LIVE_ROOM_LIMIT = standaloneRoomLimit(probe.stdout, os.totalmem());
+    }
+    childEnv["ETHERCALC_TRUST_CF_CONNECTING_IP"] ??= "fallback";
     // config.capnp reads BASEPATH from ETHERCALC_BASEPATH; preserve legacy BASEPATH exports too.
     if (childEnv['BASEPATH'] && !childEnv['ETHERCALC_BASEPATH']) {
       childEnv['ETHERCALC_BASEPATH'] = childEnv['BASEPATH'];

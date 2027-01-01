@@ -6,14 +6,19 @@ import {
   initializeSpreadsheet,
   installLegacyExportBindings,
   installSocialCalcLogoLink,
+  isExportType,
   openLegacyExportDialog,
   type BootHost,
   type DialogHostElement,
 } from '../src/boot.ts';
 import { createSocialCalcFactory } from '../../socialcalc-headless/src/socialcalc.bundled.ts';
 import { makeSocialCalc, makeSpreadsheet } from './mock-socialcalc.ts';
+import { MockWebSocket } from './mock-ws.ts';
 
 interface FakeDialogElement extends DialogHostElement {
+  style: Record<string, string>;
+  dataset: Record<string, string>;
+  replaceChildren: () => void;
   readonly tag: string;
   readonly children: DialogHostElement[];
   readonly listeners: Record<string, Array<() => void>>;
@@ -24,6 +29,7 @@ function makeFakeDialogElement(tag: string): FakeDialogElement {
   const children: DialogHostElement[] = [];
   const listeners: Record<string, Array<() => void>> = {};
   const element: FakeDialogElement = {
+    style: {}, dataset: {}, replaceChildren: vi.fn(),
     tag,
     children,
     listeners,
@@ -95,6 +101,7 @@ function makeHost(overrides: Partial<BootHost> = {}): BootHost {
       fn();
       return 1;
     }),
+    __ETHERCALC_BASE__: overrides.__ETHERCALC_BASE__ ?? 'http://h/',
   };
   if (overrides.spreadsheet) host.spreadsheet = overrides.spreadsheet;
   if (overrides.DoGraph) host.DoGraph = overrides.DoGraph;
@@ -103,7 +110,6 @@ function makeHost(overrides: Partial<BootHost> = {}): BootHost {
   if (overrides.Drupal) host.Drupal = overrides.Drupal;
   if (overrides.document) host.document = overrides.document;
   if (overrides.open) host.__exportOpen = overrides.open;
-  if (overrides.parent) host.parent = overrides.parent;
   return host;
 }
 
@@ -244,19 +250,18 @@ describe('deriveExportFilename', () => {
 });
 
 describe('legacy export bindings', () => {
-  it('builds the legacy relative export URLs', () => {
+  it('builds the legacy export URLs under the app directory', () => {
     expect(
       buildLegacyExportUrl('xlsx', 'room1', {
         isMultiple: false,
-        parentPathname: '/room1/edit',
+        base: 'http://h/sheets/',
       }),
-    ).toBe('../room1.xlsx');
+    ).toBe('http://h/sheets/room1.xlsx');
 
     expect(
       buildLegacyExportUrl('ods', 'room1.2', {
         isMultiple: true,
-        parentHref: 'http://127.0.0.1:3210/=room1',
-        parentPathname: '/room1.2',
+        base: 'http://127.0.0.1:3210/',
       }),
     ).toBe('http://127.0.0.1:3210/=room1.ods');
 
@@ -264,9 +269,22 @@ describe('legacy export bindings', () => {
     expect(
       buildLegacyExportUrl('xlsx', 'sheet1', {
         isMultiple: false,
-        parentPathname: '/sheet1/view',
+        base: 'http://h/',
       }),
-    ).toBe('../sheet1.xlsx');
+    ).toBe('http://h/sheet1.xlsx');
+  });
+
+  it('accepts only the media type of the chosen format', () => {
+    expect(isExportType('csv', 'text/csv; charset=utf-8')).toBe(true);
+    expect(isExportType('html', 'text/html; charset=utf-8')).toBe(true);
+    expect(
+      isExportType('xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+    ).toBe(true);
+    expect(isExportType('ods', 'application/vnd.oasis.opendocument.spreadsheet')).toBe(true);
+    // What the raw-save route and the JSON exports answer with.
+    expect(isExportType('html', 'text/plain; charset=utf-8')).toBe(false);
+    expect(isExportType('csv', 'application/json; charset=utf-8')).toBe(false);
+    expect(isExportType('csv', null)).toBe(false);
   });
 
   it('binds the top-left export cell and opens the legacy dialog', () => {
@@ -286,12 +304,6 @@ describe('legacy export bindings', () => {
         body: fakeDocument.body,
       },
       open,
-      parent: {
-        location: {
-          href: 'http://127.0.0.1:3210/room1',
-          pathname: '/room1',
-        },
-      },
     });
     host.SocialCalc._room = 'room1';
     host.SocialCalc.Constants.s_loc_export = 'Export';
@@ -322,7 +334,7 @@ describe('legacy export bindings', () => {
 
     const csvButton = buttons.find((button) => button.children[0]?.textContent === 'CSV');
     for (const listener of csvButton?.listeners.click ?? []) listener();
-    expect(open).toHaveBeenCalledWith('./room1.csv');
+    expect(open).toHaveBeenCalledWith('http://h/room1.csv', 'csv');
     // Clicking a format button's nested `m3e-dialog-action` calls
     // `dialog.hide()` (see the fake element's `appendChild`, mirroring
     // `ActionElementBase`), which — faithful to the real `m3e-dialog` —
@@ -333,40 +345,36 @@ describe('legacy export bindings', () => {
     expect(dialog?.remove).toHaveBeenCalledTimes(1);
   });
 
-  it('exports from a cross-origin embed using the current document path', () => {
+  it.each([
+    ['embedded', '/embedded', ['./embedded.xlsx', './embedded.csv', './embedded.html', './embedded.ods']],
+    ['abc', '/abc/edit', ['../abc.xlsx', '../abc.csv', '../abc.html', '../abc.ods']],
+    ['abc.1', '/abc.1/edit', ['../=abc.xlsx', '../abc.1.csv', '../abc.1.html', '../=abc.ods']],
+    ['shared.1', '/shared.1', ['./=shared.xlsx', './shared.1.csv', './shared.1.html', './=shared.ods']],
+  ])('exports %s by its own name and path, regardless of the framing workbook', (room, pathname, expected) => {
     const fakeDocument = makeFakeDialogDocument();
     const open = vi.fn();
-    const inaccessibleLocation = {
-      get href(): string {
-        throw new DOMException('Cross-origin location', 'SecurityError');
-      },
-      get pathname(): string {
-        throw new DOMException('Cross-origin location', 'SecurityError');
-      },
-    };
     const host = makeHost({
       document: {
         addEventListener: vi.fn(),
         createElement: fakeDocument.createElement,
         body: fakeDocument.body,
       },
-      location: { search: '', hash: '', pathname: '/embedded' },
-      parent: { location: inaccessibleLocation },
+      location: { search: '', hash: '', pathname },
+      __ETHERCALC_BASE__: 'http://h/',
       open,
     });
-    host.SocialCalc._room = 'embedded';
+    Object.assign(host, {
+      parent: { location: { href: 'http://h/=shared', pathname: '/=shared' } },
+      __MULTI__: { rows: [{ link: '/shared.1', title: 'Sheet1', row: 2 }] },
+    });
+    host.SocialCalc._room = room;
 
     openLegacyExportDialog(host);
     const buttons = fakeDocument.created.filter((el) => el.tag === 'm3e-button');
     for (const button of buttons.slice(0, 4)) {
       for (const listener of button.listeners.click ?? []) listener();
     }
-    expect(open.mock.calls.map(([url]) => url)).toEqual([
-      './embedded.xlsx',
-      './embedded.csv',
-      './embedded.html',
-      './embedded.ods',
-    ]);
+    expect(open.mock.calls.map(([url]) => url)).toEqual(expected.map(path => new URL(path, `http://h${pathname}`).href));
   });
 
   it('resets Keyboard.passThru on Cancel without downloading anything', () => {
@@ -416,7 +424,8 @@ describe('legacy export bindings', () => {
         createElement: fakeDocument.createElement,
         body: fakeDocument.body,
       },
-      parent: { location: { href: 'http://h/sheet1/view', pathname: '/sheet1/view' } },
+      location: { search: '', hash: '', pathname: '/sheet1/view' },
+      __ETHERCALC_BASE__: 'http://h/',
     });
     (host as BootHost & { __MULTI__?: { rows: unknown[] } }).__MULTI__ = { rows: [] };
     host.SocialCalc._room = 'sheet1';
@@ -430,7 +439,7 @@ describe('legacy export bindings', () => {
       (el) => el.tag === 'm3e-button' && el.children[0]?.textContent === 'Excel',
     );
     for (const listener of excelButton?.listeners.click ?? []) listener();
-    expect(open).toHaveBeenCalledWith('../sheet1.xlsx');
+    expect(open).toHaveBeenCalledWith('http://h/sheet1.xlsx', 'xlsx');
   });
 });
 
@@ -519,7 +528,7 @@ describe('page boot', () => {
     };
     const formula = SocialCalc.Formula;
     const upstreamSubstitute = formula.FunctionList['SUBSTITUTE']![0];
-    vi.stubGlobal('document', { readyState: 'complete' });
+    vi.stubGlobal('document', { readyState: 'complete', baseURI: 'http://h/' });
     vi.stubGlobal('window', {
       SocialCalc,
       location: { search: '', hash: '', pathname: '/' },
@@ -540,5 +549,108 @@ describe('page boot', () => {
         false,
       ),
     ).toMatchObject({ type: 't', value: 'x' });
+  });
+
+  // Columns: parent's address, address the page is served at, room, address
+  // after the boot-time push, expected Excel/ODS path, expected CSV/HTML path.
+  it.each([
+    ['/=abc', '/abc.1?auth=t', 'abc.1', '/abc.1/edit', '/=abc', '/abc.1'],
+    ['/=abc', '/abc.1?auth=0&view=1', 'abc.1', '/abc.1/view', '/=abc', '/abc.1'],
+    ['/%3Dabc', '/abc.1?auth=t', 'abc.1', '/abc.1/edit', '/=abc', '/abc.1'],
+    ['/xyz/appeditor', '/xyz?auth=t', 'xyz', '/xyz/edit', '/xyz', '/xyz'],
+    ['/calc/=wb/edit', '/calc/wb.1?auth=t', 'wb.1', '/calc/wb.1/edit', '/calc/=wb', '/calc/wb.1'],
+    ['/calc/portal', '/calc/edit', 'edit', '/calc/edit', '/calc/edit', '/calc/edit'],
+    ['/calc/view/view', '/calc/view?view=1', 'view', '/calc/view/view', '/calc/view', '/calc/view'],
+  ])('exports the room on screen: parent at %s, page served at %s', async (parent, served, room, pushed, book, sheet) => {
+    const fakeDocument = makeFakeDialogDocument();
+    const clicks: Array<(event: { target: unknown }) => void> = [];
+    const location = new URL(served, 'http://h');
+    const open = vi.fn();
+    const SocialCalc = makeSocialCalc();
+    SocialCalc._room = room;
+    SocialCalc.CurrentSpreadsheetControlObject = makeSpreadsheet();
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal('document', {
+      ...fakeDocument,
+      readyState: 'complete',
+      get baseURI(): string {
+        return location.href;
+      },
+      addEventListener: (type: string, listener: (typeof clicks)[number]) => {
+        if (type === 'click') clicks.push(listener);
+      },
+    });
+    vi.stubGlobal('window', {
+      SocialCalc,
+      location,
+      history: {
+        pushState: (_state: unknown, _title: string, url: string) => {
+          location.href = new URL(url, location).href;
+        },
+      },
+      parent: { location: { href: `http://h${parent}` } },
+      fetch: () => Promise.resolve(Response.json({ enabled: false })),
+      addEventListener: vi.fn(),
+      __exportOpen: open,
+    });
+    vi.resetModules();
+    try {
+      await import('../src/boot.ts');
+      expect(location.pathname).toBe(pushed);
+      // Click through the dialog twice: where the push left the address,
+      // then back at the served address, as after the Back button.
+      for (const address of [pushed, served]) {
+        location.href = `http://h${address}`;
+        fakeDocument.created.length = 0;
+        open.mockClear();
+        clicks[0]?.({ target: { closest: () => ({}) } });
+        const buttons = fakeDocument.created.filter((el) => el.tag === 'm3e-button');
+        for (const button of buttons.slice(0, 4)) {
+          for (const listener of button.listeners.click ?? []) listener();
+        }
+        expect(open.mock.calls.map(([url]) => new URL(url, location).pathname)).toEqual([
+          `${book}.xlsx`,
+          `${sheet}.csv`,
+          `${sheet}.html`,
+          `${book}.ods`,
+        ]);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('notes the app directory before the location is rewritten', async () => {
+    const SocialCalc = createSocialCalcFactory() as unknown as BootHost['SocialCalc'];
+    SocialCalc._room = 'room';
+    SocialCalc.CurrentSpreadsheetControlObject = makeSpreadsheet();
+    const doc = {
+      ...makeFakeDialogDocument(),
+      readyState: 'complete',
+      baseURI: 'http://h/sheets/?app=1#room',
+      addEventListener: vi.fn(),
+    };
+    const win = {
+      SocialCalc,
+      location: { search: '?app=1', hash: '#room', pathname: '/sheets/' },
+      history: {
+        pushState: (_state: unknown, _title: string, url: string) => {
+          doc.baseURI = new URL(url, doc.baseURI).href;
+        },
+      },
+      fetch: async () => new Response('{}'),
+      addEventListener: vi.fn(),
+    };
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('WebSocket', class { addEventListener(): void {} });
+    vi.resetModules();
+    try {
+      await import('../src/boot.ts');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(doc.baseURI).toBe('http://h/sheets/room/app');
+    expect((win as Partial<BootHost>).__ETHERCALC_BASE__).toBe('http://h/sheets/');
   });
 });

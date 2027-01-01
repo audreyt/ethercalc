@@ -6,7 +6,8 @@
  *
  * Design constraints (from advisory rounds):
  *   - Credentials keyed by credential ID: `cred:<base64url-id>` →
- *     `{uid, publicKey, counter, transports, deviceType, backedUp}`.
+ *     `{uid, publicKey, counter, transports, deviceType, backedUp,
+ *     possessionProven?}`.
  *     No `uid → creds` index (usernameless login derives uid from
  *     `response.id`).
  *   - Registration: server-generated uid, `residentKey: 'required'`,
@@ -14,6 +15,9 @@
  *   - Login: usernameless — `generateAuthenticationOptions` with no
  *     `allowCredentials`. `loginComplete` loads `cred:<id>` to derive uid.
  *   - Counter updated atomically after successful authentication.
+ *   - A registration is unsigned: it proves neither the origin nor that the
+ *     submitter holds the key. The session it starts therefore ends at the
+ *     credential's first successful authentication.
  *   - `origin` and `rpID` are trust anchors read from env, never from
  *     client bodies.
  *   - Session = HMAC(secret) over `uid|iat|exp`, ~30-day.
@@ -22,6 +26,7 @@
  *   - `session-secret` — 256-bit random, generated once
  *   - `cred:<base64url-id>` — credential record
  *   - `challenge:<random>` — {purpose, uid?, exp}
+ *   - `ceremony-rate:<client>` — {tokens, lastRefillMs, exp}
  *   - `uid:<uid>` — counter for uid generation (ensures uniqueness)
  */
 import {
@@ -36,8 +41,19 @@ import {
   defaultWebAuthnOps,
   type WebAuthnOps,
 } from './lib/webauthn-ops.ts';
-import { createRateLimitStore, rateLimitKey } from './lib/rate-limit.ts';
+import {
+  consumeToken,
+  rateLimitKey,
+  type BucketState,
+  type RateLimitResult,
+} from './lib/rate-limit.ts';
 import { deleteStorageKeysBatched } from './lib/storage-batch.ts';
+import {
+  isUnsafeAuthenticatorData,
+  isUnsafeCbor,
+  isUnsafeClientData,
+  parseAuthBody,
+} from './lib/webauthn-input.ts';
 
 /**
  * Environment for the AuthDO. The Worker passes `ETHERCALC_RP_ID`,
@@ -67,12 +83,23 @@ interface StoredCredential {
   readonly transports: NonNullable<WebAuthnCredential['transports']>;
   deviceType: string;
   backedUp: boolean;
+  /** Present once an assertion has verified; registering never sets it. */
+  possessionProven?: true;
 }
 
 /** Stored challenge, keyed by `challenge:<random>`. */
 interface StoredChallenge {
   readonly purpose: 'register' | 'login';
   readonly uid?: string;
+  readonly exp: number;
+}
+
+/**
+ * Ceremony token bucket of one client, keyed by `ceremony-rate:<client>`.
+ * `exp` is the moment the bucket has refilled completely; from then on the
+ * record says nothing a missing one would not, so it may be deleted.
+ */
+interface StoredCeremonyBucket extends BucketState {
   readonly exp: number;
 }
 
@@ -103,6 +130,8 @@ const SESSION_RENEW_AFTER_MS = 24 * 60 * 60 * 1000; // at most daily
 const ALARM_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_ACTIVE_CHALLENGES = 1_024;
 const SESSION_REVOCATION_PREFIX = 'session-revoked:';
+const CEREMONY_RATE_PREFIX = 'ceremony-rate:';
+const MAX_CEREMONY_BUCKETS = 2_048;
 const CEREMONY_RATE_LIMIT = {
   capacity: 30,
   refillPerSec: 30 / 60,
@@ -195,13 +224,15 @@ function hasAttestationStrings(
  * client wrote itself: `packed` with an `x5c` chain and every other
  * certificate-backed format go through an ASN.1 parser whose cost is
  * quadratic in the length of a single INTEGER. The object is decoded
- * exactly as the verifier decodes it.
+ * exactly as the verifier decodes it, so it has to be safe to decode, and
+ * so does the authenticator data it holds.
  */
 function isUnrequestedAttestation(attestationObject: string): boolean {
   try {
-    const attestation = decodeAttestationObject(
-      isoBase64URL.toBuffer(attestationObject),
-    );
+    const bytes = isoBase64URL.toBuffer(attestationObject);
+    if (isUnsafeCbor(bytes)) return true;
+    const attestation = decodeAttestationObject(bytes);
+    if (isUnsafeAuthenticatorData(attestation.get('authData'))) return true;
     const fmt = attestation.get('fmt');
     if (fmt === 'none') return false;
     return fmt !== 'packed' || attestation.get('attStmt').get('x5c') !== undefined;
@@ -221,7 +252,7 @@ function knownTransports(sent: unknown): StoredCredential['transports'] {
 
 async function readJsonObject(request: Request): Promise<Record<string, unknown> | null> {
   try {
-    const value: unknown = await request.json();
+    const value = parseAuthBody(await request.text());
     return isJsonObject(value) ? value : null;
   } catch {
     return null;
@@ -326,7 +357,6 @@ export class AuthDO implements DurableObject {
   readonly #env: AuthEnv;
   readonly #ops: WebAuthnOps;
   #sessionSecret: string | null = null;
-  readonly #ceremonyRateLimit = createRateLimitStore(2_048);
 
   constructor(
     state: DurableObjectState,
@@ -360,9 +390,8 @@ export class AuthDO implements DurableObject {
     ) {
       // Every unfinished ceremony holds one of MAX_ACTIVE_CHALLENGES slots
       // shared by all users, so an IPv6 client is limited as its /64.
-      const rate = this.#ceremonyRateLimit.consume(
+      const rate = await this.#consumeCeremonyToken(
         rateLimitKey(request.headers.get('X-EC-Client-IP') ?? 'unknown'),
-        CEREMONY_RATE_LIMIT,
       );
       if (!rate.allowed) {
         return new Response('Too many authentication attempts', {
@@ -420,6 +449,47 @@ export class AuthDO implements DurableObject {
     const raw = new Uint8Array(16);
     crypto.getRandomValues(raw);
     return bytesToHex(raw);
+  }
+
+  /**
+   * Spend one of `client`'s ceremony starts. The bucket lives in storage,
+   * next to the challenges it rations: the runtime drops this object after
+   * ten idle seconds, and a bucket that lived on the instance would be
+   * handed back full while the challenges it paid for still hold slots.
+   */
+  async #consumeCeremonyToken(client: string): Promise<RateLimitResult> {
+    const key = `${CEREMONY_RATE_PREFIX}${client}`;
+    return this.#state.blockConcurrencyWhile(async () => {
+      const now = Date.now();
+      const { capacity, refillPerSec } = CEREMONY_RATE_LIMIT;
+      const stored = await this.#state.storage.get<StoredCeremonyBucket>(key);
+      const bucket = stored ?? { tokens: capacity, lastRefillMs: now };
+      const rate = consumeToken(bucket, CEREMONY_RATE_LIMIT, now);
+      // Nothing was spent, so what is stored still describes the bucket:
+      // a refused request costs one read and no write.
+      if (!rate.allowed) return rate;
+      if (stored === undefined) {
+        const buckets = await this.#state.storage.list<StoredCeremonyBucket>({
+          prefix: CEREMONY_RATE_PREFIX,
+        });
+        if (buckets.size >= MAX_CEREMONY_BUCKETS) {
+          // Dropping a bucket refills it, so drop the one nearest to full:
+          // its owner gains least, and a drained bucket goes last.
+          const [fullest] = [...buckets].reduce((a, b) =>
+            b[1].exp < a[1].exp ? b : a,
+          );
+          await this.#state.storage.delete(fullest);
+        }
+      }
+      await this.#state.storage.put(key, {
+        ...bucket,
+        exp: bucket.lastRefillMs + ((capacity - bucket.tokens) / refillPerSec) * 1000,
+      } satisfies StoredCeremonyBucket);
+      // A full challenge pool stores nothing and so arms nothing; the
+      // bucket still has to be swept.
+      await this.#armAlarm();
+      return rate;
+    });
   }
 
   /**
@@ -482,10 +552,13 @@ export class AuthDO implements DurableObject {
   }
 
   async alarm(): Promise<void> {
-    const [challenges, revocations] = await Promise.all([
+    const [challenges, revocations, buckets] = await Promise.all([
       this.#state.storage.list<StoredChallenge>({ prefix: 'challenge:' }),
       this.#state.storage.list<SessionRevocation>({
         prefix: SESSION_REVOCATION_PREFIX,
+      }),
+      this.#state.storage.list<StoredCeremonyBucket>({
+        prefix: CEREMONY_RATE_PREFIX,
       }),
     ]);
     const now = Date.now();
@@ -496,17 +569,21 @@ export class AuthDO implements DurableObject {
     for (const [key, val] of revocations) {
       if (!Number.isFinite(val.exp) || val.exp <= now) expired.push(key);
     }
+    for (const [key, val] of buckets) {
+      if (!Number.isFinite(val.exp) || val.exp <= now) expired.push(key);
+    }
     if (expired.length > 0) {
       await deleteStorageKeysBatched(this.#state.storage, expired);
     }
-    const [remainingChallenges, remainingRevocations] = await Promise.all([
+    const remaining = await Promise.all([
       this.#state.storage.list({ prefix: 'challenge:', limit: 1 }),
       this.#state.storage.list({
         prefix: SESSION_REVOCATION_PREFIX,
         limit: 1,
       }),
+      this.#state.storage.list({ prefix: CEREMONY_RATE_PREFIX, limit: 1 }),
     ]);
-    if (remainingChallenges.size > 0 || remainingRevocations.size > 0) {
+    if (remaining.some((records) => records.size > 0)) {
       await this.#state.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
     }
   }
@@ -552,7 +629,10 @@ export class AuthDO implements DurableObject {
     if (challengeRecord === null || challengeRecord.uid !== body.uid) {
       return plainResponse('Invalid or expired challenge', 400);
     }
-    if (isUnrequestedAttestation(body.response.response.attestationObject)) {
+    if (
+      isUnsafeClientData(body.response.response.clientDataJSON) ||
+      isUnrequestedAttestation(body.response.response.attestationObject)
+    ) {
       return plainResponse('Registration verification failed', 400);
     }
     let verified: VerifiedRegistrationResponse;
@@ -590,8 +670,12 @@ export class AuthDO implements DurableObject {
       deviceType: info.credentialDeviceType,
       backedUp: info.credentialBackedUp,
     };
+    // Read the clock before the credential exists and step one millisecond
+    // back: no login can then be so early that the cutoff its first
+    // assertion writes misses this session, even on a clock that stands still.
+    const registeredAt = Date.now() - 1;
     await this.#state.storage.put(`cred:${credentialID}`, cred);
-    const session = await this.#createSession(body.uid);
+    const session = await this.#createSession(body.uid, registeredAt);
     return jsonResponse({ uid: body.uid, session });
   }
 
@@ -639,6 +723,19 @@ export class AuthDO implements DurableObject {
     if (cred === undefined || cred === null) {
       return plainResponse('Unknown credential', 401);
     }
+    // All three are decoded by the verifier ahead of its signature check, and
+    // the key may date from before registration scanned what it stores. A
+    // member that is no string goes on to the verifier, which rejects it
+    // without decoding it.
+    const { authenticatorData, clientDataJSON } = body.response.response;
+    if (
+      isUnsafeCbor(cred.publicKey) ||
+      (typeof authenticatorData === 'string' &&
+        isUnsafeAuthenticatorData(isoBase64URL.toBuffer(authenticatorData))) ||
+      (typeof clientDataJSON === 'string' && isUnsafeClientData(clientDataJSON))
+    ) {
+      return plainResponse('Authentication verification failed', 401);
+    }
     const webAuthnCred: WebAuthnCredential = {
       id: credentialID,
       publicKey: cred.publicKey,
@@ -678,6 +775,20 @@ export class AuthDO implements DurableObject {
       fresh.counter = authInfo.newCounter;
       fresh.deviceType = authInfo.credentialDeviceType;
       fresh.backedUp = authInfo.credentialBackedUp;
+      if (!fresh.possessionProven) {
+        // A `none` registration carries no signature, so whoever relayed it
+        // (a page on any host under the RP ID can, with the origin rewritten)
+        // was handed a session without holding the key. This assertion is
+        // the first proof of who does: cut off every session that began
+        // earlier (renewals keep their `auth`) before minting the holder's.
+        const now = Date.now();
+        await this.#state.storage.put(`${SESSION_REVOCATION_PREFIX}${fresh.uid}`, {
+          before: now - 1,
+          exp: now + SESSION_TTL_MS,
+        } satisfies SessionRevocation);
+        await this.#armAlarm();
+        fresh.possessionProven = true;
+      }
       await this.#state.storage.put(`cred:${credentialID}`, fresh);
       return true;
     });
@@ -688,8 +799,7 @@ export class AuthDO implements DurableObject {
     return jsonResponse({ uid: cred.uid, session });
   }
 
-  async #createSession(uid: string): Promise<string> {
-    const now = Date.now();
+  async #createSession(uid: string, now = Date.now()): Promise<string> {
     return this.#mintSession({ uid, iat: now, exp: now + SESSION_TTL_MS });
   }
 

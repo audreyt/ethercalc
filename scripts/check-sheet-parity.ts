@@ -118,11 +118,12 @@ function measure(bytes: Uint8Array, tsv: boolean) {
       columns = 1;
       field = 0;
       if (ch === 13 && bytes[i + 1] === 10) i++;
-    } else if (!quoted && (ch === 44 || (tsv && ch === 9))) {
+    } else if (!quoted && ch === (tsv ? 9 : 44)) {
       columns++;
       field = 0;
     } else {
-      if (ch === 34) {
+      // A TSV quote starts quoting only at the beginning of a field.
+      if (ch === 34 && (quoted || !tsv || field === 0)) {
         if (quoted && bytes[i + 1] === 34) i++;
         else quoted = !quoted;
       }
@@ -135,7 +136,7 @@ function measure(bytes: Uint8Array, tsv: boolean) {
 
 for (const format of ['csv', 'tsv', 'txt'] as const) {
   for (const text of [
-    '', ',', '\t', '\n', '\r', '\r\n', 'x,', 'a\tb,c', 'é水', '"', '""', '"""', '""""',
+    '', ',', '\t', '\n', '\r', '\r\n', 'x,', 'a\tb,c', 'a,b\tc', 'a"b\tc', 'é水', '"', '""', '"""', '""""',
     '"a""b,c"\tx', 'a,"b\n', 'a,"\r', '"\r\n', '"a,\tb\r\nc",d\r', 'a,,b\r\nx\ry\nz',
     'x\n\r,\t\r\n', 'x\r\n"y""\n', 'x,\n"z"\r\n',
   ]) {

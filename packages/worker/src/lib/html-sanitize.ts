@@ -136,6 +136,17 @@ export const ALLOWED_ATTRIBUTES: readonly string[] = [
 export const MAX_ELEMENT_ATTRIBUTES = 64;
 
 /**
+ * Longest single attribute value the export keeps, in UTF-16 code units of
+ * the raw markup. The `href`/`src`/`style` checks entity-decode the entire
+ * value and the decoder allocates once per `&`; the export-wide limits let
+ * one value fill almost the whole document, and tens of millions of `&` in
+ * it run the isolate out of heap — a fatal abort that no `catch` can map to
+ * a 413. Real links and cell styles are orders of magnitude shorter, so
+ * anything longer is dropped without being read.
+ */
+export const MAX_ATTRIBUTE_VALUE_CHARS = 64 * 1024;
+
+/**
  * True for an `on*` inline event-handler attribute (`onerror`, `onclick`,
  * `onload`, …). Case-insensitive — HTML attribute names are ASCII
  * case-insensitive and an attacker may use mixed case to dodge a naive
@@ -151,17 +162,46 @@ export function isEventHandlerAttribute(name: string): boolean {
  */
 export const URL_ATTRIBUTES: readonly string[] = ['href', 'src'];
 
+/** Numeric character references plus each HTML name that expands to ASCII. */
+const ASCII_REFERENCE =
+  /&(?:#(?:[0-9]+|[xX][0-9a-fA-F]+);?|(?:AMP|DiacriticalGrave|GT|Hat|LT|NewLine|QUOT|Tab|UnderBar|VerticalLine|amp|apos|ast|bsol|colon|comma|commat|dollar|equals|excl|fjlig|grave|gt|lbrace|lbrack|lcub|lowbar|lpar|lsqb|lt|midast|num|percnt|period|plus|quest|quot|rbrace|rbrack|rcub|rpar|rsqb|semi|sol|verbar|vert);)/g;
+
+/**
+ * Decode a raw attribute value down to the ASCII a browser would see in it;
+ * the predicates below judge nothing else. `HTMLRewriter` writes a kept value
+ * out raw, so the text we classify must be the text the browser decodes: each
+ * genuine reference is handed to `entities` by itself, because given a whole
+ * value it also expands names HTML does not define (`&vcy5mOWum;` turns into
+ * `#`).
+ */
+export function decodeAsciiReferences(value: string): string {
+  return value.replace(ASCII_REFERENCE, (reference) => decodeHTMLAttribute(reference));
+}
+
 /**
  * True unless a URL uses http(s), mailto, tel, ftp, or a relative/reference
  * form. C0 controls are removed before classification to catch obfuscated
  * schemes such as `java\tscript:`.
+ *
+ * An export saved to disk is opened with a `file:` base, where a scheme-less
+ * value can smuggle in a host of its own: `//host/share` and `\\host\share`
+ * become `file://host/share`, while `/.//host/share` or `/%5C%5Chost` aim at
+ * the UNC spelling `file:////host/share`. All of them rely on two slashes side
+ * by side in the path, so that is what gets refused.
  */
 export function isUnsafeUrlValue(value: string): boolean {
+  const decoded = decodeAsciiReferences(value);
   // `+` vs a single-char class is a wash under the `g` flag (every occurrence
   // is replaced either way) — the quantifier is kept for intent.
   // eslint-disable-next-line no-control-regex
   // Stryker disable next-line Regex
-  const collapsed = decodeHTMLAttribute(value).replace(/[\x00-\x20]+/g, '');
+  const collapsed = decoded.replace(/[\x00-\x20]+/g, '');
+  // Scheme detection must not use `collapsed`: a browser drops only tab and
+  // newlines inside a scheme and sees a raw NUL as U+FFFD, which makes
+  // `http ://..//host` a relative path.
+  // eslint-disable-next-line no-control-regex
+  const absolute = /^[\x01-\x20]*[a-z][a-z0-9+.\t\n\r-]*:/i.test(decoded);
+  if (!absolute && /^[^?#]*(?:[\\/]|%2f|%5c){2}/i.test(collapsed)) return true;
   return !/^(?:(?:https?|mailto|tel|ftp):|[^a-z]|[a-z+.-]+(?:[^a-z+.:-]|$))/i.test(
     collapsed,
   );
@@ -176,7 +216,7 @@ export function isUnsafeUrlValue(value: string): boolean {
 export function isExternalImageSource(value: string): boolean {
   // eslint-disable-next-line no-control-regex
   // Stryker disable next-line Regex
-  const collapsed = decodeHTMLAttribute(value).replace(/[\x00-\x20]+/g, '');
+  const collapsed = decodeAsciiReferences(value).replace(/[\x00-\x20]+/g, '');
   return /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(collapsed);
 }
 
@@ -188,7 +228,7 @@ export function isExternalImageSource(value: string): boolean {
  * headers are gone.
  */
 export function isUnsafeInlineStyle(value: string): boolean {
-  const decoded = decodeHTMLAttribute(value);
+  const decoded = decodeAsciiReferences(value);
   // Backslash escapes and comments can splice attacker-controlled CSS tokens.
   if (decoded.includes('\\') || decoded.includes('/*') || decoded.includes('@')) {
     return true;
@@ -219,6 +259,7 @@ export function attributeAction(name: string, value: string): 'keep' | 'remove' 
   if (isEventHandlerAttribute(name)) return 'remove';
   const normalized = name.toLowerCase();
   if (!ALLOWED_ATTRIBUTES.includes(normalized)) return 'remove';
+  if (value.length > MAX_ATTRIBUTE_VALUE_CHARS) return 'remove';
   if (URL_ATTRIBUTES.includes(normalized) && isUnsafeUrlValue(value)) {
     return 'remove';
   }
@@ -240,15 +281,18 @@ export function attributeAction(name: string, value: string): 'keep' | 'remove' 
 export function attributesToRemove(
   attrs: ReadonlyArray<readonly [name: string, value: string]>,
 ): string[] {
-  const rejected = new Set<string>();
+  // An array rather than a `Set`: V8 interns every string a `Set` is asked
+  // for, in a single table per isolate, and whoever wrote the markup can pick
+  // attribute names that collide there.
+  const rejected: string[] = [];
   for (const [name, value] of attrs) {
     if (attributeAction(name, value) === 'remove') {
-      rejected.add(name.toLowerCase());
+      rejected.push(name.toLowerCase());
     }
   }
   return attrs
     .map(([name]) => name)
-    .filter((name) => rejected.has(name.toLowerCase()));
+    .filter((name) => rejected.includes(name.toLowerCase()));
 }
 
 /**
@@ -261,20 +305,73 @@ export function escapeTextMarkup(text: string): string {
   return text.replaceAll('<', '&lt;');
 }
 
+const UTF8_BOM = [0xef, 0xbb, 0xbf];
+
+/**
+ * Tie the sanitised export to UTF-8, the encoding the rules above saw it in.
+ *
+ * Once the file is saved the `Content-Type` is gone and the reader chooses an
+ * encoding from the bytes alone: a `<meta charset>` prescan, which does not
+ * tokenize the way `HTMLRewriter` does, or content detection. A leading BOM
+ * wins over both. Every ESC is turned into `?` as well, so that a copy whose
+ * BOM was stripped holds no ISO-2022-JP shift sequence that could swallow a
+ * `<!--` or join the halves of a URL scheme. This works on bytes: a string
+ * replace takes seconds on an export that is mostly ESC.
+ */
+export function pinExportEncoding(utf8: Uint8Array): Uint8Array<ArrayBuffer> {
+  const pinned = new Uint8Array(UTF8_BOM.length + utf8.length);
+  pinned.set(UTF8_BOM);
+  pinned.set(utf8, UTF8_BOM.length);
+  for (let i = 0; i < pinned.length; i++) {
+    if (pinned[i] === 0x1b) pinned[i] = 0x3f;
+  }
+  return pinned;
+}
+
+/**
+ * Ceiling on one HTML export, in UTF-8 bytes of markup. SocialCalc stores a
+ * style string once but writes it into every exported cell, blank ones
+ * included, so the size of an export is not bounded by the size of the sheet
+ * and a few kilobytes of save could exhaust the isolate's heap. A blank cell
+ * costs about 150 bytes; a full `MAX_SHEET_CELLS` sheet may use twice that
+ * before the export is refused with 413.
+ */
+export const MAX_HTML_EXPORT_BYTES = 64 * 1024 * 1024;
+
 /**
  * Most elements one HTML export may hand to the sanitizer.
  */
 export const MAX_HTML_EXPORT_ELEMENTS = 500_000;
 
 /**
- * True when a document has more start tags than `MAX_HTML_EXPORT_ELEMENTS`.
+ * Most elements one HTML export may keep open at the same time. To place an
+ * end tag, `HTMLRewriter` compares its name against every open element, so
+ * each unmatched end tag under deep nesting costs depth × name length.
+ * Browsers cap the nesting of parsed markup at this depth too.
+ */
+export const MAX_HTML_EXPORT_DEPTH = 512;
+
+/**
+ * True when a document has more markup than `MAX_HTML_EXPORT_ELEMENTS` allows.
+ *
+ * The sanitizer's text handler runs once per chunk, and `HTMLRewriter` starts
+ * a new chunk at every `<` (tag or not) and at every `]` inside CDATA, so each
+ * of those is counted. End tags are counted apart from the rest, which lets
+ * an element have both of its tags.
  */
 export function exceedsHtmlExportElementLimit(html: string): boolean {
-  const startTag = /<[a-z]/gi;
-  let elements = 0;
-  while (startTag.exec(html) !== null) {
-    elements += 1;
-    if (elements > MAX_HTML_EXPORT_ELEMENTS) return true;
+  let endTags = 0;
+  let others = 0;
+  for (let at = html.indexOf('<'); at !== -1; at = html.indexOf('<', at + 1)) {
+    if (html[at + 1] === '/') endTags += 1;
+    else others += 1;
+    if (Math.max(endTags, others) > MAX_HTML_EXPORT_ELEMENTS) return true;
+  }
+  const cdata = html.indexOf('<![CDATA[');
+  if (cdata === -1) return false;
+  for (let at = html.indexOf(']', cdata); at !== -1; at = html.indexOf(']', at + 1)) {
+    others += 1;
+    if (others > MAX_HTML_EXPORT_ELEMENTS) return true;
   }
   return false;
 }
@@ -295,7 +392,15 @@ export function htmlExportTagBudget(
 export function createCellHtmlConfine(
   budget: { tags: number } = htmlExportTagBudget(),
 ): (cell: string) => string {
-  return (cell) => confineCellHtml(cell, budget);
+  // A bare angle bracket is escaped during confinement, before the final
+  // document counter sees it. Reserve a chunk for the surrounding table.
+  let chunks = MAX_HTML_EXPORT_ELEMENTS - 1;
+  return (cell) => {
+    for (let pos = cell.indexOf("<"); pos !== -1; pos = cell.indexOf("<", pos + 1)) {
+      if (cell[pos + 1] !== "/" && --chunks < 0) throw new HtmlSizeError();
+    }
+    return confineCellHtml(cell, budget);
+  };
 }
 
 /**

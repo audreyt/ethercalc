@@ -1,0 +1,44 @@
+diff --git a/xlsx.js b/xlsx.js
+index 9d0844608653771b6afe560443ca625be6ba22c8..687847010cbec1bbc652045c6ce99087352c0629 100644
+--- a/xlsx.js
++++ b/xlsx.js
+@@ -12730,7 +12730,7 @@ function parse_comments_xml(data, opts) {
+ 		var cell = decode_cell(y.ref);
+ 		if(opts.sheetRows && opts.sheetRows <= cell.r) return;
+ 		var textMatch = str_match_xml_ns(x, "text");
+-		var rt = !!textMatch && !!textMatch[1] && parse_si(textMatch[1]) || {r:"",t:"",h:""};
++		var rt = !!textMatch && !!textMatch[1] && parse_si(textMatch[1], opts) || {r:"",t:"",h:""};
+ 		comment.r = rt.r;
+ 		if(rt.r == "<t></t>") rt.t = rt.h = "";
+ 		comment.t = (rt.t||"").replace(/\r\n/g,"\n").replace(/\r/g,"\n");
+@@ -16233,7 +16233,7 @@ return function parse_ws_xml_data(sdata, s, opts, guess, themes, styles, wb) {
+ 				case 'inlineStr':
+ 					cref = str_match_xml_ns(d, "is");
+ 					p.t = 's';
+-					if(cref != null && (sstr = parse_si(cref[1]))) {
++					if(cref != null && (sstr = parse_si(cref[1], opts))) {
+ 						p.v = sstr.t;
+ 						if(opts.cellHTML) p.h = sstr.h;
+ 					} else p.v = "";
+diff --git a/xlsx.mjs b/xlsx.mjs
+index 3e61a5971edc9504406a33bbe27ad2f736f45423..b7f355adbc8f82da6862cfed52094020de91cabd 100644
+--- a/xlsx.mjs
++++ b/xlsx.mjs
+@@ -12818,7 +12818,7 @@ function parse_comments_xml(data/*:string*/, opts)/*:Array<RawComment>*/ {
+ 		var cell = decode_cell(y.ref);
+ 		if(opts.sheetRows && opts.sheetRows <= cell.r) return;
+ 		var textMatch = str_match_xml_ns(x, "text");
+-		var rt = !!textMatch && !!textMatch[1] && parse_si(textMatch[1]) || {r:"",t:"",h:""};
++		var rt = !!textMatch && !!textMatch[1] && parse_si(textMatch[1], opts) || {r:"",t:"",h:""};
+ 		comment.r = rt.r;
+ 		if(rt.r == "<t></t>") rt.t = rt.h = "";
+ 		comment.t = (rt.t||"").replace(/\r\n/g,"\n").replace(/\r/g,"\n");
+@@ -16322,7 +16322,7 @@ return function parse_ws_xml_data(sdata/*:string*/, s, opts, guess/*:Range*/, th
+ 				case 'inlineStr':
+ 					cref = str_match_xml_ns(d, "is");
+ 					p.t = 's';
+-					if(cref != null && (sstr = parse_si(cref[1]))) {
++					if(cref != null && (sstr = parse_si(cref[1], opts))) {
+ 						p.v = sstr.t;
+ 						if(opts.cellHTML) p.h = sstr.h;
+ 					} else p.v = "";

@@ -80,6 +80,10 @@ spec:
             - name: ETHERCALC_ROOM_CREATE_LIMIT
               value: {{ .Values.config.roomCreateLimit | quote }}
             {{- end }}
+            {{- if .Values.config.trustCfConnectingIp }}
+            - name: ETHERCALC_TRUST_CF_CONNECTING_IP
+              value: "1"
+            {{- end }}
             {{- if .Values.config.auth.enabled }}
             - name: ETHERCALC_AUTH
               value: "1"

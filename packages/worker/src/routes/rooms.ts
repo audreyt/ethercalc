@@ -19,6 +19,7 @@
  * `src/lib/{csv,do-dispatch,room-name,rooms-index}.ts`.
  */
 /* istanbul ignore file */
+import { reserveConversion } from '../lib/import-capacity.ts';
 import type { Context, Hono } from 'hono';
 import type { EtherCalcHonoEnv } from '../env.ts';
 import { upsertCronTriggers } from '../handlers/cron.ts';
@@ -34,6 +35,7 @@ import { enforceTextImportLimits } from '../lib/multi-sheet-import.ts';
 import { computeAuth, verifyAuth } from '../lib/auth.ts';
 import { MAX_CRON_ROWS_PER_ROOM, parseSettimetrigger } from '../lib/cron.ts';
 import { doFetch } from '../lib/do-dispatch.ts';
+import { EXPORT_HOLD_HEADER, withExportHold } from '../lib/export-budget.ts';
 import { enrichLoadClipboard, isBannedWikiFormat, isLoadClipboard } from '../lib/loadclipboard.ts';
 import { isViewerRequest } from '../lib/live-rooms.ts';
 import { verifyMigrateToken } from '../lib/migrate-auth.ts';
@@ -43,12 +45,12 @@ import { parsePitrRequest } from '../lib/pitr.ts';
 import { shouldDisableRoomIndex } from '../lib/room-index-access.ts';
 import { encodeRoom, encodeRoomPath, generateRoomId, isValidRoomName } from '../lib/room-name.ts';
 import {
+  joinPages,
   listRooms,
   listRoomTimes,
   renderRoomLinks,
 } from '../lib/rooms-index.ts';
 import { getFreshSessionPrincipal, getSessionPrincipal } from '../lib/session-middleware.ts';
-import { withSnapshotBody } from '../lib/snapshot-budget.ts';
 import type { SessionPrincipal } from '../lib/session.ts';
 import {
   assertWorkbookFormat,
@@ -68,6 +70,8 @@ const HTML_CT = 'text/html; charset=utf-8';
 const JSON_CT = 'application/json; charset=utf-8';
 const PITR_POLL_ATTEMPTS = 20;
 const PITR_POLL_INTERVAL_MS = 100;
+const APPEND_DO_SKEW_MESSAGE =
+  'Appending rows is unavailable for a moment while the server finishes an update. Please try again shortly.';
 
 function workbookFormatFromContentType(contentType: string): 'xlsx' | 'ods-or-fods' {
   return contentType.split(';')[0]!.trim().toLowerCase() ===
@@ -211,6 +215,22 @@ function sizedResponse(
   });
 }
 
+/**
+ * 200 response for a body built by `joinPages`. A string is sent with its
+ * length; a stream's length is not known in advance, so none is announced.
+ */
+function indexResponse(
+  body: string | ReadableStream<Uint8Array>,
+  contentType: string,
+): Response {
+  if (typeof body === 'string') return sizedResponse(body, 200, contentType);
+  return new Response(body, { headers: { 'Content-Type': contentType } });
+}
+
+/** The inside of a JSON array or object: what `joinPages` puts between brackets. */
+function jsonMembers(page: object): string {
+  return JSON.stringify(page).slice(1, -1);
+}
 
 async function readBodyBytes(request: Request): Promise<Uint8Array> {
   return new Uint8Array(await request.arrayBuffer());
@@ -315,8 +335,8 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       return sizedResponse('_rooms not available with CORS', 403, TEXT_CT);
     }
     if (!c.env.DB) return sizedResponse('[]', 200, JSON_CT);
-    const rooms = await listRooms(c.env.DB);
-    return sizedResponse(JSON.stringify(rooms), 200, JSON_CT);
+    const body = await joinPages(listRooms(c.env.DB), jsonMembers, ['[', ',', ']']);
+    return indexResponse(body, JSON_CT);
   });
   app.get('/_roomlinks', async (c) => {
     if (shouldDisableRoomIndex(c.env)) {
@@ -326,27 +346,36 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     // response — we render an actual <a> list. Empty-state body is
     // still `[]` to keep the oracle's byte recording passing.
     if (!c.env.DB) return sizedResponse('[]', 200, HTML_CT);
-    const rooms = await listRooms(c.env.DB);
-    const body = renderRoomLinks(rooms, c.env.BASEPATH ?? '');
-    return sizedResponse(body, 200, HTML_CT);
+    const render = (rooms: string[]) => renderRoomLinks(rooms, c.env.BASEPATH ?? '');
+    const body = await joinPages(listRooms(c.env.DB), render, ['', '', '']);
+    return indexResponse(body || render([]), HTML_CT);
   });
   app.get('/_roomtimes', async (c) => {
     if (shouldDisableRoomIndex(c.env)) {
       return sizedResponse('_roomtimes not available with CORS', 403, TEXT_CT);
     }
     if (!c.env.DB) return sizedResponse('{}', 200, JSON_CT);
-    const times = await listRoomTimes(c.env.DB);
-    return sizedResponse(JSON.stringify(times), 200, JSON_CT);
+    const body = await joinPages(listRoomTimes(c.env.DB), jsonMembers, ['{', ',', '}']);
+    return indexResponse(body, JSON_CT);
   });
 
   // ─── Template copy ─────────────────────────────────────────────────
   app.get('/_from/:template', async (c) => {
     const template = c.req.param('template') ?? '';
-    if (!allowsCloneNavigation(c.req.header('sec-fetch-site'), c.req.header('sec-fetch-mode'))) {
-      return sizedResponse('Forbidden', 403, TEXT_CT);
+    if (
+      !allowsCloneNavigation(
+        c.req.header('sec-fetch-site'),
+        c.req.header('sec-fetch-mode'),
+        c.req.header('sec-purpose') ?? c.req.header('purpose'),
+        c.req.header('origin'),
+      )
+    ) {
+      // `no-store`: the browser must not serve this refusal of a prefetch
+      // to the real navigation that may follow it.
+      return sizedResponse('Forbidden', 403, TEXT_CT, { 'Cache-Control': 'no-store' });
     }
     const principal = await getSessionPrincipal(c);
-    const viewer = isViewerRequest(c.env, c.req.raw.headers, principal);
+    const viewer = await isViewerRequest(c.env, c.req.raw, principal, template);
     const accessRes = await doFetch(c.env, template, '/_do/access', {}, null, viewer);
     if (!accessRes.ok) {
       return sizedResponse(await accessRes.text(), accessRes.status, TEXT_CT);
@@ -423,7 +452,7 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       '/_do/snapshot',
       {},
       principal,
-      isViewerRequest(c.env, c.req.raw.headers, principal),
+      await isViewerRequest(c.env, c.req.raw, principal, template),
     );
     const denied = await authVerdict(snapshotRes);
     if (denied) return denied;
@@ -478,7 +507,7 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       '/_do/exists',
       {},
       principal,
-      isViewerRequest(c.env, c.req.raw.headers, principal),
+      await isViewerRequest(c.env, c.req.raw, principal, room),
     );
     // A denial must propagate as a denial — folding it into the boolean
     // would leak (or fabricate) existence for rooms the caller may not
@@ -495,6 +524,8 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
   // ─── POST /_ (create) ──────────────────────────────────────────────
   app.post('/_', async (c) => {
     const bytes = await readBodyBytes(c.req.raw);
+    const busy = reserveConversion(bytes.byteLength);
+    if (busy) return busy;
     const ct = c.req.header('content-type') ?? '';
     // For POST `/_`, a JSON body can carry `{room?, snapshot}` — pull the
     // room out before the generic body classifier consumes it. The
@@ -561,7 +592,9 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     if (!putRes.ok) {
       return sizedResponse(await putRes.text(), putRes.status, TEXT_CT);
     }
-    return sizedResponse(`/${room}`, 201, TEXT_CT, { Location: `/_/${room}` });
+    return sizedResponse(`/${room}`, 201, TEXT_CT, {
+      Location: `/_/${encodeRoomPath(room)}`,
+    });
   });
 
   // ─── PUT /_/:room (overwrite snapshot) ─────────────────────────────
@@ -573,6 +606,8 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       return sizedResponse('Forbidden', 403, TEXT_CT);
     }
     const bytes = await readBodyBytes(c.req.raw);
+    const busy = reserveConversion(bytes.byteLength);
+    if (busy) return busy;
     const ct = c.req.header('content-type') ?? '';
     const isPrivate = mutation.confirmedPrivate || (await isPrivateUpload(c, room, principal));
     let decoded: ReturnType<typeof classifyRequestBody>;
@@ -636,6 +671,15 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
   // chrome. The RoomDO remains the sole authorization boundary: it owns
   // the metadata and resolves this verdict against the verified session
   // principal threaded by doFetch.
+  app.on(['POST', 'DELETE'], '/_/:room/source/:source', async c => {
+    const principal = await getSessionPrincipal(c);
+    if (!principal) return c.text('Sign in required', 403);
+    const room = c.req.param('room');
+    const source = c.req.param('source');
+    return doFetch(c.env, room, `/_do/source?source=${encodeURIComponent(source)}`,
+      {method:c.req.method}, principal, await isViewerRequest(c.env,c.req.raw,principal,room));
+  });
+
   app.get('/_/:room/access', async (c) => {
     const room = c.req.param('room') ?? '';
     const principal = await getSessionPrincipal(c);
@@ -645,7 +689,7 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       '/_do/access',
       {},
       principal,
-      isViewerRequest(c.env, c.req.raw.headers, principal),
+      await isViewerRequest(c.env, c.req.raw, principal, room),
     );
     if (res.status !== 200) return res;
     const verdict: unknown = await res.json().catch(() => null);
@@ -678,7 +722,7 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       '/_do/snapshot',
       {},
       principal,
-      isViewerRequest(c.env, c.req.raw.headers, principal),
+      await isViewerRequest(c.env, c.req.raw, principal, room),
     );
     const denied = await authVerdict(res);
     if (denied) return denied;
@@ -710,28 +754,29 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
   // The DO exposes the same via `/_do/cells`. Must register BEFORE the
   // `/_/:room/cells/:cell` route so Hono picks the trailing-slashless
   // literal before the param form.
-  app.get('/_/:room/cells', async (c) => {
+  app.get('/_/:room/cells', (c) => withExportHold(c, async (hold) => {
     const room = c.req.param('room') ?? '';
     const principal = await getSessionPrincipal(c);
     const res = await doFetch(
       c.env,
       room,
       '/_do/cells',
-      {},
+      { headers: { [EXPORT_HOLD_HEADER]: hold } },
       principal,
-      isViewerRequest(c.env, c.req.raw.headers, principal),
+      await isViewerRequest(c.env, c.req.raw, principal, room),
     );
     const denied = await authVerdict(res);
     if (denied) return denied;
+    if (res.status !== 200) return res;
     const body = await res.text();
     return new Response(body, {
       status: res.status,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });
-  });
+  }));
 
   // ─── GET /_/:room/cells/:cell (single cell JSON) ───────────────────
-  app.get('/_/:room/cells/:cell', async (c) => {
+  app.get('/_/:room/cells/:cell', (c) => withExportHold(c, async (hold) => {
     const room = c.req.param('room') ?? '';
     const cell = c.req.param('cell') ?? '';
     const principal = await getSessionPrincipal(c);
@@ -739,18 +784,19 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       c.env,
       room,
       `/_do/cells/${encodeURIComponent(cell)}`,
-      {},
+      { headers: { [EXPORT_HOLD_HEADER]: hold } },
       principal,
-      isViewerRequest(c.env, c.req.raw.headers, principal),
+      await isViewerRequest(c.env, c.req.raw, principal, room),
     );
     const denied = await authVerdict(res);
     if (denied) return denied;
+    if (res.status !== 200) return res;
     const body = await res.text();
     return new Response(body, {
       status: res.status,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });
-  });
+  }));
 
   // ─── POST /_/:room/pitr-restore (hosted SQLite DO recovery) ────────
   app.post('/_/:room/pitr-restore', async (c) => {
@@ -943,12 +989,15 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     if (!(await allowsHttpMutation(c, room, principal, true))) {
       return sizedResponse('Forbidden', 403, TEXT_CT);
     }
+    // The access check may have waited on the room: confirm the session
+    // again right before the wipe goes out.
+    const freshPrincipal = await getFreshSessionPrincipal(c);
     const res = await doFetch(
       c.env,
       room,
       '/_do/all',
       { method: 'DELETE' },
-      principal,
+      freshPrincipal,
     );
     const denied = await authVerdict(res);
     if (denied) return denied;
@@ -1007,12 +1056,13 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
   //      original command echoed so clients don't re-issue it.
   //   5. if the command is loadclipboard AND it arrived as plain text,
   //      auto-enrich per legacy:
-  //        row = ?row query if present and truthy, else derive from
-  //        the current snapshot's sheet dimension line
+  //        row = ?row query if present and truthy, else the room DO
+  //        takes it from the stored snapshot's sheet dimension line
   //        -> [cmd, insertrow A<row>, paste A<row> all] if ?row given
   //        -> [cmd, paste A<row> all] otherwise
   //   6. join the (possibly-array) command with newlines and
-  //      dispatch to POST /_do/commands on the room DO.
+  //      dispatch to POST /_do/commands on the room DO; an append
+  //      with no usable ?row is sent to POST /_do/append-rows.
   //   7. reply 202 application/json with body {command} -- command
   //      may be a string or an array of strings.
   //
@@ -1027,6 +1077,8 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       return sizedResponse('Forbidden', 403, TEXT_CT);
     }
     const bytes = await readBodyBytes(c.req.raw);
+    const busy = reserveConversion(bytes.byteLength);
+    if (busy) return busy;
     const ct = c.req.header('content-type') ?? '';
     const classified = classifyCommandBody(ct, bytes);
 
@@ -1154,32 +1206,19 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     // the command arrived as JSON -- the client has already composed
     // the array shape it wants.
     let commandOut: string | readonly string[] = command;
+    let append = false;
 
     if (commandKind === 'text-command') {
       const textCmd = command as string;
 
       // Loadclipboard auto-enrichment (src/main.ls:414-424).
       if (isLoadClipboard(textCmd)) {
-        const rowQ = Number(c.req.query('row'));
-        const rowQueryParam = Number.isNaN(rowQ) ? null : rowQ;
-        // Snapshot is needed for the lastrow derivation. Treat 404 as empty.
-        const snapshotRes = await doFetch(
-          c.env,
-          room,
-          '/_do/snapshot',
-          {},
-          principal,
-          false,
-        );
-        if (!snapshotRes.ok) {
-          await snapshotRes.body?.cancel().catch(() => undefined);
+        const rowQueryParam = Number(c.req.query('row'));
+        if (Number.isFinite(rowQueryParam) && rowQueryParam !== 0) {
           commandOut = enrichLoadClipboard(textCmd, { rowQueryParam, snapshot: '' });
         } else {
-          const readRes = await withSnapshotBody(snapshotRes, async (snapshot) => {
-            commandOut = enrichLoadClipboard(textCmd, { rowQueryParam, snapshot });
-            return new Response(null, { status: 200 });
-          });
-          if (!readRes.ok) return readRes;
+          // Only the room's own lock keeps the last row still: the DO picks it.
+          append = true;
         }
       }
     }
@@ -1225,21 +1264,26 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     // The authorizing DO write runs FIRST — every side effect below
     // is gated on its verdict. On a
     // 401/403 the verdict propagates verbatim with ZERO side effects.
-    // Re-confirm the session right before writing if body read / snapshot
-    // enrichment waited long enough for logout or session expiry.
+    // Re-confirm the session right before writing if the access check or
+    // the body read waited long enough for logout or session expiry.
     const freshPrincipal = await getFreshSessionPrincipal(c);
     const writeRes = await doFetch(
       c.env,
       room,
-      '/_do/commands',
-      { method: 'POST', body: cmdstr },
+      append ? '/_do/append-rows' : '/_do/commands',
+      { method: 'POST', body: cmdstr, headers: scheduled.size ? { 'X-EC-Schedule': 'operator' } : {} },
       freshPrincipal,
     );
     const denied = await authVerdict(writeRes);
     if (denied) return denied;
+    if (append && writeRes.status === 501) {
+      // Just after a deploy the RoomDO may still run the version before this.
+      return sizedResponse(APPEND_DO_SKEW_MESSAGE, 503, TEXT_CT, { 'Retry-After': '5' });
+    }
     if (!writeRes.ok) {
       return sizedResponse(await writeRes.text(), writeRes.status, TEXT_CT);
     }
+    if (append) commandOut = [cmdstr, await writeRes.text()];
 
     // Phase 9 — settimetrigger side-effect. The legacy flow posted the
     // command to a worker-thread which then emitted a `setcrontrigger`

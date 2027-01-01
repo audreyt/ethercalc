@@ -7,7 +7,7 @@ import { describe, it, expect, beforeAll } from 'vite-plus/test';
 
 import worker from '../src/index.ts';
 import type { Env } from '../src/env.ts';
-import { MAX_HTML_EXPORT_ELEMENTS } from '../src/lib/html-sanitize.ts';
+import { MAX_HTML_EXPORT_DEPTH, MAX_HTML_EXPORT_ELEMENTS } from '../src/lib/html-sanitize.ts';
 
 /**
  * Phase 8 integration test — end-to-end exports through workerd.
@@ -410,10 +410,19 @@ describe('Phase 8 exports — HTML sanitiser work limit', () => {
     expect(csv.status).toBe(200);
   });
 
-  it('refuses markup nested past the parser memory limit', async () => {
-    await setHtmlCells(['<b>'.repeat(100_000)]);
-    const res = await request('GET', `/_/${TAGS_ROOM}/html`);
-    await expectTooLarge(res);
+  it('refuses text cut into more chunks than the sanitiser may handle', async () => {
+    const quarter = '<'.repeat(MAX_HTML_EXPORT_ELEMENTS / 4);
+    await setHtmlCells([quarter, quarter, quarter, quarter]);
+    await expectTooLarge(await request('GET', `/_/${TAGS_ROOM}/html`));
+  });
+
+  it('refuses markup nested past the depth limit', async () => {
+    // A cell's `</td>` closes whatever it left open, so rows do not stack up.
+    const half = '<b>'.repeat(MAX_HTML_EXPORT_DEPTH / 2);
+    await setHtmlCells([half, half, half]);
+    expect((await request('GET', `/_/${TAGS_ROOM}/html`)).status).toBe(200);
+    await setHtmlCells([half + half]);
+    await expectTooLarge(await request('GET', `/_/${TAGS_ROOM}/html`));
   });
 });
 

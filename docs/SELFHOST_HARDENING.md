@@ -73,7 +73,7 @@ These shipped in the worker code and **already protect every self-host path** (t
 - `DELETE /_/:room` routed through `verifyAuth` (gate exists; no-ops only in anonymous mode) — `src/routes/rooms.ts`.
 - CSV-injection defang, email CRLF strip, xlsx 200k-cell import cap, HTML-export CSP + `nosniff` (#830) — `src/lib/csv-encode.ts`, `src/lib/email.ts`, `src/lib/xlsx-import.ts`, `src/routes/exports.ts`.
 - text/html XSS sanitization: DOMPurify hook injected into the built `static/socialcalc.js` (`scripts/build-assets.sh`, which the Dockerfile runs) + HTMLRewriter on the HTML export.
-- DO storage bounding: log ring (`LOG_RING`), alarm-driven chat/audit trim (`CHAT_KEEP`/`AUDIT_KEEP`), audit/chat → D1 offload (self-healing tables), TTL via `ETHERCALC_EXPIRE`, per-room WS connection cap (`MAX_CONN=128`), per-frame byte cap (`MAX_FRAME=1 MiB`) — `src/room.ts`.
+- DO storage bounding: log ring (`LOG_RING`), alarm-driven chat/audit trim (`CHAT_KEEP`/`AUDIT_KEEP`), audit/chat → D1 offload (self-healing tables), TTL via `ETHERCALC_EXPIRE`, per-room WS connection cap (`MAX_CONN=128`; view-only sockets do not count against a handshake that can write), per-frame byte cap (`MAX_FRAME=1 MiB`) — `src/room.ts`.
 - The `/_rooms` / `/_roomlinks` / `/_roomtimes` / `/_exists` 403 gate — **code present**, now keyed on `ETHERCALC_DISABLE_ROOM_INDEX` with legacy `ETHERCALC_CORS` fallback (see SH-1).
 
 **Genuinely absent for self-host (CF-config-only, no worker-code equivalent):** the CF WAF rate-limit

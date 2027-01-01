@@ -153,7 +153,7 @@ describe('DO WS — /_do/ws integration (runInDurableObject)', () => {
   it('marks legacy upgrades with the connect attachment', () => {
     let accepted: WebSocket | undefined;
     const state = { acceptWebSocket(server: WebSocket, tags?: string[]) {
-      accepted = server; expect(tags).toEqual(['legacy']);
+      accepted = server; expect(tags).toEqual(['legacy', 'peer']);
     } } as unknown as DurableObjectState;
     const response = upgradeLegacySocketIo(state);
     expect(response.status).toBe(101);
@@ -304,4 +304,36 @@ describe('DO WS — /_do/ws integration (runInDurableObject)', () => {
     // We just assert the upgrade succeeded + close didn't throw; deeper
     // introspection of getWebSockets() requires a different runner.
   });
+});
+it("acknowledges an accepted edit only after the new snapshot is readable", async () => {
+  const e = env as unknown as Env;
+  const room = "ws-receipt";
+  const stub = e.ROOM.get(e.ROOM.idFromName(room));
+  const response = await stub.fetch(`https://do.local/_do/ws?user=u&auth=${room}&room=${room}`, {
+    headers: { Upgrade: "websocket" },
+  });
+  const socket = response.webSocket!;
+  socket.accept();
+  const exchange = (msg: object) =>
+    new Promise<unknown>((resolve) => {
+      socket.addEventListener("message", (ev) => resolve(JSON.parse(String(ev.data))), {
+        once: true,
+      });
+      socket.send(JSON.stringify({ room, user: "u", ...msg }));
+    });
+  try {
+    expect(await exchange({ type: "ask.log", receipts: true })).toMatchObject({
+      type: "log",
+      receipts: true,
+    });
+    expect(await exchange({ type: "execute", cmdstr: "set A1 value n 42", receipt: 1 })).toEqual({
+      type: "ignore",
+      receipt: 1,
+      outcome: "stored",
+    });
+    const saved = await stub.fetch(`https://do.local/_do/snapshot?name=${room}`);
+    expect(await saved.text()).toContain("cell:A1:v:42");
+  } finally {
+    socket.close();
+  }
 });

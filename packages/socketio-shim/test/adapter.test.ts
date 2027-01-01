@@ -637,6 +637,26 @@ describe('handleXhrPoll', () => {
     shim.sendToClient(VALID_SID, { type: 'ignore' });
     expect((await first).status).toBe(200);
   });
+
+  it('refuses an empty poll instead of parking it when holdPolls is false', async () => {
+    const { shim, timers } = makeShim({ holdPolls: false });
+    const poll = (): Promise<Response> =>
+      shim.handleXhrPoll(
+        new Request(`https://x/socket.io/1/xhr-polling/${VALID_SID}`),
+        VALID_SID,
+      );
+    expect(await (await poll()).text()).toBe('1::');
+
+    const empty = await poll();
+    expect(empty.status).toBe(503);
+    expect(await empty.text()).toBe('Long polling unavailable');
+    // The session survives, so the same sid is refused again, not re-acked.
+    expect((await poll()).status).toBe(503);
+
+    // Nothing was parked: the next heartbeat lands in the queue and drains.
+    timers.advance();
+    expect(await (await poll()).text()).toBe('2::');
+  });
 });
 
 describe('closeSession', () => {

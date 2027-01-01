@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vite-plus/test';
 import { MAX_CROSS_SHEET_TOTAL_CHARS } from '@ethercalc/shared';
 import { runMain, deriveBaseUrl, createDispatcher, stripRoom, type MainHost } from '../src/main.ts';
-import { makeSocialCalc, makeSpreadsheet } from './mock-socialcalc.ts';
+import { makeSheet, makeSocialCalc, makeSpreadsheet } from './mock-socialcalc.ts';
 import { createMockFactory, createFakeTimers } from './mock-ws.ts';
 import type { SocialCalcGlobal, SpreadsheetLike } from '../src/types.ts';
 
@@ -92,7 +92,7 @@ describe('runMain', () => {
     handle?.stop();
   });
 
-  it('falls back through EtherCalc._room and location.hash', () => {
+  it('falls back to EtherCalc._room, never to location.hash', () => {
     const hostA = makeHost({
       EtherCalc: { _room: 'from-ec' },
       location: { search: '', hash: '', pathname: '/' },
@@ -102,11 +102,11 @@ describe('runMain', () => {
     runMain({ host: hostA, wsFactory: factoryA })?.stop();
     expect(socketsA[0]?.url).toContain('from-ec');
 
-    const hostB = makeHost({ location: { search: '', hash: '#_viahash', pathname: '/' } });
+    const hostB = makeHost({ location: { search: '', hash: '#=book', pathname: '/' } });
     delete hostB.SocialCalc._room;
     const { factory: factoryB, sockets: socketsB } = createMockFactory();
-    runMain({ host: hostB, wsFactory: factoryB })?.stop();
-    expect(socketsB[0]?.url).toContain('viahash'); // leading underscore is stripped
+    expect(runMain({ host: hostB, wsFactory: factoryB })).toBeNull();
+    expect(socketsB).toHaveLength(0);
   });
 
   it('returns null when no room is resolvable', () => {
@@ -192,6 +192,56 @@ describe('runMain', () => {
       clearTimeoutFn: timers.clearTimeoutFn,
       onStatus: (s) => statuses.push(s),
     });
+    handle?.stop();
+  });
+
+  it('stops expecting a referenced sheet once its request is lost or overdue', () => {
+    const overdue: Array<() => void> = [];
+    const host = makeHost({ setTimeout: (fn) => overdue.push(fn) });
+    host.SocialCalc._room = 'room1';
+    const sc = host.SocialCalc;
+    const recalculated: unknown[] = [];
+    sc.RecalcSheet = (sheet) => recalculated.push(sheet);
+    const timers = createFakeTimers();
+    const statuses: string[] = [];
+    const { factory, sockets } = createMockFactory();
+    const handle = runMain({
+      host,
+      wsFactory: factory,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn,
+      onStatus: (s) => statuses.push(s.type),
+    });
+    const reply = (socket: number, room: string): void =>
+      sockets[socket]!.acceptMessage(JSON.stringify({ type: 'recalc', room, log: [], snapshot: room }));
+
+    // The request for `b` is lost when the first socket closes. The one for
+    // `c` never left the send queue: it outlasts a reconnect that fails, is
+    // sent on the third socket and is lost when that one closes.
+    sockets[0]!.acceptOpen();
+    sc.RecalcInfo.LoadSheet!('a');
+    sc.RecalcInfo.LoadSheet!('b');
+    reply(0, 'a');
+    sockets[0]!.readyState = 2;
+    sc.RecalcInfo.LoadSheet!('c');
+    sockets[0]!.acceptClose(1008);
+    timers.advance();
+    sockets[1]!.acceptClose(1006);
+    timers.advance();
+    sockets[2]!.acceptOpen();
+    expect(recalculated).toEqual([]);
+    sockets[2]!.acceptClose(1008);
+    expect(recalculated).toEqual([host.spreadsheet!.sheet]);
+    expect(statuses.slice(0, 3)).toEqual(['open', 'close', 'reconnecting']);
+
+    timers.advance();
+    sockets[3]!.acceptOpen();
+    sc.RecalcInfo.LoadSheet!('d');
+    sc.RecalcInfo.LoadSheet!('e');
+    reply(3, 'e');
+    expect(recalculated).toHaveLength(1);
+    overdue[3]!();
+    expect(recalculated).toHaveLength(2);
     handle?.stop();
   });
 
@@ -739,23 +789,56 @@ describe('createDispatcher', () => {
     expect(reset).toBe(0);
   });
 
-  it('recalc: loads a sheet, updates cache, schedules', () => {
+  it('recalc: loads a sheet, updates cache, leaves recalculating to the loader', () => {
     const { dispatch, sc, ss } = setup();
     sc.RecalcInfo.LoadSheetCache = {};
-    const loaded: unknown[] = [];
-    sc.RecalcLoadedSheet = (room, data, flag) => loaded.push([room, data, flag]);
+    const copy = makeSheet();
+    const add = vi.fn(() => copy);
+    sc.Formula = { AddSheetToCache: add };
+    const replied = vi.fn();
+    sc.RecalcInfo.LoadSheetReply = replied;
     const cmds: string[] = [];
     ss.context.sheetobj.ScheduleSheetCommands = (c) => cmds.push(c);
     dispatch({ type: 'recalc', room: 'other', log: [], snapshot: '12345678abc' });
-    expect(loaded).toHaveLength(1);
-    expect(sc.RecalcInfo.LoadSheetCache?.other).toBeDefined();
-    expect(cmds).toContain('recalc\n');
-    // Force path: clears sheet cache.
+    expect(add.mock.calls).toEqual([['other', '12345']]);
+    expect(sc.RecalcInfo.LoadSheetCache?.other).toBe('12345678abc');
+    expect(replied.mock.calls).toEqual([['other', copy, ss.context.sheetobj]]);
+    expect(cmds).toEqual([]);
+    // Force path: clears sheet cache, and still schedules its own recalc,
+    // which does not depend on what earlier replies used up.
     sc.Formula = { SheetCache: { sheets: { other: {} } } };
-    dispatch({ type: 'recalc', room: 'other', log: [], snapshot: '12345678abc', force: true });
+    dispatch({ type: 'recalc', room: 'other', log: [], snapshot: '54321678abc', force: true });
     expect(sc.Formula.SheetCache?.sheets?.other).toBeUndefined();
+    expect(cmds).toEqual(['recalc\n']);
   });
 
+  it("accepts a bare committed sibling without scheduling its formulas again", () => {
+    const { dispatch, sc, ss } = setup();
+    sc.RecalcInfo.LoadSheetCache = {};
+    const add = vi.fn(() => makeSheet());
+    sc.Formula = { AddSheetToCache: add };
+    const replied = vi.fn();
+    sc.RecalcInfo.LoadSheetReply = replied;
+    const snapshot = "version:1.5\ncell:A1:v:42\n";
+    dispatch({ type: "recalc", room: "other", snapshot, log: [], savedCopy: true });
+    expect(add).toHaveBeenCalledWith("other", snapshot);
+    expect(replied).toHaveBeenCalledWith("other", undefined, ss.context.sheetobj);
+    dispatch({ type: "recalc", room: "other", snapshot: "", log: [], savedCopy: true });
+    expect(add).toHaveBeenLastCalledWith("other", "");
+  });
+
+  it("replaces a cached sibling within the record limit without counting the prior copy", () => {
+    const { dispatch, sc } = setup();
+    const add = vi.fn(() => makeSheet());
+    sc.Formula = { AddSheetToCache: add };
+    const copy = { type: "recalc", room: "r", log: [], snapshot: "a", savedCopy: true } as const;
+    dispatch(copy);
+    sc.RecalcInfo.LoadSheetCache = { r: "a", other: "\n".repeat(99999) };
+    dispatch(copy);
+    expect(add).toHaveBeenCalledTimes(2);
+    dispatch({ ...copy, snapshot: "a\nb" });
+    expect(add).toHaveBeenCalledTimes(2);
+  });
   it('recalc: force without Formula.SheetCache', () => {
     const { dispatch, sc } = setup();
     delete sc.Formula;
@@ -767,10 +850,13 @@ describe('createDispatcher', () => {
   it('recalc: no snapshot sheet section → load empty', () => {
     const { dispatch, sc, ss } = setup();
     ss.DecodeSpreadsheetSave = () => undefined;
-    const loaded: unknown[] = [];
-    sc.RecalcLoadedSheet = (room, data, flag) => loaded.push([room, data, flag]);
+    const add = vi.fn(() => null);
+    sc.Formula = { AddSheetToCache: add };
+    const replied = vi.fn();
+    sc.RecalcInfo.LoadSheetReply = replied;
     dispatch({ type: 'recalc', room: 'r', log: [], snapshot: '' });
-    expect(loaded).toEqual([['r', '', true]]);
+    expect(add.mock.calls).toEqual([['r', '']]);
+    expect(replied.mock.calls).toEqual([['r']]);
   });
 
   it('recalc: cached sheetdata → no schedule', () => {
@@ -778,10 +864,10 @@ describe('createDispatcher', () => {
     const cache: Record<string, string> = { r: 'SAVE_' };
     sc.RecalcInfo.LoadSheetCache = cache;
     ss.DecodeSpreadsheetSave = () => ({ sheet: { start: 0, end: 5 } });
-    const cmds: string[] = [];
-    ss.context.sheetobj.ScheduleSheetCommands = (c) => cmds.push(c);
+    const replied = vi.fn();
+    sc.RecalcInfo.LoadSheetReply = replied;
     dispatch({ type: 'recalc', room: 'r', log: [], snapshot: 'SAVE_' });
-    expect(cmds).toHaveLength(0);
+    expect(replied.mock.calls).toEqual([['r', undefined, undefined]]);
   });
 
   it('recalc: keeps at most MAX_CROSS_SHEET_TOTAL_CHARS of sibling sheet text', () => {
@@ -790,24 +876,23 @@ describe('createDispatcher', () => {
     const cache: Record<string, string> = { a: half, b: 'stale' };
     sc.RecalcInfo.LoadSheetCache = cache;
     ss.DecodeSpreadsheetSave = (save) => ({ sheet: { start: 0, end: save.length } });
-    const loaded: unknown[] = [];
-    sc.RecalcLoadedSheet = (room, data, flag) => loaded.push([room, data, flag]);
-    const cmds: string[] = [];
-    ss.context.sheetobj.ScheduleSheetCommands = (c) => cmds.push(c);
+    const add = vi.fn(() => null);
+    sc.Formula = { AddSheetToCache: add };
+    const replied = vi.fn();
+    sc.RecalcInfo.LoadSheetReply = replied;
 
     // `b`'s own stale entry is replaced, not counted: a + b lands exactly on the cap.
     dispatch({ type: 'recalc', room: 'b', log: [], snapshot: half });
-    expect(loaded).toEqual([['b', half, true]]);
+    expect(add.mock.calls).toEqual([['b', half]]);
     expect(cache.b).toBe(half);
-    expect(cmds).toEqual(['recalc\n']);
 
     // One more character than fits: the reply is ignored, nothing is parsed or
     // rescheduled, and the copies already kept stay as they are.
     dispatch({ type: 'recalc', room: 'c', log: [], snapshot: 'y' });
     dispatch({ type: 'recalc', room: 'b', log: [], snapshot: `${half}y` });
-    expect(loaded).toHaveLength(1);
+    expect(add).toHaveBeenCalledTimes(1);
     expect(cache).toEqual({ a: half, b: half });
-    expect(cmds).toEqual(['recalc\n']);
+    expect(replied.mock.calls).toEqual([['b', null, ss.context.sheetobj], ['c'], ['b']]);
   });
 
   it('execute: schedules + triggers graph tab redraw', () => {
@@ -918,4 +1003,13 @@ describe('createDispatcher', () => {
       expect(broadcasts[0]?.payload).toEqual({ ecell: 'C4' });
     });
   });
+});
+
+it.each([['', ''], ['?view=1', '?auth=1&view=1'], ['?app=1', '?auth=1&app=1']])('preserves served path for a literal percent in %s', (search, mode) => {
+  const pushState = vi.fn();
+  const host = makeHost({location:{search, hash:'#tab', pathname:'/notes'}, history:{pushState}});
+  host.SocialCalc._room = '50%';
+  const handle = runMain({ host, randomUsername: () => 'user-x', wsFactory: createMockFactory().factory });
+  expect(pushState).toHaveBeenCalledWith({}, '', `./notes${mode}#tab`);
+  handle?.stop();
 });

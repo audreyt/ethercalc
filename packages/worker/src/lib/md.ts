@@ -19,80 +19,75 @@
  * `Content-Type: text/x-markdown` is preserved and the data content is
  * unchanged (every cell value shows up in the same grid position).
  *
- * The CSV passed in comes from SocialCalc's `ConvertSaveToOtherFormat(...,
- * 'csv')` output, so quotes + escapes follow RFC 4180. We parse it via the
- * sibling `csv-parse.ts` module and render each row as `| a | b | c |`
- * with a GFM separator after the first row.
+ * The grid passed in is what `exportGrid()` returns. Each row is rendered
+ * as `| a | b | c |`, with a GFM separator after the first row.
  */
 
-import { parseCSV } from './csv-parse.ts';
+import { ExportWriter } from './export-writer.ts';
 
 /**
- * Escape a cell value as inert text in GFM table context. In addition to
+ * Everything a GFM table cell needs escaped to stay inert text. In addition to
  * structural table escapes, HTML delimiters, link brackets, emphasis marks and
  * braces are encoded so attacker-controlled cells cannot become active HTML,
  * links, remote images, formatting, or MDX/template expressions when the
  * downloaded Markdown is rendered by a permissive consumer.
+ *
+ * `$` starts a math span, whose body goes to TeX unescaped, and TeX reads
+ * `^^5c` as a backslash, so both are escaped. `^` is needed even so: the
+ * `\[`…`\]` and `\\(`…`\\)` emitted here are math delimiters in some readers.
  *
  * GFM also links bare `scheme://`, `www.` and `user@host` text (autolink
  * literals). Neither a backslash nor an entity prevents that in every reader
  * (remark-gfm looks for them again after decoding both), so the sequence is
  * split with an invisible `<wbr/>` instead; it is self-closing so MDX accepts
  * it too.
+ *
+ * Terminal viewers send control characters on as commands: OSC 8 makes a link,
+ * OSC 52 writes the clipboard. They also decode numeric entities, so each C0,
+ * DEL and C1 control other than tab is swapped for U+FFFD, not encoded.
  */
-function escapeCell(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\\/g, '\\\\')
-    .replace(/\|/g, '\\|')
-    .replace(/`/g, '\\`')
-    .replace(/\[/g, '\\[')
-    .replace(/\]/g, '\\]')
-    .replace(/[*_~]/g, '\\$&')
-    .replace(/\{/g, '&#123;')
-    .replace(/\}/g, '&#125;')
-    .replace(/:(?=\/\/)|www(?=\.)|\S(?=@)/gi, '$&<wbr/>')
-    .replace(/\r\n|\n|\r/g, '<br>');
-}
+const CELL_SPECIAL =
+  /[&<>{}\\|`[\]*_~$^\n]|\r\n?|\/(?<=:\/)(?=\/)|\.(?<=www\.)|@(?<=\S@)|(?!\t)\p{Cc}/giu;
+
+/** The matches that get more than a backslash put in front of them. */
+const CELL_ESCAPES: Readonly<Record<string, string>> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '{': '&#123;',
+  '}': '&#125;',
+  '/': '<wbr/>/',
+  '.': '<wbr/>.',
+  '@': '<wbr/>@',
+  '\r\n': '<br>',
+  '\n': '<br>',
+  '\r': '<br>',
+};
 
 /**
- * Render a 2D grid as a GFM table. Empty grids produce an empty string
- * (matches the legacy contract for empty rooms — `exportCSV()` returns an
- * empty string, and the md body is empty too).
+ * Render a 2D grid as a GFM table, encoded as UTF-8. Empty grids produce an
+ * empty body (matches the legacy contract for empty rooms).
  *
  * Rows shorter than the first row are padded with empty cells; longer rows
  * are truncated. This is the same normalization CSV parsers do and keeps
  * the table valid (a mis-aligned row renders as plain text, which would be
  * confusing).
  */
-export function renderMarkdownTable(grid: readonly (readonly string[])[]): string {
-  if (grid.length === 0) return '';
-  const width = Math.max(...grid.map((row) => row.length));
-  if (width === 0) return '';
+export function renderMarkdownTable(
+  grid: readonly (readonly string[])[],
+  out = new ExportWriter(),
+): Uint8Array[] {
+  const width = grid.reduce((max, row) => Math.max(max, row.length), 0);
+  if (width === 0) return out.chunks();
 
-  const normalize = (row: readonly string[]): string[] => {
-    const out: string[] = [];
+  grid.forEach((row, r) => {
+    out.write(r ? '\n|' : '|');
     for (let i = 0; i < width; i++) {
-      out.push(escapeCell(row[i] ?? ''));
+      out.write(' ');
+      out.replace(row[i] ?? '', CELL_SPECIAL, ([special]) => CELL_ESCAPES[special] ?? (/\p{Cc}/u.test(special) ? '\uFFFD' : `\\${special}`));
+      out.write(' |');
     }
-    return out;
-  };
-
-  const line = (cells: readonly string[]): string => `| ${cells.join(' | ')} |`;
-
-  const header = normalize(grid[0]!);
-  const separator = new Array(width).fill('---');
-  const body = grid.slice(1).map((row) => line(normalize(row)));
-
-  return [line(header), line(separator), ...body].join('\n');
-}
-
-/**
- * Convert a CSV string to a GFM markdown table. Composes `parseCSV` and
- * `renderMarkdownTable`. Used by the `/_do/md` route in `RoomDO`.
- */
-export function csvToMarkdown(csv: string): string {
-  return renderMarkdownTable(parseCSV(csv));
+    if (r === 0) out.write(`\n|${' --- |'.repeat(width)}`);
+  });
+  return out.chunks();
 }

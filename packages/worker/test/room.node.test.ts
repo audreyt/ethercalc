@@ -7,17 +7,36 @@ import {
   STORAGE_KEYS,
   snapshotChunkKey,
 } from '@ethercalc/shared/storage-keys';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 import type { Env } from '../src/env.ts';
 import { computeAuth } from '../src/lib/auth.ts';
 import { core } from '../src/lib/sheet-core.ts';
-import { AUDIT_HISTORY_KEEP, CHAT_HISTORY_KEEP } from '../src/lib/seq-store.ts';
+import { ROOM_VISITS_PER_TURN } from '../src/lib/do-dispatch.ts';
+import { cellsJsonLimit } from '../src/lib/cells-json.ts';
+import { parseCSV } from '../src/lib/csv-parse.ts';
 import {
+  admitRoom,
+  isRoomOnLoan,
+  lendRoom,
+  liveRoomCount,
+  resetLiveRooms,
+  LIVE_ROOM_MS, admitSocket, roomsToRecount,
+} from '../src/lib/live-rooms.ts';
+import { AUDIT_HISTORY_KEEP, CHAT_HISTORY_KEEP } from '../src/lib/seq-store.ts';
+import { SheetHold } from '../src/lib/sheet-cache.ts';
+import {
+  MAX_SIBLING_TURNS,
   MAX_SNAPSHOT_BYTES_IN_FLIGHT,
   setSnapshotBytesInFlightLimit,
+  SiblingTurn,
   withSnapshotBody,
 } from '../src/lib/snapshot-budget.ts';
-import { MAX_SNAPSHOT_BYTES, SNAPSHOT_CHUNK_BYTES } from '../src/lib/snapshot-storage.ts';
+import {
+  MAX_SNAPSHOT_BYTES,
+  SNAPSHOT_CHUNK_BYTES,
+  UNSAVED_PREFIX,
+} from '../src/lib/snapshot-storage.ts';
+import { lifelineTag, PEER_TAG, SOCKET_ID_HEADER } from '../src/lib/ws-lifeline.ts';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { RoomDO } from '../src/room.ts';
 
@@ -110,6 +129,7 @@ function fakeStorage(record: FakeStorageRecord): DurableObjectStorage {
     async list(opts?: {
       prefix?: string;
       startAfter?: string;
+      start?: string;
       end?: string;
       reverse?: boolean;
       limit?: number;
@@ -125,6 +145,7 @@ function fakeStorage(record: FakeStorageRecord): DurableObjectStorage {
             (startAfter === undefined || k > startAfter) &&
             (end === undefined || k < end),
         )
+        .filter((k) => k >= (opts?.start ?? ''))
         .sort();
       if (opts?.reverse) keys.reverse();
       if (opts?.limit !== undefined) keys = keys.slice(0, opts.limit);
@@ -498,7 +519,7 @@ function operatorRequest(
 
 const mockCreate = vi.fn<(opts?: unknown) => void>();
 const mockExec = vi.fn<(cmd: string) => boolean | void>();
-const mockSave = vi.fn<() => string>(() => 'SNAP');
+const mockSave = vi.fn<(limit?: number) => string | null>(() => 'SNAP');
 const mockSaveDimensions = vi.fn<() => { rows: number; columns: number }>(
   () => ({ rows: 1, columns: 1 }),
 );
@@ -509,6 +530,20 @@ const mockExportCell = vi.fn<(coord: string) => unknown>((coord) =>
   coord === 'A1' ? { v: 1 } : null,
 );
 const mockExportCSV = vi.fn<() => string>(() => 'a,b\n1,2\n');
+/** A single read of a TOC that displays four links; only `/r.1` is typed text. */
+const SHOWN_TOC = '#url,#title\n/r.1,Typed\n/r.7,Formula\n/r.8,Format\n/r.9,Blank\n';
+function mockShownToc(): void {
+  mockExportCSV.mockReturnValueOnce(SHOWN_TOC);
+  for (const cell of [
+    { datatype: 't', datavalue: '#url' },
+    { datatype: 't', datavalue: '/r.1' },
+    { datatype: 'f', datavalue: '/r.7' },
+    { datatype: 'v', datavalue: 8 },
+    null,
+  ]) {
+    mockExportCell.mockReturnValueOnce(cell);
+  }
+}
 const mockCreateSheetHTML = vi.fn<(limit?: number, confine?: (html: string) => string) => string>(
   () => '<table><tr><td>1</td></tr></table>',
 );
@@ -517,24 +552,44 @@ const mockFindRefs = vi.fn<() => string[]>(() => []);
 const mockAddSibling = vi.fn<(name: string, save: string) => void>();
 const mockResetSibling = vi.fn<() => void>();
 const mockRecalc = vi.fn<() => void>();
+const mockExportUnsaved = vi.fn<() => string | null>(() => null);
+/** Holds on to each sheet built, so that none goes before `collectSheets` says so. */
+const builtSheets: object[] = [];
+const deref = WeakRef.prototype.deref;
+
+/** A different room is used and a GC follows: all sheets built up to now are gone. */
+function collectSheets(): void {
+  new SheetHold().get();
+  const collected = new Set<unknown>(builtSheets);
+  const spy = vi.spyOn(WeakRef.prototype, 'deref');
+  spy.mockImplementation(function (this: WeakRef<object>) {
+    const target = deref.call(this);
+    return collected.has(target) ? undefined : target;
+  });
+  onTestFinished(() => spy.mockRestore());
+}
 
 vi.mock('@ethercalc/socialcalc-headless', () => ({
   HeadlessSpreadsheet: class MockSS {},
+  ExportSizeError: class ExportSizeError extends Error {},
   HtmlSizeError: class HtmlSizeError extends Error {},
+  MAX_SHEET_FORMULA_CHARS: 8,
   createSpreadsheet: (opts?: unknown) => {
     mockCreate(opts);
-    return {
+    const sheet = {
       // `.call(this)` records which sheet instance served the call
       // (`mock.contexts`), for tests about the DO's cached sheet.
-      executeCommand(this: unknown, cmd: string) {
-        return mockExec.call(this, cmd) !== false;
+      executeCommand(this: unknown, cmd: string, _undo?: boolean, beforeRecalc?: () => boolean) {
+        if (mockExec.call(this, cmd) === false) return false;
+        beforeRecalc?.();
+        return true;
       },
-      createSpreadsheetSave: () => mockSave(),
+      createSpreadsheetSave: (limit?: number) => mockSave(limit),
       saveDimensions: () => mockSaveDimensions(),
       exportCells: () => mockExportCells(),
       exportCell: (coord: string) => mockExportCell(coord),
-      exportCSV(this: unknown) {
-        return mockExportCSV.call(this);
+      exportGrid(this: unknown) {
+        return parseCSV(mockExportCSV.call(this));
       },
       exportSheetData: () => ({
         cells: mockExportCells(),
@@ -549,7 +604,10 @@ vi.mock('@ethercalc/socialcalc-headless', () => ({
       recalc: () => mockRecalc(),
       createSheetHTML: (limit?: number, confine?: (html: string) => string) =>
         mockCreateSheetHTML(limit, confine),
+      exportUnsaved: () => mockExportUnsaved(),
     };
+    builtSheets.push(sheet);
+    return sheet;
   },
 }));
 
@@ -949,6 +1007,7 @@ describe('RoomDO (unit, direct construction)', () => {
       ['POST', '/_do/seed'],
       ['POST', '/_do/snapshot-chunk?seq=0&chunks=1'],
       ['GET', '/_do/ws'],
+      ['GET', '/_do/ws-lifeline'],
     ] as const;
 
     for (const [method, path] of routes) {
@@ -1332,13 +1391,12 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(record.map.get(STORAGE_KEYS.metaUpdatedAt)).toEqual(expect.any(Number));
   });
 
-  it('PUT /_do/snapshot rejects oversized declared dimensions atomically', async () => {
+  it.each([
+    ['declared dimensions', 'socialcalc:version:1.5\nsheet:c:702:r:1048576:tvf:1\n'],
+    ['formula text', 'cell:A1:vtf:n:15:1+2+3+4+5\nsheet:c:1:r:1\n'],
+  ])('PUT /_do/snapshot rejects oversized %s atomically', async (_what, body) => {
     const res = await room.fetch(
-      new Request('https://do/_do/snapshot', {
-        method: 'PUT',
-        body:
-          'socialcalc:version:1.5\nsheet:c:702:r:1048576:tvf:1\n',
-      }),
+      new Request('https://do/_do/snapshot', { method: 'PUT', body }),
     );
     expect(res.status).toBe(413);
     expect(await res.text()).toBe('snapshot exceeds sheet limits');
@@ -1622,6 +1680,19 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(mockExportCSV.mock.contexts[0]).not.toBe(mockExec.mock.contexts[0]);
   });
 
+  it('rejects a command whose save the engine stops at the snapshot size limit', async () => {
+    mockSave.mockReturnValueOnce(null);
+    const rejected = await room.fetch(
+      new Request('https://do/_do/commands', {
+        method: 'POST',
+        body: 'set 1:99990 hide big',
+      }),
+    );
+    expect(rejected.status).toBe(413);
+    expect(mockSave).toHaveBeenCalledWith(MAX_SNAPSHOT_BYTES);
+    expect(record.map.size).toBe(0);
+  });
+
   it('POST /_do/commands fans out a frame of at most the inbound frame limit', async () => {
     // One accepted command becomes a frame for every socket in the room,
     // so a frame no socket could have sent is applied but not pushed: a
@@ -1886,10 +1957,10 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(await res.json()).toEqual({ v: 1 });
   });
 
-  it('cell JSON leaves out the formula tokens SocialCalc caches as parseinfo', async () => {
+  it('cell JSON leaves out what SocialCalc caches as parseinfo and displaystring', async () => {
     // Recalculation stores one `{text,type,opcode}` object per formula
-    // token on the cell; serialized, that is ~34 bytes per token and not
-    // covered by any save-size limit.
+    // token on the cell, an HTML export the cell's formatted text; neither
+    // is covered by any save-size limit.
     const formulaCell = () => ({
       coord: 'A1',
       datavalue: 2,
@@ -1902,6 +1973,7 @@ describe('RoomDO (unit, direct construction)', () => {
         { text: '+', type: 3, opcode: '+' },
         { text: '1', type: 1, opcode: 0 },
       ],
+      displaystring: '2',
     });
     const exported = {
       coord: 'A1',
@@ -1947,7 +2019,6 @@ describe('RoomDO (unit, direct construction)', () => {
       coord: 'A1',
       datavalue: 'oracle',
       datatype: 't',
-      displaystring: 'oracle',
       formula: '',
       readonly: false,
       valuetype: 't',
@@ -1960,6 +2031,7 @@ describe('RoomDO (unit, direct construction)', () => {
     const allBody = (await all.json()) as Record<string, Record<string, unknown>>;
     expect(allBody).toEqual({ A1: lockedJson, B1: unlockedJson });
     expect(allBody.A1).not.toHaveProperty('unlocked');
+    expect(allBody.A1).not.toHaveProperty("displaystring");
     expect(allBody.B1?.unlocked).toBe(true);
 
     mockExportCell.mockReturnValueOnce(locked);
@@ -1971,6 +2043,30 @@ describe('RoomDO (unit, direct construction)', () => {
     mockExportCell.mockReturnValueOnce(unlocked);
     const oneUnlocked = await room.fetch(new Request('https://do/_do/cells/B1'));
     expect(await oneUnlocked.json()).toEqual(unlockedJson);
+  });
+
+  it('cell JSON answers 413 past what the stored save accounts for', async () => {
+    // A control character costs six bytes of JSON, so this many of them land
+    // just above the allowance of a one-chunk save.
+    const limit = cellsJsonLimit(SNAPSHOT_CHUNK_BYTES);
+    const cell = { comment: '\u0001'.repeat(Math.ceil(limit / 6)) };
+    const plain = { comment: 'x'.repeat(limit + 1) };
+
+    mockExportCells.mockReturnValueOnce({ A1: cell });
+    const all = await room.fetch(new Request('https://do/_do/cells'));
+    mockExportCell.mockReturnValueOnce(plain);
+    const one = await room.fetch(new Request('https://do/_do/cells/A1'));
+    mockExportCells.mockReturnValueOnce({ A1: plain });
+    const view = await room.fetch(new Request('https://do/_do/sheet-data'));
+    for (const res of [all, one, view]) {
+      expect(res.status).toBe(413);
+      expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+      expect(await res.text()).toBe('cells export exceeds resource limits');
+    }
+
+    record.map.set(STORAGE_KEYS.snapshotMeta, { chunks: 2 });
+    mockExportCells.mockReturnValueOnce({ A1: cell });
+    expect((await room.fetch(new Request('https://do/_do/cells'))).status).toBe(200);
   });
 
   it('GET /_do/cells/:cell returns null for unknown coord', async () => {
@@ -2089,6 +2185,89 @@ describe('RoomDO (unit, direct construction)', () => {
   });
 
   // ─── Phase 8 export handlers ─────────────────────────────────────────
+  it("keeps a single retry after a failed housekeeping visit and retires a completed room", async () => {
+    const { HousekeepingQueue, ALARM_INTERVAL_MS } = await import("../src/lib/housekeeping.ts");
+    vi.useFakeTimers();
+    const fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(new Response("ok"));
+    const ns = Object.assign(makeRoomNamespace(fetch), { idFromString: (id: string) => id });
+    const q = new HousekeepingQueue(fakeStorage(record), { ...makeEnv(), ROOM: ns });
+    await q.run();
+    expect(record.alarm).toBeNull();
+    await q.add("a");
+    await q.add("a");
+    expect(record.map.size).toBe(2);
+    vi.advanceTimersByTime(ALARM_INTERVAL_MS);
+    await q.run();
+    expect(record.map.size).toBe(2);
+    vi.advanceTimersByTime(ALARM_INTERVAL_MS);
+    await q.run();
+    expect(record.map.size).toBe(0);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it("rechecks the principal when a read has waited for its room share", async () => {
+    const { asErrand } = await import("../src/lib/live-rooms.ts");
+    const { doFetch, RoomBusyError, shareRefusedResponse } =
+      await import("../src/lib/do-dispatch.ts");
+    vi.useFakeTimers();
+    const principal = { uid: "reader", exp: FUTURE_SESSION_EXP };
+    const fetch = vi.fn().mockImplementation(() => shareRefusedResponse());
+    const pending = asErrand({ client: "reader", kind: "read", principal: async () => null }, () =>
+      doFetch({ ...makeEnv(), ROOM: makeRoomNamespace(fetch) }, "alpha", "/_do/csv", {}, principal),
+    );
+    const check = expect(pending).rejects.toBeInstanceOf(RoomBusyError);
+    await vi.runAllTimersAsync();
+    await check;
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("returns stable versions for polls but never reuses a same-millisecond save", async () => {
+    vi.useFakeTimers();
+    const get = (url: string, tag = "") =>
+      room.fetch(
+        new Request("https://do/_do/" + url, {
+          headers: { "X-EC-Errand": "read test", "If-None-Match": tag },
+        }),
+      );
+    record.map.set(STORAGE_KEYS.metaUpdatedAt, 123);
+    const csv = await get("csv.json?since=");
+    expect(csv.headers.get("ETag")).toBe('W/"123"');
+    await csv.text();
+    expect((await get("csv.json?since=123")).status).toBe(204);
+    const sheet = await get("sheet-data");
+    expect(sheet.headers.get("ETag")).toBe('"123"');
+    await sheet.text();
+    expect((await get("sheet-data", '"123"')).status).toBe(304);
+    record.map.set(STORAGE_KEYS.metaUpdatedAt, Date.now());
+    for (const url of ["sheet-data", "csv.json?since=" + Date.now()]) {
+      const r = await get(url, `"${Date.now()}"`);
+      expect(r.status).toBe(200);
+      expect(r.headers.has("ETag")).toBe(false);
+      await r.text();
+    }
+  });
+  it("does not publish a body when another export owns the capacity", async () => {
+    const { withExportHold, chargeExport, EXPORT_HOLD_HEADER, MAX_EXPORT_CHARS_PER_CLIENT } =
+      await import("../src/lib/export-budget.ts");
+    const ctx = { req: { raw: new Request("https://do/") } } as unknown as Parameters<
+      typeof withExportHold
+    >[0];
+    await withExportHold(ctx, async (a) =>
+      withExportHold(ctx, async (b) => {
+        expect(chargeExport(a, MAX_EXPORT_CHARS_PER_CLIENT / 2 - 200000)).toBe(true);
+        expect(
+          chargeExport(b, (MAX_EXPORT_CHARS_PER_CLIENT / 2 + 200000 - 131072) / 2 - 131072),
+        ).toBe(true);
+        for (const path of ["csv", "html"]) {
+          const res = await room.fetch(
+            new Request("https://do/_do/" + path, { headers: { [EXPORT_HOLD_HEADER]: b } }),
+          );
+          expect(res.status).toBe(503);
+        }
+      }),
+    );
+  });
 
   it('GET /_do/html returns createSheetHTML with text/html', async () => {
     const res = await room.fetch(new Request('https://do/_do/html'));
@@ -2140,11 +2319,89 @@ describe('RoomDO (unit, direct construction)', () => {
     ]);
   });
 
+  it('GET /_do/csv.json?toc=1 keeps only typed links of a private room', async () => {
+    const links = async (target: RoomDO, query: string): Promise<string[]> => {
+      const res = await target.fetch(
+        new Request(`https://do/_do/csv.json?${query}`, { headers: { 'X-EC-Uid': 'uid-owner' } }),
+      );
+      return ((await res.json()) as string[][]).map((row) => row.join());
+    };
+    const shown = SHOWN_TOC.trim().split('\n');
+    const typed = ['#url,#title', '/r.1,Typed', ',Formula', ',Format', ',Blank'];
+
+    mockExportCSV.mockReturnValueOnce(SHOWN_TOC);
+    expect(await links(room, 'toc=1')).toEqual(shown);
+
+    markPrivate(record);
+    const privateRoom = new RoomDO(makeState('toc-private', record), makeEnv());
+    mockExportCSV.mockReturnValueOnce(SHOWN_TOC);
+    expect(await links(privateRoom, 'toc=0')).toEqual(shown);
+    mockShownToc();
+    expect(await links(privateRoom, 'toc=1')).toEqual(typed);
+    expect(mockExportCell.mock.calls.flat()).toEqual(['A1', 'A2', 'A3', 'A4', 'A5']);
+
+    const child = new RoomDO(
+      makeState('toc-child', { map: new Map([[STORAGE_KEYS.metaParent, 'book']]) }),
+      makeEnvWithParentAccess(() =>
+        Response.json({ isPrivate: true, canRead: true, canWrite: true }),
+      ),
+    );
+    mockShownToc();
+    expect(await links(child, 'toc=1&name=book.2')).toEqual(typed);
+  });
+
+  it('numbers a new sheet of a private room from typed links only', async () => {
+    const reserve = (target: RoomDO): Promise<Response> =>
+      target.fetch(
+        appendTocRequest(
+          'r',
+          { phase: 'reserve', requestId: 'next', sheets: [{ title: 'Next' }] },
+          'uid-owner',
+        ),
+      );
+    mockExportCSV.mockReturnValueOnce(SHOWN_TOC);
+    expect(await (await reserve(room)).json()).toMatchObject({ firstIndex: 10 });
+
+    const privateRecord: FakeStorageRecord = { map: new Map() };
+    markPrivate(privateRecord);
+    mockShownToc();
+    const privateRoom = new RoomDO(makeState('next-private', privateRecord), makeEnv());
+    expect(await (await reserve(privateRoom)).json()).toMatchObject({ firstIndex: 2 });
+  });
+
   it('GET /_do/md returns a GFM markdown table', async () => {
     const res = await room.fetch(new Request('https://do/_do/md'));
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('text/x-markdown; charset=utf-8');
     expect(await res.text()).toBe('| a | b |\n| --- | --- |\n| 1 | 2 |');
+  });
+
+  it.each(['csv', 'csv.json', 'md'])(
+    'GET /_do/%s answers 413 when the export outgrows its limits',
+    async (format) => {
+      const { ExportSizeError } = await import('@ethercalc/socialcalc-headless');
+      mockExportCSV.mockImplementationOnce(() => {
+        throw new ExportSizeError();
+      });
+      const res = await room.fetch(new Request(`https://do/_do/${format}`));
+      expect(res.status).toBe(413);
+      expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+      expect(await res.text()).toBe(`${format} export exceeds resource limits`);
+
+      mockExportCSV.mockImplementationOnce(() => {
+        throw new Error('render failed');
+      });
+      await expect(room.fetch(new Request(`https://do/_do/${format}`))).rejects.toThrow(
+        'render failed',
+      );
+    },
+  );
+
+  it('GET /_do/csv sends every chunk of a long export', async () => {
+    const csv = `${'a'.repeat(50_000)}\n`.repeat(4);
+    mockExportCSV.mockReturnValueOnce(csv);
+    const res = await room.fetch(new Request('https://do/_do/csv'));
+    expect(await res.text()).toBe(csv);
   });
 
   it('GET /_do/fods returns 413 when the written text would exceed the size limit', async () => {
@@ -2252,7 +2509,7 @@ describe('RoomDO (unit, direct construction)', () => {
   describe('#fetchSibling (cross-sheet hydration I/O)', () => {
     it('fetches the sibling DO, adds to cache, and recalcs when refs are present', async () => {
       // Make the mocked spreadsheet advertise a cross-sheet reference so
-      // #hydrateCrossSheetRefs triggers #fetchSibling.
+      // #hydrateSpreadsheet triggers #fetchSibling.
       mockFindRefs.mockReset();
       mockFindRefs.mockImplementation(() => []);
       mockFindRefs.mockReturnValueOnce(['neighbor']);
@@ -2337,8 +2594,11 @@ describe('RoomDO (unit, direct construction)', () => {
     const siblingMissing = () => new Response('', { status: 404 });
     let held: Array<(res: Response) => void>;
     let holdFetches: number;
+    let parentAccess: () => Promise<Response>;
     let slowRecord: FakeStorageRecord;
+    let slowState: DurableObjectState;
     let slowRoom: RoomDO;
+    let slowEnv: { -readonly [K in keyof Env]: Env[K] };
     const read = () => slowRoom.fetch(new Request('https://do/_do/cells'));
     const heldFetches = (count: number) =>
       vi.waitFor(() => expect(held).toHaveLength(count));
@@ -2353,15 +2613,19 @@ describe('RoomDO (unit, direct construction)', () => {
         ROOM: {
           idFromName: (n: string) => ({ toString: () => `id:${n}` } as unknown as DurableObjectId),
           get: () => ({
-            fetch: () =>
-              holdFetches-- > 0
+            fetch: (url: string) => {
+              if (new URL(url).pathname === '/_do/access') return parentAccess();
+              return holdFetches-- > 0
                 ? new Promise<Response>((resolve) => held.push(resolve))
-                : Promise.resolve(siblingMissing()),
+                : Promise.resolve(siblingMissing());
+            },
           } as unknown as DurableObjectStub),
         } as unknown as DurableObjectNamespace,
       } as Env;
+      slowEnv = env;
       slowRecord = { map: new Map() };
-      slowRoom = new RoomDO(makeState('id:slow', slowRecord), env);
+      slowState = makeState('id:slow', slowRecord);
+      slowRoom = new RoomDO(slowState, env);
     });
 
     afterEach(() => {
@@ -2383,7 +2647,7 @@ describe('RoomDO (unit, direct construction)', () => {
       expect(mockCreate).toHaveBeenCalledTimes(1);
     });
 
-    it('lets a command hydrate on its own instead of waiting for a read', async () => {
+    it('lets a command take over the parsed sheet instead of waiting for a read', async () => {
       holdFetches = 1;
       const pendingRead = read();
       await heldFetches(1);
@@ -2394,9 +2658,10 @@ describe('RoomDO (unit, direct construction)', () => {
         new Request('https://do/_do/commands', { method: 'POST', body: 'set A1 value n 1' }),
       );
       expect(command.status).toBe(202);
-      expect(mockCreate).toHaveBeenCalledTimes(2);
+      expect(mockCreate).toHaveBeenCalledTimes(1);
       held[0]!(siblingMissing());
       expect((await pendingRead).status).toBe(200);
+      expect(mockCreate).toHaveBeenCalledTimes(2);
       expect((await read()).status).toBe(200);
       expect(mockCreate).toHaveBeenCalledTimes(2);
     });
@@ -2414,10 +2679,97 @@ describe('RoomDO (unit, direct construction)', () => {
       expect((await pendingRead).status).toBe(200);
       holdFetches = 0;
       expect((await read()).status).toBe(200);
-      expect(mockCreate).toHaveBeenCalledTimes(2);
-      expect(mockCreate).toHaveBeenLastCalledWith({ snapshot: 'NEW' });
+      // The read that was overtaken dropped its sheet and parsed its own save again.
+      expect(mockCreate.mock.calls).toEqual([
+        [{ snapshot: 'OLD' }],
+        [{ snapshot: 'OLD' }],
+        [{ snapshot: 'NEW' }],
+      ]);
     });
 
+    it('loads the sheet again when it was collected during the fetch', async () => {
+      const pendingRead = read();
+      await heldFetches(1);
+      collectSheets();
+      held[0]!(siblingMissing());
+      expect((await pendingRead).status).toBe(200);
+      expect((await read()).status).toBe(200);
+      expect(mockCreate).toHaveBeenCalledTimes(2);
+      expect(mockRecalc).toHaveBeenCalledTimes(1);
+    });
+
+    it('authorizes the read again before loading what a write put in its place', async () => {
+      const pendingRead = read();
+      await heldFetches(1);
+      collectSheets();
+      const init = await slowRoom.fetch(
+        new Request('https://do/_do/init-private', {
+          method: 'POST',
+          headers: { 'X-EC-Uid': PRIVATE_ACL.owner },
+          body: JSON.stringify({ snapshot: 'SECRET', acl: PRIVATE_ACL }),
+        }),
+      );
+      expect(init.status).toBe(201);
+      held[0]!(siblingMissing());
+      expect((await pendingRead).status).toBe(403);
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails such a request when its body cannot be read twice', async () => {
+      const owner = { 'X-EC-Uid': PRIVATE_ACL.owner };
+      markPrivate(slowRecord);
+        slowRecord.map.set('meta:linked-public-sources',['neighbor']);
+      slowEnv.ETHERCALC_MIGRATE_TOKEN = 'secret';
+      const backfill = slowRoom.fetch(
+        new Request('https://do/_do/backfill-children?name=toc', {
+          method: 'POST',
+          headers: { ...owner, Authorization: 'Bearer secret' },
+          body: JSON.stringify({ children: [], approved: true, dryRun: true }),
+        }),
+      );
+      await heldFetches(1);
+      collectSheets();
+      const put = await slowRoom.fetch(
+        new Request('https://do/_do/snapshot', { method: 'PUT', headers: owner, body: 'NEW' }),
+      );
+      expect(put.status).toBe(201);
+      held[0]!(siblingMissing());
+      await expect(backfill).rejects.toThrow();
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+    });
+
+    it("restarts when a replacement lands during reparse after collection", async () => {
+      slowRecord.map.set(STORAGE_KEYS.snapshot, "BEFORE");
+      const pending = read();
+      await heldFetches(1);
+      collectSheets();
+      holdFetches = 0;
+      const old = slowState.storage.get.bind(slowState.storage);
+      let waiting!: () => void, release!: () => void;
+      const reached = new Promise<void>((r) => (waiting = r));
+      const gate = new Promise<void>((r) => (release = r));
+      let block = true;
+      Object.assign(slowState.storage, {
+        async get(k: string) {
+          const result = await old(k);
+          if (block) {
+            block = false;
+            waiting();
+            await gate;
+          }
+          return result;
+        },
+      });
+      held[0]!(siblingMissing());
+      await reached;
+      const put = await slowRoom.fetch(
+        new Request("https://do/_do/snapshot", { method: "PUT", body: "AFTER" }),
+      );
+      release();
+      expect(put.status).toBe(201);
+      expect((await pending).status).toBe(200);
+      expect(mockCreate.mock.calls.at(-1)?.[0]).toMatchObject({ snapshot: "AFTER" });
+    });
     it('does not cache a failed hydrate', async () => {
       holdFetches = 0;
       mockCreate.mockImplementationOnce(() => {
@@ -2445,7 +2797,195 @@ describe('RoomDO (unit, direct construction)', () => {
       held[1]!(siblingMissing());
       expect((await current).status).toBe(200);
       expect((await read()).status).toBe(200);
-      expect(mockCreate).toHaveBeenCalledTimes(2);
+      expect(mockCreate).toHaveBeenCalledTimes(3);
+    });
+
+    describe('when writes have overtaken every pending hydrate', () => {
+      const SIBLING_SAVE = 'version:1.5\ncell:A1:v:42\n';
+      const OWNER = { 'X-EC-Uid': 'uid-owner' };
+      const send = (path: string, init?: RequestInit) =>
+        slowRoom.fetch(new Request(`https://do/_do/${path}`, init));
+      const put = async (body: string, headers: HeadersInit = {}) => {
+        expect((await send('snapshot', { method: 'PUT', body, headers })).status).toBe(201);
+      };
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+      const parsedSaves = () =>
+        mockCreate.mock.calls.map(([opts]) => (opts as { snapshot?: string }).snapshot);
+      /** Two reads end up waiting for the sibling, and neither is the cache. */
+      const overtakeTwice = async (headers: HeadersInit = {}) => {
+        slowRecord.map.set(STORAGE_KEYS.snapshot, 'ZERO');
+        const overtaken: Array<Promise<Response>> = [];
+        for (const body of ['ONE', 'TWO']) {
+          overtaken.push(send('cells', { headers }));
+          await heldFetches(overtaken.length);
+          await put(body, headers);
+        }
+        return overtaken;
+      };
+      const releaseAll = () => {
+        holdFetches = 0;
+        for (const release of held) release(siblingMissing());
+      };
+
+      beforeEach(() => {
+        mockAddSibling.mockClear();
+      });
+
+      it.each([
+        ['older', 'answers', 0, 'ZERO'],
+        ['newer', 'answers', 1, 'ONE'],
+        ['older', 'fails', 0, 'ZERO'],
+      ])('queues reads until the %s one %s', async (_which, outcome, first, save) => {
+        const overtaken = await overtakeTwice();
+        const queued = [read()];
+        await settle();
+        await put('THREE');
+        queued.push(read());
+        await settle();
+        expect(parsedSaves()).toEqual(['ZERO', 'ONE']);
+        expect(held).toHaveLength(2);
+        if (outcome === 'fails') {
+          mockRecalc.mockImplementationOnce(() => {
+            throw new Error('recalc failed');
+          });
+        }
+        held[first]!(siblingMissing());
+        await Promise.allSettled([overtaken[first]]);
+        // A single hydrate of the newest save, and it fetches the sibling itself.
+        await heldFetches(3);
+        held[2]!(new Response(SIBLING_SAVE));
+        for (const res of await Promise.all(queued)) expect(res.status).toBe(200);
+        expect(mockAddSibling).toHaveBeenCalledExactlyOnceWith('neighbor', SIBLING_SAVE);
+        expect((await read()).status).toBe(200);
+        expect(parsedSaves()).toEqual(['ZERO', 'ONE', save, 'THREE']);
+        held[1 - first]!(siblingMissing());
+        expect((await overtaken[1 - first]!).status).toBe(200);
+      });
+
+      it('counts the hydrates that refused commands overtake', async () => {
+        const reads: Array<Promise<Response>> = [];
+        for (let round = 0; round < 5; round++) {
+          reads.push(read());
+          await settle();
+          mockExec.mockReturnValueOnce(false);
+          const refused = await send('commands', { method: 'POST', body: 'set A1 value n 1' });
+          expect(refused.status).toBe(413);
+        }
+        expect(held).toHaveLength(2);
+        releaseAll();
+        for (const res of await Promise.all(reads)) expect(res.status).toBe(200);
+      });
+
+      it('leaves the sheet of a command that ran meanwhile in the cache', async () => {
+        const overtaken = await overtakeTwice();
+        const queued = read();
+        await settle();
+        mockFindRefs.mockReturnValueOnce([]);
+        const command = await send('commands', { method: 'POST', body: 'set A1 value n 1' });
+        expect(command.status).toBe(202);
+        releaseAll();
+        expect((await queued).status).toBe(200);
+        await Promise.all(overtaken);
+        mockExportCSV.mockClear();
+        expect((await send('csv')).status).toBe(200);
+        expect(mockExportCSV.mock.contexts[0]).toBe(mockExec.mock.contexts.at(-1));
+      });
+
+      it('refuses a queued read of a room that became private, and caches nothing for it', async () => {
+        const overtaken = await overtakeTwice();
+        expect((await send('all', { method: 'DELETE' })).status).toBe(201);
+        const outsider = read();
+        await settle();
+        const init = await send('init-private', {
+          method: 'POST',
+          headers: OWNER,
+          body: JSON.stringify({ snapshot: 'SECRET', acl: PRIVATE_ACL }),
+        });
+        expect(init.status).toBe(201);
+        // The scheduler carries no uid either; it must not vouch for anyone else.
+        const trigger = send('fire-trigger?cell=A1', { method: 'POST' });
+        await settle();
+        releaseAll();
+        const refused = await outsider;
+        expect(refused.status).toBe(403);
+        expect(await refused.text()).toBe('Forbidden');
+        expect((await trigger).status).toBe(200);
+        for (const res of await Promise.all(overtaken)) expect(res.status).toBe(200);
+        holdFetches = 1;
+        slowRecord.map.set('meta:linked-public-sources',['neighbor']);
+        const owner = send('cells', { headers: OWNER });
+        await heldFetches(3);
+        held[2]!(new Response(SIBLING_SAVE));
+        expect((await owner).status).toBe(200);
+      });
+
+      it('fetches the siblings as a reader that is still admitted', async () => {
+        markPrivate(slowRecord);
+        slowRecord.map.set('meta:linked-public-sources',['neighbor']);
+        const overtaken = await overtakeTwice(OWNER);
+        const removed = send('cells', { headers: { 'X-EC-Uid': 'uid-reader' } });
+        await settle();
+        const owner = send('cells', { headers: OWNER });
+        await settle();
+        slowRecord.map.set(STORAGE_KEYS.metaAcl, { ...PRIVATE_ACL, readers: [] });
+        await put('THREE', OWNER);
+        held[0]!(siblingMissing());
+        await heldFetches(3);
+        held[2]!(new Response(SIBLING_SAVE));
+        expect((await removed).status).toBe(403);
+        expect((await owner).status).toBe(200);
+        expect(mockAddSibling).toHaveBeenCalledExactlyOnceWith('neighbor', SIBLING_SAVE);
+        releaseAll();
+        await Promise.all(overtaken);
+      });
+
+      it('keeps the turn of the queued reads while the parent is asked again', async () => {
+        const allow = async () => Response.json({ isPrivate: false, canRead: true, canWrite: true });
+        parentAccess = allow;
+        slowRecord.map.set(STORAGE_KEYS.metaParent, 'book');
+        const overtaken = await overtakeTwice();
+        const queued = [read(), read()];
+        await settle();
+        const verdicts: Array<(res: Promise<Response>) => void> = [];
+        parentAccess = () => new Promise((resolve) => verdicts.push(resolve));
+        held[0]!(new Response(SIBLING_SAVE));
+        expect((await overtaken[0]!).status).toBe(200);
+        await settle();
+        expect(verdicts).toHaveLength(1);
+        // One slot is free now, yet later reads join the queue, across writes as well.
+        parentAccess = allow;
+        queued.push(read());
+        await settle();
+        await put('THREE');
+        queued.push(read());
+        await settle();
+        expect(held).toHaveLength(2);
+        verdicts[0]!(allow());
+        await heldFetches(3);
+        await put('FOUR');
+        held[2]!(new Response(SIBLING_SAVE));
+        for (const res of await Promise.all(queued)) expect(res.status).toBe(200);
+        expect(parsedSaves()).toEqual(['ZERO', 'ONE', 'ZERO', 'THREE', 'THREE']);
+        releaseAll();
+        await overtaken[1];
+      });
+
+      it('starts over after the access check of a queued read failed', async () => {
+        const overtaken = await overtakeTwice();
+        const queued = read();
+        await settle();
+        await put('THREE');
+        const get = slowState.storage.get;
+        Object.assign(slowState.storage, {
+          get: (key: string) => key === STORAGE_KEYS.snapshotMeta ? Promise.resolve(slowRecord.map.get(key)) : Promise.reject(new Error('storage failed')),
+        });
+        held[0]!(new Response(SIBLING_SAVE));
+        await expect(queued).rejects.toThrow('storage failed');
+        Object.assign(slowState.storage, { get });
+        releaseAll();
+        expect((await read()).status).toBe(200);
+        await Promise.all(overtaken);
+      });
     });
   });
 
@@ -2554,6 +3094,125 @@ describe('RoomDO (unit, direct construction)', () => {
       expect(probe.record.map.get(logKey(0))).toBe(formula);
       expect(probe.record.map.get(logKey(1))).toBe('set B1 value n 3');
       expect(probe.record.map.has(logKey(2))).toBe(false);
+    });
+
+    it('rebuilds a collected sheet with what its save leaves out', async () => {
+      const { room: probed, probe, post } = makeProbedRoom('left');
+      const pieces = () => [...probe.record.map.keys()].filter((k) => k.startsWith(UNSAVED_PREFIX));
+      const unsaved = 'u'.repeat(SNAPSHOT_CHUNK_BYTES + 1);
+      mockExportUnsaved.mockReturnValueOnce(unsaved);
+      expect((await post('merge B2:C3')).status).toBe(202);
+      expect(pieces()).toHaveLength(2);
+      collectSheets();
+      mockCreate.mockClear();
+      mockExportUnsaved.mockReturnValueOnce('short');
+      expect((await post('set A1 value n 1')).status).toBe(202);
+      // Two builds: the round that finds the reference, then the round that follows it.
+      expect(mockCreate.mock.calls).toEqual([
+        [{ snapshot: 'SNAP', unsaved }],
+        [{ snapshot: 'SNAP', unsaved }],
+      ]);
+      expect(pieces().map((k) => probe.record.map.get(k))).toEqual(['short']);
+
+      collectSheets();
+      expect((await probed.fetch(new Request('https://do/_do/cells'))).status).toBe(200);
+      expect(mockCreate).toHaveBeenLastCalledWith({ snapshot: 'SNAP', unsaved: 'short' });
+
+      // Over the limit, so nothing is stored and only the save remains.
+      expect((await post('set A2 value n 1')).status).toBe(202);
+      expect(pieces()).toEqual([]);
+      collectSheets();
+      expect((await probed.fetch(new Request('https://do/_do/cells'))).status).toBe(200);
+      expect(mockCreate).toHaveBeenLastCalledWith({ snapshot: 'SNAP' });
+    });
+
+    it('starts from the save alone where it dropped the sheet itself', async () => {
+      const { room: probed, state, post } = makeProbedRoom('left');
+      mockFindRefs.mockImplementation(() => []);
+      mockExportUnsaved.mockReturnValueOnce('unsaved');
+      expect((await post('set sheet lastrow 9')).status).toBe(202);
+      const woken = new RoomDO(state, makeEnv());
+      expect((await woken.fetch(new Request('https://do/_do/cells'))).status).toBe(200);
+      expect(mockCreate).toHaveBeenLastCalledWith({ snapshot: 'SNAP' });
+      mockExec.mockReturnValueOnce(false);
+      expect((await post('refused')).status).toBe(413);
+      mockCreate.mockClear();
+      expect((await probed.fetch(new Request('https://do/_do/cells'))).status).toBe(200);
+      expect(mockCreate).toHaveBeenCalledExactlyOnceWith({ snapshot: 'SNAP' });
+    });
+
+    it('builds, runs and saves the sheet inside the storage transaction', async () => {
+      const { state, post } = makeProbedRoom('left');
+      const events: string[] = [];
+      const transaction = state.storage.transaction.bind(state.storage);
+      state.storage.transaction = async (closure) => {
+        events.push('begin');
+        return transaction(closure).finally(() => events.push('end'));
+      };
+      mockFindRefs.mockImplementation(() => []);
+      mockCreate.mockImplementationOnce(() => events.push('build'));
+      mockExec.mockImplementationOnce(() => void events.push('run'));
+      mockSave.mockImplementationOnce(() => {
+        events.push('save');
+        return 'SNAP';
+      });
+      expect((await post('set A1 value n 1')).status).toBe(202);
+      expect(events).toEqual(['begin', 'build', 'run', 'save', 'end']);
+    });
+
+    it.each([
+      ['right', 1],
+      ['left', 0],
+    ])('waits for a turn, unlocked, only to fetch a sibling (%s)', async (ref, fetches) => {
+      mockFindRefs.mockImplementation(() => [ref]);
+      const { room: probed, probe, post } = makeProbedRoom('left');
+      const taken = Array.from({ length: MAX_SIBLING_TURNS }, () => new SiblingTurn());
+      for (const turn of taken) turn.take();
+      let answered = 0;
+      const requests = [
+        probed.fetch(new Request('https://do/_do/cells?name=left')),
+        post('set A1 value n 1'),
+      ].map((request) => request.finally(() => answered++));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(answered).toBe(fetches ? 0 : 2);
+      expect(probe.held).toBe(0);
+      expect(probe.heldAtFetch).toEqual([]);
+      // A single turn coming free is enough for the two requests, in sequence.
+      taken[0]!.release();
+      expect((await Promise.all(requests)).map((res) => res.status)).toEqual([200, 202]);
+      expect(probe.heldAtFetch).toHaveLength(2 * fetches);
+      for (const turn of taken) turn.release();
+    });
+
+    it('looks the references up again after waiting for a turn', async () => {
+      const { probe, post } = makeProbedRoom('left');
+      expect((await post('set A1 formula "right"!A1')).status).toBe(202);
+      const taken = Array.from({ length: MAX_SIBLING_TURNS }, () => new SiblingTurn());
+      for (const turn of taken) turn.take();
+      mockExec.mockClear();
+      const command = post('set A2 value n 1');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(mockExec).not.toHaveBeenCalled();
+      collectSheets();
+      for (const turn of taken) turn.release();
+      expect((await command).status).toBe(202);
+      expect(mockExec).toHaveBeenCalledTimes(2);
+      expect(probe.heldAtFetch).toEqual([0, 0]);
+    });
+
+    it('gives its turn back under the lock when the command fails', async () => {
+      const { state, post } = makeProbedRoom('left');
+      const others = Array.from({ length: MAX_SIBLING_TURNS }, () => new SiblingTurn());
+      const lock = state.blockConcurrencyWhile.bind(state);
+      let free: boolean[] = [];
+      state.blockConcurrencyWhile = (section) =>
+        lock(() => section().finally(() => (free = others.map((turn) => turn.take()))));
+      mockSave.mockImplementationOnce(() => {
+        throw new Error('save failed');
+      });
+      await expect(post('set A1 value n 1')).rejects.toThrow('save failed');
+      expect(free).not.toContain(false);
+      for (const turn of others) turn.release();
     });
 
     it('runs a command on a sheet without cross-sheet formulas once, as before', async () => {
@@ -2673,6 +3332,20 @@ describe('RoomDO (unit, direct construction)', () => {
   ])('method gate: %s + %s → 501', async (path, method) => {
     const res = await room.fetch(new Request(`https://do${path}`, { method }));
     expect(res.status).toBe(501);
+  });
+
+  it('expires an uncommitted append without reusing the child index', async () => {
+    const target = new RoomDO(makeState('book', record), { ...makeEnv(), ETHERCALC_EXPIRE: '60' });
+    const reserve = (requestId: string) => target.fetch(appendTocRequest('book', {
+      phase: 'reserve', requestId, sheets: [{ title: 'One' }],
+    }));
+    expect(await (await reserve('first')).json()).toMatchObject({ sheets: [{ subroom: 'book.1' }] });
+    expect(record.alarm).toEqual(expect.any(Number));
+    record.map.set(STORAGE_KEYS.metaUpdatedAt, Date.now() - 120_000);
+    record.alarm = null;
+    await target.alarm();
+    expect([...record.map.keys()]).toEqual([STORAGE_KEYS.metaNextChildIndex]);
+    expect(await (await reserve('second')).json()).toMatchObject({ sheets: [{ subroom: 'book.2' }] });
   });
 
   it('POST /_do/import-append-toc reserves private-parent children without appending TOC', async () => {
@@ -2799,6 +3472,28 @@ describe('RoomDO (unit, direct construction)', () => {
       mockExportCSV.mockReset();
       mockExportCSV.mockImplementation(() => 'a,b\n1,2\n');
     }
+  });
+
+  it('POST /_do/import-append-toc returns 413 when the TOC outgrows the export limits', async () => {
+    const { ExportSizeError } = await import('@ethercalc/socialcalc-headless');
+    const tooLarge = (): never => {
+      throw new ExportSizeError();
+    };
+    const reserveBody = { phase: 'reserve', requestId: 'big-toc-op', sheets: [{ title: 'X' }] };
+    mockExportCSV.mockImplementationOnce(tooLarge);
+    const refused = await room.fetch(appendTocRequest('big-toc', reserveBody));
+    expect(refused.status).toBe(413);
+    expect(await refused.text()).toBe('workbook TOC exceeds resource limits');
+
+    expect((await room.fetch(appendTocRequest('big-toc', reserveBody))).status).toBe(201);
+    mockExec.mockClear();
+    mockExportCSV.mockImplementationOnce(tooLarge);
+    const commit = await room.fetch(
+      appendTocRequest('big-toc', { phase: 'commit', requestId: 'big-toc-op' }),
+    );
+    expect(commit.status).toBe(413);
+    expect(await commit.text()).toBe('command exceeds sheet limits');
+    expect(mockExec).not.toHaveBeenCalled();
   });
 
   it('POST /_do/import-append-toc rejects when existing TOC plus import exceeds sheet cap', async () => {
@@ -3006,6 +3701,8 @@ describe('RoomDO (unit, direct construction)', () => {
   });
 
   it('POST /_do/import-append-toc trims aged DO audit keys once seq reaches the keep window', async () => {
+    record.map.set(auditKey(0), 'oldest-audit');
+    record.map.set(auditKey(1), 'kept-audit');
     record.map.set(auditKey(AUDIT_HISTORY_KEEP - 1), 'aged-audit');
     record.map.set(logKey(AUDIT_HISTORY_KEEP - 1), 'aged-log');
     mockExportCSV.mockReturnValue('#url,#title\n');
@@ -3014,6 +3711,8 @@ describe('RoomDO (unit, direct construction)', () => {
       const { commit } = await appendTocTwoPhase(room, 'trim-audit', ['X']);
       expect(commit?.status).toBe(201);
       expect(record.map.has(auditKey(AUDIT_HISTORY_KEEP))).toBe(true);
+      expect(record.map.has(auditKey(0))).toBe(false);
+      expect(record.map.get(auditKey(1))).toBe('kept-audit');
     } finally {
       mockSave.mockReset();
       mockSave.mockImplementation(() => 'SNAP');
@@ -3055,6 +3754,7 @@ describe('RoomDO (unit, direct construction)', () => {
     const roomName = 'empty-toc-parent';
     const emptyRoom = new RoomDO(makeState(roomName, record), makeEnv());
     mockExportCSV.mockReturnValue('');
+    mockExportCells.mockReturnValueOnce({ A1: { datatype: null, datavalue: '' } });
     mockExec.mockClear();
     const reserve = await emptyRoom.fetch(
       appendTocRequest(roomName, {
@@ -3077,6 +3777,17 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(mockExec.mock.calls[0]?.[0]).toBe(
       'loadclipboard [["#url","#title"],["/empty-toc-parent.1","First"]]\n' + 'paste A1 all',
     );
+  });
+
+  it('appends below cells that only display as blank', async () => {
+    mockExportCSV.mockReturnValueOnce(',\n,\n').mockReturnValueOnce(',\n,\n');
+    mockExportCells.mockReturnValueOnce({
+      A1: { datatype: null, datavalue: '' },
+      B2: { datatype: 'f', datavalue: '' },
+    });
+    const { commit } = await appendTocTwoPhase(room, 'blank', ['First']);
+    expect(await commit?.json()).toMatchObject({ sheets: [{ row: 3 }] });
+    expect(mockExec.mock.calls[0]?.[0]).toBe('loadclipboard [["/blank.1","First"]]\npaste A3 all');
   });
 
   it("returns row 3 for legacy TOC with blank row 1 and header at row 2", async () => {
@@ -3431,66 +4142,127 @@ describe('RoomDO — effective parent access and trusted reads', () => {
     }
   });
 
-  it('asks the parent once per distinct uid when relaying a frame to peers', async () => {
-    const record: FakeStorageRecord = {
-      map: new Map([[STORAGE_KEYS.metaParent, 'parent']]),
-    };
-    const sessionExp = Date.now() + 60_000;
-    const peerLogs: FakeWsLog[] = [];
-    const peer = (uid?: string): WebSocket => {
-      const log: FakeWsLog = { sent: [] };
-      peerLogs.push(log);
-      return makeFakeWs(log, {
-        user: 'peer',
+  /** A workbook sheet holding one socket per `uids` entry (`null` = anonymous). */
+  function makeChildWithPeers(
+    uids: ReadonlyArray<string | null>,
+    verdict: (uid: string | null) => unknown,
+  ) {
+    const socket = (log: FakeWsLog, uid: string | null): WebSocket =>
+      makeFakeWs(log, {
+        user: 'u',
         room: 'child',
-        auth: '',
-        ...(uid === undefined ? {} : { uid, sessionExp }),
+        auth: 'child',
+        ...(uid === null ? {} : { uid, sessionExp: FUTURE_SESSION_EXP }),
       });
-    };
-    const peers = [
-      peer(),
-      peer(),
-      peer('uid-reader'),
-      peer('uid-reader'),
-      peer('uid-revoked'),
-      peer('uid-revoked'),
-    ];
-    const { state } = makeWsAwareState('fan-out-child', record, peers);
+    const logs = uids.map((): FakeWsLog => ({ sent: [] }));
+    const { state } = makeWsAwareState(
+      'fan-out-child',
+      { map: new Map([[STORAGE_KEYS.metaParent, 'parent']]) },
+      uids.map((uid, index) => socket(logs[index]!, uid)),
+    );
     const requests: Request[] = [];
     const room = new RoomDO(
       state,
       makeEnvWithParentAccess(
-        (request) =>
-          Response.json(
-            request.headers.get('X-EC-Uid') === 'uid-revoked'
-              ? { isPrivate: true, canRead: false, canWrite: false }
-              : { isPrivate: false, canRead: true, canWrite: true },
-          ),
+        async (request) => Response.json(await verdict(request.headers.get('X-EC-Uid'))),
         requests,
       ),
     );
-    const senderLog: FakeWsLog = { sent: [] };
-    await room.webSocketMessage(
-      makeFakeWs(senderLog, { user: 'sender', room: 'child', auth: '' }),
-      JSON.stringify({ type: 'ask.ecell', room: 'child', user: 'sender' }),
-    );
+    const sender = socket({ sent: [] }, 'uid-sender');
+    return {
+      relay: (ecell = 'A1') =>
+        room.webSocketMessage(
+          sender,
+          JSON.stringify({ type: 'ecell', room: 'child', user: 'u', ecell }),
+        ),
+      lookups: () =>
+        requests
+          .map((request) => request.headers.get('X-EC-Uid'))
+          .filter((uid) => uid !== 'uid-sender'),
+      logs,
+    };
+  }
+  const privateVerdict = (uid: string | null) => {
+    const member = uid === 'uid-sender' || uid === 'uid-reader';
+    return { isPrivate: true, canRead: member, canWrite: member };
+  };
 
-    expect(requests.map((request) => request.headers.get('X-EC-Uid'))).toEqual([
-      null,
-      null,
-      null,
-      'uid-reader',
-      'uid-revoked',
-    ]);
-    expect(peerLogs.map((log) => log.sent.length)).toEqual([1, 1, 1, 1, 0, 0]);
-    expect(peerLogs.map((log) => log.closed === true)).toEqual([
-      false,
-      false,
+  it('asks a private parent once per distinct uid when relaying a frame to peers', async () => {
+    const child = makeChildWithPeers(
+      ['uid-reader', 'uid-reader', null, null, 'uid-revoked', 'uid-revoked'],
+      privateVerdict,
+    );
+    await child.relay();
+
+    expect(child.lookups()).toEqual(['uid-reader', null, 'uid-revoked']);
+    expect(child.logs.map((log) => log.sent.length)).toEqual([1, 1, 0, 0, 0, 0]);
+    expect(child.logs.map((log) => log.closed === true)).toEqual([
       false,
       false,
       true,
       true,
+      true,
+      true,
     ]);
+  });
+
+  it('asks a public parent once per relayed frame whatever uids the peers carry', async () => {
+    const child = makeChildWithPeers(['uid-1', null, 'uid-2', 'uid-3'], () => ({
+      isPrivate: false,
+      canRead: true,
+      canWrite: true,
+    }));
+    await child.relay();
+    await child.relay();
+
+    expect(child.lookups()).toEqual(['uid-1', 'uid-1']);
+    expect(child.logs.map((log) => log.sent.length)).toEqual([2, 2, 2, 2]);
+    expect(child.logs.some((log) => log.closed)).toBe(false);
+  });
+
+  it('does not share an unreadable verdict that is not marked private', async () => {
+    const child = makeChildWithPeers(['uid-1', 'uid-2'], (uid) => ({
+      isPrivate: false,
+      canRead: uid === 'uid-sender',
+      canWrite: uid === 'uid-sender',
+    }));
+    await child.relay();
+
+    expect(child.lookups()).toEqual(['uid-1', 'uid-2']);
+    expect(child.logs.map((log) => log.sent.length)).toEqual([0, 0]);
+    expect(child.logs.every((log) => log.closed)).toBe(true);
+  });
+
+  it('pools frames relayed during a peer re-check into one later re-check', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const child = makeChildWithPeers(['uid-reader', 'uid-stranger', null], async (uid) => {
+      if (uid !== 'uid-sender') await held;
+      return privateVerdict(uid);
+    });
+    const first = child.relay('A1');
+    await vi.waitFor(() => expect(child.lookups()).toEqual(['uid-reader']));
+    const queued = [child.relay('A2'), child.relay('A3'), child.relay('A4')];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(child.lookups()).toEqual(['uid-reader']);
+    release();
+    await Promise.all([first, ...queued]);
+
+    // Together the queued frames cost one more lookup, for the reader; the
+    // sockets closed by the first re-check are not looked up a second time.
+    expect(child.lookups()).toEqual(['uid-reader', 'uid-stranger', null, 'uid-reader']);
+    expect(
+      child.logs[0]!.sent.map((frame) => (JSON.parse(frame) as { ecell: string }).ecell),
+    ).toEqual(['A1', 'A2', 'A3', 'A4']);
+    expect(child.logs.map((log) => log.closeReason)).toEqual([
+      undefined,
+      'Session invalid',
+      'Session invalid',
+    ]);
+    expect(child.logs[1]!.sent).toEqual([]);
+    expect(child.logs[2]!.sent).toEqual([]);
   });
 
   it('does not synthesize a uid for an anonymous parent lookup', async () => {
@@ -4460,7 +5232,10 @@ describe('RoomDO — child snapshot initialization', () => {
     expect(await response.text()).toBe(message);
   });
 
-  it('rejects a child snapshot that exceeds sheet limits', async () => {
+  it.each([
+    'socialcalc:version:1.5\nsheet:c:702:r:1048576:tvf:1\n',
+    'cell:A1:vtf:n:15:1+2+3+4+5\nsheet:c:1:r:1\n',
+  ])('rejects a child snapshot that exceeds sheet limits', async (snapshot) => {
     const room = new RoomDO(
       makeState('oversized-child', { map: new Map() }),
       makeEnvWithParentAccess(allowParent),
@@ -4468,7 +5243,7 @@ describe('RoomDO — child snapshot initialization', () => {
     const response = await room.fetch(
       childSnapshotRequest('parent.1', {
         parent: 'parent',
-        snapshot: 'socialcalc:version:1.5\nsheet:c:702:r:1048576:tvf:1\n',
+        snapshot,
         mode: 'create',
       }),
     );
@@ -5096,6 +5871,24 @@ describe('RoomDO — parent metadata management', () => {
     expect(response.status).toBe(status);
   });
 
+  it('refuses a backfill whose TOC outgrows the export limits', async () => {
+    const { ExportSizeError } = await import('@ethercalc/socialcalc-headless');
+    const record: FakeStorageRecord = { map: new Map() };
+    markPrivate(record);
+    const room = new RoomDO(makeState('backfill-big-toc', record), migrateEnv());
+    mockExportCSV.mockImplementationOnce(() => {
+      throw new ExportSizeError();
+    });
+    const response = await room.fetch(
+      operatorRequest('/_do/backfill-children', 'parent', {
+        children: ['parent.1'],
+        approved: true,
+      }),
+    );
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe('workbook TOC exceeds resource limits');
+  });
+
   it('classifies backfill children from the live TOC in dry-run and apply modes', async () => {
     const record: FakeStorageRecord = { map: new Map() };
     markPrivate(record);
@@ -5104,12 +5897,16 @@ describe('RoomDO — parent metadata management', () => {
       migrateEnv(),
     );
     mockExportCSV.mockReturnValue(
-      '#url,#title\n/parent.1,One\n/parent.3,Three\n/other.2,Other\n',
+      '#url,#title\n/parent.1,One\n/parent.3,Three\n/other.2,Other\n/parent.4,Formula\n',
     );
+    const columnA = ['#url', '/parent.1', '/parent.3', '/other.2', '/parent.4'].map(
+      (datavalue, index) => ({ datatype: index === 4 ? 'f' : 't', datavalue }),
+    );
+    for (const cell of [...columnA, ...columnA]) mockExportCell.mockReturnValueOnce(cell);
     try {
       const dryRun = await room.fetch(
         operatorRequest('/_do/backfill-children', 'parent', {
-          children: ['parent.1', 'parent.2', 'parent.03', 'other.2',  'parent.3'],
+          children: ['parent.1', 'parent.2', 'parent.03', 'other.2',  'parent.3', 'parent.4'],
           approved: true,
           dryRun: true,
         }),
@@ -5119,7 +5916,7 @@ describe('RoomDO — parent metadata management', () => {
         parent: 'parent',
         dryRun: true,
         children: ['parent.1', 'parent.3'],
-        skipped: ['parent.2', 'parent.03', 'other.2'],
+        skipped: ['parent.2', 'parent.03', 'other.2', 'parent.4'],
       });
 
       const apply = await room.fetch(
@@ -5529,7 +6326,8 @@ describe('RoomDO — managed-child reservation edges', () => {
     );
     expect(reserve.status).toBe(201);
     const uncancellable = vi.spyOn(AbortSignal, 'timeout');
-    vi.useFakeTimers();
+    // Time must pass here: the commit may find the turn spent and sleep.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const commit = await room.fetch(
         appendTocRequest(`deadline-${_label}`, {
@@ -5544,6 +6342,28 @@ describe('RoomDO — managed-child reservation edges', () => {
       vi.useRealTimers();
       uncancellable.mockRestore();
     }
+  });
+
+  it('verifies a large append over a few event-loop turns', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    const childrenPerTurn: number[] = [];
+    const room = new RoomDO(
+      makeState('reservation-paced', { map: new Map() }),
+      makeEnvWithParentAccess(() => {
+        const turn = timers.mock.calls.filter(([, delay]) => delay === 0).length;
+        childrenPerTurn[turn] = (childrenPerTurn[turn] ?? 0) + 1;
+        return Response.json({ created: false }, { status: 201 });
+      }),
+    );
+    try {
+      const titles = Array.from({ length: 3 * ROOM_VISITS_PER_TURN }, (_, index) => `S${index}`);
+      const { commit } = await appendTocTwoPhase(room, 'book', titles);
+      expect(commit?.status).toBe(201);
+    } finally {
+      timers.mockRestore();
+    }
+    expect(Math.max(...Object.values(childrenPerTurn))).toBe(ROOM_VISITS_PER_TURN);
+    expect(childrenPerTurn.length).toBeLessThanOrEqual(4);
   });
 
   it('returns reservation-not-found when the marker vanishes during commit', async () => {
@@ -7237,6 +8057,144 @@ describe('RoomDO — fold: ecell LRU cap', () => {
   });
 });
 
+describe('RoomDO — housekeeping queue', () => {
+  const post = (room: RoomDO, path: string, body?: string) =>
+    room.fetch(new Request(`https://do${path}`, { method: 'POST', body: body ?? null }));
+
+  /** A room of a single-process server, plus what it sent and any abort. */
+  function setup(
+    id: string,
+    record: FakeStorageRecord,
+    answer: () => Response | Promise<Response> = () => new Response(null, { status: 204 }),
+  ) {
+    const sent: string[] = [];
+    const ROOM = makeRoomNamespace(async (request, name) => {
+      sent.push(`${name} ${new URL(request.url).pathname} ${await request.text()}`.trim());
+      return answer();
+    });
+    const named = (name: string) => ({ roomName: name, toString: () => name });
+    Object.assign(ROOM, { idFromName: named, idFromString: named });
+    const env: Env = { ROOM, ETHERCALC_SINGLE_PROCESS: '1', ETHERCALC_EXPIRE: '60' };
+    const abort = vi.fn();
+    const sync = vi.fn(async () => {});
+    const state = makePitrState(id, record, { abort });
+    Object.assign(state.storage, { sync });
+    return { env, state, sent, abort, sync, room: new RoomDO(state, env) };
+  }
+
+  const stale = (): FakeStorageRecord => ({
+    map: new Map<string, unknown>([
+      [STORAGE_KEYS.snapshot, 'SAVE'],
+      [STORAGE_KEYS.metaUpdatedAt, 1],
+    ]),
+  });
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  beforeEach(() => resetLiveRooms());
+
+  it('asks the queue once instead of setting an alarm, and answers when it is queued', async () => {
+    const record: FakeStorageRecord = { map: new Map() };
+    const queued = Promise.withResolvers<Response>();
+    const t = setup('x', record, () => queued.promise);
+    let answered = false;
+    const write = post(t.room, '/_do/commands', 'c1').finally(() => (answered = true));
+    // Neither the lock nor a broadcast is held up by the queue.
+    await t.room.appendChat('hi');
+    await vi.waitFor(() => expect(record.map.has(logKey(0))).toBe(true));
+    await tick();
+    expect(answered).toBe(false);
+    queued.resolve(new Response(null, { status: 204 }));
+    expect((await write).status).toBe(202);
+    expect(t.sent).toEqual(['housekeeping queue /_do/housekeeping-queue x']);
+    expect(t.state.__waitUntilPromises).toHaveLength(1);
+    expect(record.alarm).toBeNull();
+  });
+
+  it('asks again on the next write when the queue could not be reached', async () => {
+    const t = setup('x', { map: new Map() }, () => Promise.reject(new Error('down')));
+    expect((await post(t.room, '/_do/commands', 'c1')).status).toBe(202);
+    expect((await post(t.room, '/_do/commands', 'c2')).status).toBe(202);
+    expect(t.sent).toHaveLength(2);
+  });
+
+  it('expires a room woken for its visit, uncounted, and unloads it', async () => {
+    const record = stale();
+    markPrivate(record);
+    lendRoom('x');
+    const t = setup('x', record);
+    expect((await t.room.fetch(new Request('https://do/_do/housekeep'))).status).toBe(501);
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(true);
+    await post(t.room, '/_do/housekeep');
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+    expect(t.sent).toEqual([]);
+    expect(t.sync).toHaveBeenCalledOnce();
+    expect(t.abort).not.toHaveBeenCalled();
+    await tick();
+    expect(t.abort).toHaveBeenCalledExactlyOnceWith('Housekeeping done');
+    expect(isRoomOnLoan('x')).toBe(false);
+    expect(liveRoomCount()).toBe(0);
+  });
+
+  it('has asked for its next visit before it unloads', async () => {
+    const record = stale();
+    record.map.set(STORAGE_KEYS.metaUpdatedAt, Date.now());
+    lendRoom('x');
+    const t = setup('x', record, async () => {
+      await tick();
+      expect(t.sync).not.toHaveBeenCalled();
+      return new Response(null, { status: 204 });
+    });
+    await post(t.room, '/_do/housekeep');
+    await tick();
+    expect(t.sent).toEqual(['housekeeping queue /_do/housekeeping-queue x']);
+    expect(t.abort).toHaveBeenCalledOnce();
+  });
+
+  it.each<[string, boolean, (t: ReturnType<typeof setup>) => unknown]>([
+    ['was awake before the visit', false, () => lendRoom('x', Infinity)],
+    ['was handed other work', true, (t) => admitRoom(t.env, 'x')],
+    ['holds a socket', true, (t) => Object.assign(t.state, { getWebSockets: () => [{}] })],
+    [
+      'stayed after an earlier visit',
+      true,
+      async (t) => {
+        admitRoom(t.env, 'x');
+        await post(t.room, '/_do/housekeep');
+        await tick();
+        lendRoom('x', Infinity);
+      },
+    ],
+  ])('expires but does not unload a room that %s', async (_label, lent, use) => {
+    const record = stale();
+    if (lent) lendRoom('x');
+    const t = setup('x', record);
+    await use(t);
+    expect((await post(t.room, '/_do/housekeep')).status).toBe(204);
+    await tick();
+    expect(record.map.size).toBe(0);
+    expect(t.abort).not.toHaveBeenCalled();
+    expect(isRoomOnLoan('x')).toBe(false);
+    expect(liveRoomCount()).toBe(1);
+  });
+
+  it("runs the queue, not a room's housekeeping, in the queue's object", async () => {
+    const record: FakeStorageRecord = { map: new Map() };
+    const t = setup('housekeeping queue', record);
+    const path = '/_do/housekeeping-queue';
+    expect((await t.room.fetch(new Request(`https://do${path}`))).status).toBe(501);
+    expect((await post(t.room, path, 'a')).status).toBe(204);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(record.alarm!);
+    try {
+      await t.room.alarm();
+    } finally {
+      clock.mockRestore();
+    }
+    expect(t.sent).toEqual(['a /_do/housekeep']);
+    expect(record.map.size).toBe(0);
+  });
+});
+
 describe('RoomDO — fold: housekeeping alarm', () => {
   it('arms the alarm on the first write and dedupes subsequent arms', async () => {
     const record: FakeStorageRecord = { map: new Map() };
@@ -7427,6 +8385,7 @@ describe('RoomDO — fold: housekeeping alarm', () => {
     };
     await new RoomDO(makeState('x', record), env).alarm();
     expect(record.map.size).toBe(0);
+    expect(record.alarm).toBeNull();
   });
 
   it('alarm() does not re-arm when idle: no sockets, no TTL, nothing trimmed', async () => {
@@ -7637,6 +8596,88 @@ describe('RoomDO — retained history is not read to find or drop keys', () => {
     expect(Math.max(...sizes)).toBe(1);
   });
 
+  it('a snapshot PUT over full history lists one row at a time and removes every old key', async () => {
+    const record = await roomWithFullHistory();
+    for (let i = 0; i < 200; i++) record.map.set(snapshotChunkKey(i), 'chunk');
+    // One log row beyond a gap, plus keys that look like sequence rows but
+    // are not: a non-digit suffix twice, and a prefix outside the four.
+    record.map.set(logKey(5000), 'set A1 text t 5000');
+    record.map.set('log:0000000000000x01', 'x');
+    record.map.set('log:x000000000000001', 'x');
+    record.map.set('meta:multi-reservation:0000000000000001', {});
+    record.map.set('meta:multi-reservation:0000000000000002', {});
+    for (let i = 0; i < 200; i++) record.map.set(ecellKey(`u${i}`), 'A1');
+    const state = makeState('x', record);
+    const sizes = trackListSizes(state);
+    const room = new RoomDO(state, makeEnv());
+    const res = await room.fetch(
+      new Request('https://do/_do/snapshot', { method: 'PUT', body: 'new' }),
+    );
+    expect(res.status).toBe(201);
+    expect(Array.from(record.map.keys()).sort()).toEqual([
+      STORAGE_KEYS.metaUpdatedAt,
+      STORAGE_KEYS.snapshot,
+    ]);
+    expect(record.map.get(STORAGE_KEYS.snapshot)).toBe('new');
+    // Single-row lists: 15 for audit, 10 for chat, 1 for the first cursor
+    // (the rest are stepped over), 15 for the contiguous log, 7 for the
+    // chunks, and 1 each for the five planted rows, the previous timestamp
+    // and the previous snapshot. Then the empty list that ends the walk and
+    // the final list, which holds nothing but the 200 cursors.
+    expect(sizes).toEqual([...Array<number>(55).fill(1), 0, 200]);
+  });
+
+  it('a snapshot PUT over a sparse tail shrinks the delete batch back after a miss', async () => {
+    const record: FakeStorageRecord = { map: new Map(), alarm: null };
+    for (let i = 0; i < 4; i++) record.map.set(auditKey(i * 1000), 'x');
+    for (let i = 0; i < 300; i++) record.map.set(logKey(i), 'x');
+    const state = makeState('x', record);
+    const remove = vi.spyOn(state.storage, 'delete');
+    const room = new RoomDO(state, makeEnv());
+    const res = await room.fetch(
+      new Request('https://do/_do/snapshot', { method: 'PUT', body: 'new' }),
+    );
+    expect(res.status).toBe(201);
+    expect(record.map.size).toBe(2);
+    expect(remove.mock.calls.map(([keys]) => keys.length)).toEqual([
+      1, 2, 1, 2, 1, 2, 4, 8, 16, 32, 64, 128, 128,
+    ]);
+  });
+
+  it('a snapshot PUT terminates when a cursor is listed under a name it is not stored under', async () => {
+    const record = await roomWithFullHistory();
+    // In workerd a key holding a lone surrogate is kept verbatim but comes
+    // back from list() with U+FFFD in its place: deleting that name removes
+    // nothing, and it sorts past the U+E000 neighbour planted below.
+    const unnamed = ecellKey('bob\ud800');
+    record.map.set(unnamed, 'A1');
+    record.map.set(ecellKey('bob\ue000'), 'B2');
+    const state = makeState('x', record);
+    const list = state.storage.list.bind(state.storage) as (
+      opts?: unknown,
+    ) => Promise<Map<string, unknown>>;
+    const sizes: number[] = [];
+    Object.assign(state.storage, {
+      async list(opts?: unknown) {
+        if (sizes.length > 100) throw new Error('list() makes no progress');
+        const rows = await list(opts);
+        sizes.push(rows.size);
+        return new Map(Array.from(rows, ([key, value]) => [key.replace('\ud800', '\ufffd'), value]));
+      },
+    });
+    const room = new RoomDO(state, makeEnv());
+    const res = await room.fetch(
+      new Request('https://do/_do/snapshot', { method: 'PUT', body: 'new' }),
+    );
+    expect(res.status).toBe(201);
+    expect(Array.from(record.map.keys()).sort()).toEqual([
+      unnamed,
+      STORAGE_KEYS.metaUpdatedAt,
+      STORAGE_KEYS.snapshot,
+    ]);
+    expect(Math.max(...sizes)).toBe(2);
+  });
+
   it('alarm() on full tails reads only the newest row of each', async () => {
     const record = await roomWithFullHistory();
     const state = makeState('x', record);
@@ -7682,6 +8723,42 @@ describe('RoomDO — fold: inline WS caps', () => {
     );
     expect(res.status).toBe(503);
     expect(await res.text()).toBe('Too many connections');
+  });
+
+  it('does not count view-only sockets against a handshake that can write', async () => {
+    const token = await computeAuth('test-key', 'r');
+    const sockets = (length: number, attachment: Record<string, unknown>): WebSocket[] =>
+      Array.from({ length }, () =>
+        makeFakeWs({ sent: [] }, { user: 'u', room: 'r', ...attachment }),
+      );
+    const upgrade = (peers: WebSocket[], path: string): Promise<Response> =>
+      new RoomDO(makeWsAwareState('x', { map: new Map() }, peers).state, {
+        ...makeEnv(),
+        ETHERCALC_KEY: 'test-key',
+      }).fetch(new Request(`https://do/_do/${path}`, { headers: { Upgrade: 'websocket' } }));
+    const editor = `ws?room=r&auth=${token}`;
+    const viewers = sockets(128, { auth: '0', viewOnly: true });
+    // A full room of viewers still turns away one more, native or legacy.
+    expect((await upgrade(viewers, 'ws?room=r&auth=0')).status).toBe(503);
+    expect((await upgrade(viewers, 'legacy-ws')).status).toBe(503);
+    // The token holder passes the cap and reaches the workerd-only upgrade
+    // (which throws outside workerd) while fewer than 128 editors are open.
+    const editors = sockets(127, { auth: token });
+    await expect(upgrade([...viewers, ...editors], editor)).rejects.toThrow();
+    expect(
+      (await upgrade([...viewers, ...editors, ...sockets(1, { auth: token })], editor)).status,
+    ).toBe(503);
+    // An attachment that cannot be read keeps its slot until the re-check
+    // at the cap closes the socket.
+    const unreadableLog: FakeWsLog = { sent: [] };
+    const unreadable = {
+      ...makeFakeWs(unreadableLog),
+      deserializeAttachment() {
+        throw new Error('attachment unavailable');
+      },
+    } as unknown as WebSocket;
+    await expect(upgrade([...editors, unreadable], editor)).rejects.toThrow();
+    expect(unreadableLog.closeReason).toBe('Session invalid');
   });
 
   it('does not count sockets that lost access to a private child against the cap', async () => {
@@ -7759,6 +8836,54 @@ describe('RoomDO — fold: inline WS caps', () => {
     expect(strangerLog.closeReason).toBe('Session invalid');
     expect(memberLogs.every((log) => log.closed === undefined)).toBe(true);
   });
+
+  it.each(['ws', 'legacy-ws'])(
+    'holds the cap across concurrent /_do/%s upgrades that free slots together',
+    async (path) => {
+      const peers = Array.from({ length: 128 }, (_unused, index) =>
+        makeFakeWs({ sent: [] }, {
+          user: 'owner', room: 'r', auth: 'r',
+          uid: 'uid-owner', sessionExp: FUTURE_SESSION_EXP - (index < 2 ? 1 : 0),
+        }),
+      );
+      const record: FakeStorageRecord = { map: new Map() };
+      markPrivate(record);
+      const { state } = makeWsAwareState('cap-concurrent', record, peers);
+      state.acceptWebSocket = (ws) => {
+        peers.push(ws);
+      };
+      const room = new RoomDO(
+        state,
+        withSessionAuth(
+          { ROOM: {} as DurableObjectNamespace },
+          new Set([sessionFor('uid-owner', FUTURE_SESSION_EXP - 1)]),
+        ),
+      );
+      vi.stubGlobal(
+        'WebSocketPair',
+        class {
+          readonly 0 = makeFakeWs({ sent: [] });
+          readonly 1 = makeFakeWs({ sent: [] });
+        },
+      );
+      try {
+        // Node throws on the 101 response itself, so count accepted sockets.
+        await Promise.allSettled(
+          Array.from({ length: 5 }, () =>
+            room.fetch(
+              new Request(`https://do/_do/${path}`, {
+                headers: { Upgrade: 'websocket', 'X-EC-Uid': 'uid-owner' },
+              }),
+            ),
+          ),
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      // The two signed-out sockets freed two slots: exactly two upgrades fit.
+      expect(peers).toHaveLength(130);
+    },
+  );
 
   it('still 426s a non-upgrade request before the connection-cap check', async () => {
     const record: FakeStorageRecord = { map: new Map() };
@@ -7927,6 +9052,7 @@ describe('RoomDO — fold: inline WS caps', () => {
       expect(logs[4]!.sent).toEqual([native]);
       expect(logs[0]!.serializedAttachment).toEqual({
         user: 'n1', room: 'r', auth: '', outWindowStartedAt: start, outWindowChars: native.length,
+        unconfirmedBytes: new TextEncoder().encode(native).byteLength,
       });
       expect(logs[1]!.serializedAttachment).toMatchObject({
         outWindowStartedAt: start,
@@ -7939,6 +9065,7 @@ describe('RoomDO — fold: inline WS caps', () => {
       });
       expect(logs[4]!.serializedAttachment).toEqual({
         user: '', room: '', auth: '', outWindowStartedAt: start, outWindowChars: native.length,
+        unconfirmedBytes: new TextEncoder().encode(native).byteLength,
       });
       expect(logs.some((log) => log.closed)).toBe(false);
     } finally {
@@ -7959,7 +9086,7 @@ describe('RoomDO — fold: inline WS caps', () => {
       const nearLog: FakeWsLog = { sent: [] };
       const lastLog: FakeWsLog = { sent: [] };
       const freshLog: FakeWsLog = { sent: [] };
-      const { state } = makeWsAwareState('x', record, [
+      const { state, peers } = makeWsAwareState('x', record, [
         sender,
         makeFakeWs(nearLog, { user: 'near', room: 'r', auth: '', outWindowStartedAt: start, outWindowChars: budget - frame.length - 1 }),
         makeFakeWs(lastLog, { user: 'last', room: 'r', auth: '', outWindowStartedAt: start, outWindowChars: budget - frame.length }),
@@ -7982,14 +9109,14 @@ describe('RoomDO — fold: inline WS caps', () => {
         new Request('https://do/_do/commands?name=r', { method: 'POST', body: 'set A1 value n 1' }),
       );
       expect(lastLog.sent).toEqual([frame]);
-      expect(lastLog.closed).toBe(true);
+      expect(lastLog.closed).toBeUndefined();
       expect(nearLog.sent).toHaveLength(2);
       expect(nearLog.closeReason).toBe('Broadcast budget exceeded');
       expect(freshLog.sent).toHaveLength(3);
       expect(freshLog.closed).toBeUndefined();
 
       // Direct large snapshot reply (#sendTo allowInitialBurst): first >2 MiB
-      // ask.log on a fresh window succeeds and charges half the window (1 MiB);
+      // ask.log on a fresh window accounts the entire bootstrap frame;
       // a second ask.log within 60 s closes 1008 before sending.
       record.map.set(STORAGE_KEYS.snapshot, bigSnap);
       const readerLog: FakeWsLog = { sent: [] };
@@ -8000,27 +9127,45 @@ describe('RoomDO — fold: inline WS caps', () => {
       expect(readerLog.closed).toBeUndefined();
       expect(readerLog.serializedAttachment).toMatchObject({
         outWindowStartedAt: start,
-        outWindowChars: budget / 2,
+        outWindowChars: 0,
+        initialSnapshotBytes: new TextEncoder().encode(readerLog.sent[0]).length,
       });
       await room.webSocketMessage(reader, askLog);
       expect(readerLog.sent).toHaveLength(1);
       expect(readerLog.closeCode).toBe(1008);
       expect(readerLog.closeReason).toBe('Broadcast budget exceeded');
 
-      // After the 60 s window elapses, both sockets start a fresh window.
-      delete lastLog.closed;
-      delete lastLog.closeCode;
-      delete lastLog.closeReason;
-      delete readerLog.closed;
-      delete readerLog.closeCode;
-      delete readerLog.closeReason;
+      const otherLog: FakeWsLog = { sent: [] };
+      const other = makeFakeWs(otherLog, { user: 'reader', room: 'r', auth: '' });
+      await room.webSocketMessage(other, askLog);
+      clock.mockReturnValue(start + 61_000);
+      await room.webSocketMessage(other, askLog);
+      expect(otherLog.sent).toHaveLength(1);
+      expect(otherLog.closeCode).toBe(1008);
+      clock.mockReturnValue(start);
+
+      // A socket whose window is full gets nothing until the 60 s are over.
+      // After that a socket still open begins a new window; the ones the
+      // room closed above remain closed.
+      const spent = { user: 'spent', room: 'r', auth: '', outWindowStartedAt: start, outWindowChars: budget };
+      const spentLog: FakeWsLog = { sent: [] };
+      peers.push(makeFakeWs(spentLog, spent));
+      await room.webSocketMessage(sender, ask);
+      expect(spentLog.sent).toEqual([]);
+      expect(spentLog.closeReason).toBe('Broadcast budget exceeded');
+      const peerLog: FakeWsLog = { sent: [] };
+      const askerLog: FakeWsLog = { sent: [] };
+      peers.push(makeFakeWs(peerLog, spent));
       clock.mockReturnValue(start + 60_000);
       await room.webSocketMessage(sender, ask);
-      expect(lastLog.sent).toHaveLength(2);
-      expect(lastLog.closed).toBeUndefined();
+      expect(peerLog.sent).toEqual([frame]);
+      expect(peerLog.closed).toBeUndefined();
+      expect(lastLog.sent).toEqual([frame]);
+      await room.webSocketMessage(makeFakeWs(askerLog, spent), askLog);
+      expect(askerLog.sent).toHaveLength(1);
+      expect(askerLog.closed).toBeUndefined();
       await room.webSocketMessage(reader, askLog);
-      expect(readerLog.sent).toHaveLength(2);
-      expect(readerLog.closed).toBeUndefined();
+      expect(readerLog.sent).toHaveLength(1);
     } finally {
       clock.mockRestore();
     }
@@ -8200,6 +9345,170 @@ describe('RoomDO — fold: inline WS caps', () => {
     );
     expect(log.closed).toBeUndefined();
     expect(record.map.get(chatKey(0))).toBe('hi');
+  });
+
+  it('keeps a closed socket closed after hibernation reports it open again', async () => {
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const record: FakeStorageRecord = { map: new Map() };
+      const log: FakeWsLog = { sent: [] };
+      const ws = Object.assign(
+        makeFakeWs(log, { user: 'mallory', room: 'r', auth: 'h', uid: 'uid-m', sessionExp: start + 30_000 }),
+        { readyState: 1 },
+      );
+      const close = vi.spyOn(ws, 'close');
+      const editor = makeFakeWs({ sent: [] }, { user: 'alice', room: 'r', auth: 'h' });
+      const { state } = makeWsAwareState('x', record, [ws, editor]);
+      const room = new RoomDO(state, makeEnv());
+      for (let index = 0; index < 301; index++) {
+        await room.webSocketMessage(ws, 'x');
+      }
+      expect(log.closeReason).toBe('Message rate exceeded');
+      expect(log.serializedAttachment).toMatchObject({ uid: 'uid-m', rateMessageCount: 301, closed: true });
+
+      // The object is rebuilt and the rate window has rolled over: the socket's
+      // frames are still not dispatched or answered, and it gets no broadcast.
+      clock.mockReturnValue(start + 20_000);
+      const woken = new RoomDO(state, makeEnv());
+      const ask = JSON.stringify({ type: 'ask.ecell', room: 'r', user: 'alice' });
+      await woken.webSocketMessage(ws, JSON.stringify({ type: 'chat', room: 'r', user: 'mallory', msg: 'hi' }));
+      await woken.webSocketMessage(ws, JSON.stringify({ type: 'ask.ecells', room: 'r' }));
+      await woken.webSocketMessage(editor, ask);
+      expect(record.map.has(chatKey(0))).toBe(false);
+      expect(log.serializedAttachment).toMatchObject({ rateMessageCount: 301 });
+      expect(log.sent).toEqual([]);
+
+      // Once its session has run out, the per-peer check of a fan-out would
+      // close it again; the socket must see only the one Close.
+      clock.mockReturnValue(start + 40_000);
+      await woken.webSocketMessage(editor, ask);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('marks a socket closed even when its attachment cannot grow', async () => {
+    const { state } = makeWsAwareState('x', { map: new Map() }, []);
+    const room = new RoomDO(state, makeEnv());
+    const log: FakeWsLog = { sent: [] };
+    const attachment = { user: 'u'.repeat(20), room: 'r'.repeat(20), auth: 'a'.repeat(20) };
+    const base = makeFakeWs(log, attachment);
+    const full = {
+      ...base,
+      serializeAttachment(value: unknown) {
+        if (JSON.stringify(value).length > JSON.stringify(attachment).length) {
+          throw new Error('attachment too large');
+        }
+        base.serializeAttachment(value);
+      },
+    } as unknown as WebSocket;
+
+    await room.webSocketMessage(full, 'x');
+
+    expect(log.closeCode).toBe(1011);
+    expect(log.serializedAttachment).toEqual({ user: '', room: '', auth: '', closed: true });
+  });
+
+  it('ignores frames on a closing socket that has no closed mark', async () => {
+    const { state } = makeWsAwareState('x', { map: new Map() }, []);
+    const room = new RoomDO(state, makeEnv());
+    const log: FakeWsLog = { sent: [] };
+    const ws = Object.assign(makeFakeWs(log, { user: 'u', room: 'r', auth: 'h' }), { readyState: 2 });
+
+    await room.webSocketMessage(ws, JSON.stringify({ type: 'ask.ecells', room: 'r' }));
+
+    expect(log).toEqual({ sent: [] });
+  });
+
+  it.each([
+    ['ask.log', false],
+    ['ask.recalc', false],
+    ['ask.log', true],
+    ['ask.recalc', true],
+  ] as const)('builds no %s reply past the close for frames a single verdict releases (legacy: %s)', async (type, legacy) => {
+    const record: FakeStorageRecord = {
+      map: new Map([
+        [STORAGE_KEYS.metaParent, 'book'],
+        [STORAGE_KEYS.snapshot, 'x'.repeat(2 * 1024 * 1024)],
+      ]),
+    };
+    const { state } = makeWsAwareState('x', record, []);
+    const reads = vi.spyOn(state.storage, 'get');
+    let release = (): void => {};
+    const verdict = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const room = new RoomDO(
+      state,
+      makeEnvWithParentAccess(async () => {
+        await verdict;
+        return Response.json({ isPrivate: false, canRead: true, canWrite: true });
+      }),
+    );
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { user: 'v', room: 'book.1', auth: '0', legacy });
+    const ask = { type, room: 'book.1', user: 'v' };
+    const frame = legacy ? `5:::${JSON.stringify({ name: 'data', args: [ask] })}` : JSON.stringify(ask);
+
+    const pending = Array.from({ length: 20 }, () => room.webSocketMessage(ws, frame));
+    release();
+    await Promise.all(pending);
+
+    expect(log.sent).toHaveLength(1);
+    expect(log.closeReason).toBe('Broadcast budget exceeded');
+    expect(reads.mock.calls.filter(([key]) => String(key) === STORAGE_KEYS.snapshot)).toHaveLength(2);
+  });
+
+  it('applies a pending edit but builds no pending reply after the room closed the socket', async () => {
+    const record: FakeStorageRecord = { map: new Map() };
+    const { state } = makeWsAwareState('x', record, []);
+    const lists = vi.spyOn(state.storage, 'list');
+    const room = new RoomDO(state, makeEnv());
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { user: 'alice', room: 'r', auth: 'h' });
+
+    const pending = ['ask.ecells', 'execute'].map((type) =>
+      room.webSocketMessage(
+        ws,
+        JSON.stringify({ type, room: 'r', user: 'alice', auth: 'h', cmdstr: 'set A1 value n 1' }),
+      ),
+    );
+    await room.webSocketMessage(ws, 'x'.repeat(MAX_WS_FRAME_CHARS + 1));
+    expect(log.closeCode).toBe(1009);
+    await Promise.all(pending);
+
+    expect(lists).not.toHaveBeenCalledWith({ prefix: STORAGE_KEYS.ecellPrefix });
+    expect(record.map.get(logKey(0))).toBe('set A1 value n 1');
+  });
+
+  it('still answers a pending request when the peer has closed its own side', async () => {
+    const { state } = makeWsAwareState('x', { map: new Map() }, []);
+    const room = new RoomDO(state, makeEnv());
+    const log: FakeWsLog = { sent: [] };
+    const ws = Object.assign(makeFakeWs(log, { user: 'alice', room: 'r', auth: 'h' }), { readyState: 1 });
+
+    const pending = room.webSocketMessage(ws, JSON.stringify({ type: 'ask.recalc', room: 'r' }));
+    Object.assign(ws, { readyState: 2 });
+    await pending;
+
+    expect(log.sent).toHaveLength(1);
+  });
+
+  it('answers the next request after one reply has failed', async () => {
+    const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.snapshotMeta, 'corrupt']]) };
+    const { state } = makeWsAwareState('x', record, []);
+    const room = new RoomDO(state, makeEnv());
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { user: 'alice', room: 'r', auth: 'h' });
+
+    const failed = room.webSocketMessage(ws, JSON.stringify({ type: 'ask.recalc', room: 'r' }));
+    const next = room.webSocketMessage(ws, JSON.stringify({ type: 'ask.ecells', room: 'r' }));
+
+    await expect(failed).rejects.toThrow('invalid snapshot chunk metadata');
+    await next;
+    expect(log.sent).toHaveLength(1);
   });
 
   it('charges view-only sockets to a room window of their own', async () => {
@@ -8441,22 +9750,60 @@ describe('RoomDO — fold: inline WS caps', () => {
     // of "Q3 budget" signs "Q3%20budget" and must not open the distinct
     // room whose literal name is "Q3%20budget" (DO key "Q3%2520budget").
     const q3Auth = await computeAuth('legacy-secret', 'Q3%20budget');
+    const q3Ws = makeFakeWs({ sent: [] }, { user: '', room: '', auth: '', legacy: true });
     await room.webSocketMessage(
-      ws,
+      q3Ws,
       `5:::${JSON.stringify({ name: 'data', args: [{ ...payload, room: 'Q3%20budget', auth: q3Auth }] })}`,
     );
     expect(fetches).toHaveLength(1);
     await room.webSocketMessage(
-      ws,
+      q3Ws,
       `5:::${JSON.stringify({ name: 'data', args: [{ ...payload, room: 'Q3 budget', auth: q3Auth }] })}`,
     );
     expect(fetches).toHaveLength(2);
     expect(fetches[1]!.url).toContain('name=Q3%20budget');
     await room.webSocketMessage(
-      ws,
+      q3Ws,
       `5:::${JSON.stringify({ name: 'data', args: [{ ...payload, room: 'bad\u0000name', auth: q3Auth }] })}`,
     );
     expect(fetches).toHaveLength(2);
+  });
+
+  it('binds a legacy session-host socket to the first room it names', async () => {
+    const names: string[] = [];
+    const env: Env = {
+      ROOM: {
+        idFromName: (name: string) => ({ toString: () => name }) as DurableObjectId,
+        get: (id: DurableObjectId) => {
+          names.push(id.toString());
+          return { fetch: async () => new Response('', { status: 202 }) };
+        },
+      } as unknown as DurableObjectNamespace,
+    };
+    const frame = (room: string) => `5:::${JSON.stringify({
+      name: 'data',
+      args: [{ type: 'execute', room, user: 'u', cmdstr: 'set A1 value n 1' }],
+    })}`;
+    const host = () => new RoomDO(makeState('sio:sid', { map: new Map() }), env);
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { user: '', room: '', auth: '', legacy: true });
+    // A burst interleaves: every frame is under way before the first binds.
+    const awake = host();
+    await Promise.all(['a', 'b', 'c', 'a'].map((room) => awake.webSocketMessage(ws, frame(room))));
+    expect(names).toEqual(['a', 'a']);
+    expect(log.serializedAttachment).toMatchObject({ legacy: true, rateMessageCount: 4 });
+    // A reconstructed host still finds the binding on the socket.
+    const woken = host();
+    await woken.webSocketMessage(ws, frame('b'));
+    await woken.webSocketMessage(ws, frame('a'));
+    expect(names).toEqual(['a', 'a', 'a']);
+    expect(log.closed).toBeUndefined();
+    // The binding is per socket: a second one reaches a second room.
+    await woken.webSocketMessage(
+      makeFakeWs({ sent: [] }, { user: '', room: '', auth: '', legacy: true }),
+      frame('b'),
+    );
+    expect(names).toEqual(['a', 'a', 'a', 'b']);
   });
 
   it('drops legacy writes when the grain role cannot modify', async () => {
@@ -8715,7 +10062,7 @@ describe('RoomDO — fold: inline WS caps', () => {
       serializeAttachment() {},
       deserializeAttachment() {
         senderReads += 1;
-        if (senderReads > 2) throw new Error('sender attachment unreadable');
+        if (senderReads > 3) throw new Error('sender attachment unreadable');
         return { user: 'alice', room: 'r', auth: 'h' };
       },
       close(code?: number, reason?: string) {
@@ -9260,7 +10607,7 @@ describe('RoomDO — fold: inline WS caps', () => {
         expect(upgraded).toHaveLength(1);
         expect(accepted.at(-1)?.sent).toEqual(['1::']);
         expect(accepted.at(-1)?.attachment).toEqual({
-          user: '', room: '', auth: '', legacy: true, ...expected,
+          user: '', room: '', auth: '', legacy: true, viewOnly: true, ...expected,
         });
       }
     } finally {
@@ -9491,11 +10838,352 @@ describe('RoomDO — WebSocket acceptance (Phase 7)', () => {
     expect(await res.text()).toBe('Expected Upgrade: websocket');
   });
 
-  it('webSocketClose is a no-op (legacy cursor preservation)', async () => {
+  it('webSocketClose only answers the close (legacy cursor preservation)', async () => {
     const { state } = makeWsAwareState('x', record);
     const room = new RoomDO(state, makeEnv());
-    // Must not throw.
-    await room.webSocketClose(makeFakeWs({ sent: [] }));
+    const log: FakeWsLog = { sent: [] };
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      await room.webSocketClose(makeFakeWs(log));
+      // No budget here, hence no timer that would keep the object awake.
+      expect(timer).not.toHaveBeenCalled();
+    } finally {
+      timer.mockRestore();
+    }
+    expect(log.closeCode).toBe(1000);
+    expect(record.map.size).toBe(0);
+  });
+
+  describe('sockets in the live-room budget', () => {
+    // A budget of seven descriptors: room `x` with four sockets, or two
+    // rooms with one.
+    const env = { ...makeEnv(), ETHERCALC_LIVE_ROOM_LIMIT: '2' };
+    const socketFits = () => admitSocket(env, 'x');
+    const ping = (room: RoomDO) => room.fetch(new Request('https://do/_do/ping'));
+    const upgrade = (room: RoomDO, path: string) =>
+      room.fetch(new Request(`https://do${path}`, { headers: { Upgrade: 'websocket' } }));
+    const sockets = (count: number) => Array.from({ length: count }, () => makeFakeWs({ sent: [] }));
+    let server: WebSocket;
+    let unreferenced: Set<object>;
+    let released: Set<WebSocket>;
+    let gc: () => void;
+
+    function makeState(peers: WebSocket[]): DurableObjectState {
+      const { state } = makeWsAwareState('x', record, peers);
+      state.waitUntil = vi.fn();
+      state.acceptWebSocket = (ws) => void peers.push(ws);
+      state.getTags = (ws) => {
+        if (released.has(ws)) throw new Error('released');
+        return [];
+      };
+      return state;
+    }
+
+    beforeEach(() => {
+      resetLiveRooms();
+      vi.useFakeTimers();
+      server = makeFakeWs({ sent: [] });
+      unreferenced = new Set();
+      released = new Set();
+      let collected = new Set<object>();
+      gc = vi.fn(() => {
+        collected = new Set(unreferenced);
+      });
+      vi.stubGlobal('gc', gc);
+      vi.stubGlobal('WeakRef', class {
+        constructor(readonly target: object) {}
+        deref() {
+          return collected.has(this.target) ? undefined : this.target;
+        }
+      });
+      vi.stubGlobal('WebSocketPair', class {
+        readonly 0 = {} as WebSocket;
+        readonly 1 = server;
+      });
+      // Node does not construct a Response with status 101.
+      vi.stubGlobal('Response', class extends Response {
+        constructor(body: BodyInit | null, init?: ResponseInit) {
+          super(body, init?.status === 101 ? { status: 200 } : init);
+        }
+      });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+      resetLiveRooms();
+    });
+
+    it.each(['/_do/ws?room=r', '/_do/legacy-ws'])(
+      'gives the last place to one of the upgrades racing on %s',
+      async (path) => {
+        const peers = sockets(3);
+        const room = new RoomDO(makeState(peers), env);
+        const responses = await Promise.all([upgrade(room, path), upgrade(room, path)]);
+        expect(responses.map((res) => res.status)).toEqual([200, 503]);
+        expect(peers).toHaveLength(4);
+      },
+    );
+
+    it('lets a socket join a room that is awake while the table is full', async () => {
+      const room = new RoomDO(makeState([]), env);
+      expect(admitRoom(env, 'other')).toBe(true);
+      expect(admitRoom(env, 'third')).toBe(false);
+      expect((await upgrade(room, '/_do/ws?room=r')).status).toBe(200);
+    });
+
+    it.each(['/_do/ws?room=r', '/_do/legacy-ws'])(
+      'counts on %s whether or not the upgrade succeeds',
+      async (path) => {
+        const peers = sockets(3);
+        const state = makeState(peers);
+        const room = new RoomDO(state, env);
+        const { serializeAttachment } = server;
+        server.serializeAttachment = () => {
+          throw new Error('attachment too large');
+        };
+        await expect(upgrade(room, path)).rejects.toThrow('attachment too large');
+        expect(peers).toHaveLength(3);
+        server.serializeAttachment = serializeAttachment;
+        state.acceptWebSocket = (ws) => {
+          peers.push(ws);
+          throw new Error('after accepting');
+        };
+        await expect(upgrade(room, path)).rejects.toThrow('after accepting');
+        expect(socketFits()).toBe(false);
+      },
+    );
+
+    it('takes the count on waking as final until something other than a ping runs', async () => {
+      const state = makeState(sockets(1));
+      const due = () => roomsToRecount(Date.now() + LIVE_ROOM_MS);
+      const room = new RoomDO(state, env);
+      await ping(room);
+      expect(due()).toEqual([]);
+      await room.fetch(new Request('https://do/_do/exists'));
+      expect(due()).toEqual(['x']);
+      await new RoomDO(state, env).alarm();
+      expect(due()).toEqual(['x']);
+      await new RoomDO(state, env).webSocketError(server);
+      expect(due()).toEqual(['x']);
+    });
+
+    it('frees the place of a released socket without a collection or a ping', async () => {
+      const peers = sockets(4);
+      const room = new RoomDO(makeState(peers), env);
+      for (const ws of peers.splice(0)) {
+        await room.webSocketClose(ws);
+        released.add(ws);
+      }
+      expect(socketFits()).toBe(false);
+      vi.advanceTimersByTime(249);
+      expect(admitRoom(env, 'other')).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(admitRoom(env, 'other')).toBe(true);
+      expect(gc).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(roomsToRecount(Date.now() + LIVE_ROOM_MS)).toEqual([]);
+    });
+
+    it('charges an ended socket until it is collected, released or the room has slept', async () => {
+      const peers = sockets(4);
+      const [unread, errored, reset] = peers as [WebSocket, WebSocket, WebSocket];
+      const state = makeState(peers);
+      const room = new RoomDO(state, env);
+      reset.close = () => {
+        throw new Error('gone');
+      };
+      await ping(room);
+      // The hooks run while the sockets are still listed; each counts once.
+      await room.webSocketClose(unread);
+      await room.webSocketError(errored);
+      await room.webSocketClose(reset);
+      unreferenced.add(reset);
+      peers.splice(0, 3);
+      // The ping forced a collection; the next has to wait out the interval.
+      vi.advanceTimersByTime(999);
+      expect(socketFits()).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(socketFits()).toBe(true);
+      expect(gc).toHaveBeenCalledTimes(2);
+      // Two sockets survived the collection; the pings see to them from here.
+      vi.advanceTimersByTime(250);
+      expect(vi.getTimerCount()).toBe(0);
+      await upgrade(room, '/_do/legacy-ws');
+      expect(socketFits()).toBe(false);
+      released.add(unread);
+      await ping(room);
+      expect(socketFits()).toBe(true);
+      expect(gc).toHaveBeenCalledTimes(2);
+      peers.pop();
+      await ping(room);
+      expect(admitRoom(env, 'other')).toBe(false);
+      await ping(new RoomDO(state, env));
+      expect(admitRoom(env, 'other')).toBe(true);
+      vi.advanceTimersByTime(LIVE_ROOM_MS);
+      await ping(room);
+      expect(gc).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  /** A state that keeps each of `sockets` under its hibernation tags. */
+  function makeTaggedState(sockets: Map<WebSocket, string[]>): DurableObjectState {
+    return {
+      ...makeState('x', record),
+      acceptWebSocket: (ws: WebSocket, tags: string[]) => void sockets.set(ws, tags),
+      getTags: (ws: WebSocket) => sockets.get(ws),
+      getWebSockets: (tag?: string) =>
+        [...sockets].filter(([, tags]) => !tag || tags.includes(tag)).map(([ws]) => ws),
+    } as unknown as DurableObjectState;
+  }
+
+  /** A room with two client sockets, `a` and `b`, and a lifeline for each. */
+  function makeLifelineRoom(env = makeEnv()) {
+    const logs: Record<'a' | 'aLine' | 'b' | 'bLine', FakeWsLog> = {
+      a: { sent: [] },
+      aLine: { sent: [] },
+      b: { sent: [] },
+      bLine: { sent: [] },
+    };
+    const a = makeFakeWs(logs.a, { user: 'alice', room: 'r', auth: '' });
+    const aLine = makeFakeWs(logs.aLine);
+    const sockets = new Map([
+      [a, [PEER_TAG, 'a']],
+      [aLine, [lifelineTag('a')]],
+      [makeFakeWs(logs.b, { user: 'bob', room: 'r', auth: '' }), [PEER_TAG, 'b']],
+      [makeFakeWs(logs.bLine), [lifelineTag('b')]],
+    ]);
+    return { room: new RoomDO(makeTaggedState(sockets), env), sockets, logs, a, aLine };
+  }
+
+  it('webSocketClose closes its end, releases the lifeline and keeps the cursor', async () => {
+    const { room, logs, a } = makeLifelineRoom();
+    record.map.set(ecellKey('alice'), 'B2');
+    await room.webSocketClose(a);
+    expect(logs.a.closeCode).toBe(1000);
+    expect(logs.aLine.closeCode).toBe(1000);
+    expect(logs.b.closed).toBeUndefined();
+    expect(logs.bLine.closed).toBeUndefined();
+    expect(record.map.get(ecellKey('alice'))).toBe('B2');
+  });
+
+  it('webSocketClose releases the lifeline of a socket that is already closed', async () => {
+    const { room, logs, a } = makeLifelineRoom();
+    a.close = () => {
+      throw new Error('already closed');
+    };
+    await room.webSocketClose(a);
+    expect(logs.aLine.closeCode).toBe(1000);
+  });
+
+  it('webSocketError releases the lifeline of that socket only', async () => {
+    const { room, logs, a } = makeLifelineRoom();
+    await room.webSocketError(a);
+    expect(logs.aLine.closeCode).toBe(1008);
+    expect(logs.b.closed).toBeUndefined();
+    expect(logs.bLine.closed).toBeUndefined();
+  });
+
+  it('only ends the associated line after the closing allowance', async () => {
+    const { room, logs, a } = makeLifelineRoom();
+    Object.defineProperty(a, 'readyState', { value: 2 });
+    for (let n = 0; n < 300; ++n) await room.webSocketMessage(a, '');
+    expect(logs.aLine.closed).toBeUndefined();
+    await room.webSocketMessage(a, '');
+    expect(logs.aLine.closeCode).toBe(1008);
+    expect(logs.bLine.closed).toBeUndefined();
+  });
+
+  it('a lifeline that ends leaves its client socket open', async () => {
+    const { room, logs, aLine } = makeLifelineRoom();
+    await room.webSocketClose(aLine);
+    expect(logs.aLine.closeCode).toBe(1000);
+    expect(logs.a.closed).toBeUndefined();
+  });
+
+  it('broadcasts reach client sockets and no lifeline', async () => {
+    const { room, logs, a } = makeLifelineRoom();
+    await room.webSocketMessage(a, JSON.stringify({ type: 'chat', room: 'r', user: 'alice', msg: 'hi' }));
+    expect(logs.b.sent).toHaveLength(1);
+    expect(logs.aLine.sent).toHaveLength(0);
+    expect(logs.bLine.sent).toHaveLength(0);
+  });
+
+  it('lifelines do not count against the connection cap', async () => {
+    const sockets = new Map<WebSocket, string[]>();
+    for (let i = 0; i < 127; i += 1) {
+      sockets.set(makeFakeWs({ sent: [] }), [PEER_TAG, `${i}`]);
+      sockets.set(makeFakeWs({ sent: [] }), [lifelineTag(`${i}`)]);
+    }
+    const room = new RoomDO(makeTaggedState(sockets), makeEnv());
+    // Under the cap, so the fetch goes on to the upgrade only workerd can do.
+    await expect(
+      room.fetch(new Request('https://do/_do/ws', { headers: { Upgrade: 'websocket' } })),
+    ).rejects.toThrow();
+  });
+
+  it('a socket the cap stops counting for lost access has its lifeline released', async () => {
+    const expiredLine: FakeWsLog = { sent: [] };
+    const otherLines: FakeWsLog = { sent: [] };
+    const expired = { user: '', room: 'r', auth: '', uid: 'uid-reader', sessionExp: Date.now() - 1 };
+    const sockets = new Map([
+      [makeFakeWs({ sent: [] }, expired), [PEER_TAG, 'expired']],
+      [makeFakeWs(expiredLine), [lifelineTag('expired')]],
+    ]);
+    for (let i = 0; i < 127; i += 1) {
+      sockets.set(makeFakeWs({ sent: [] }), [PEER_TAG, `${i}`]);
+      sockets.set(makeFakeWs(otherLines), [lifelineTag(`${i}`)]);
+    }
+    const room = new RoomDO(makeTaggedState(sockets), makeEnv());
+    await expect(
+      room.fetch(new Request('https://do/_do/ws', { headers: { Upgrade: 'websocket' } })),
+    ).rejects.toThrow();
+    expect(expiredLine.closeCode).toBe(1000);
+    expect(otherLines.closed).toBeUndefined();
+  });
+
+  it('tolerates a socket the runtime no longer has tags for', async () => {
+    const { room } = makeLifelineRoom();
+    await expect(room.webSocketError(makeFakeWs({ sent: [] }))).resolves.toBeUndefined();
+  });
+
+  it('counts the room as awake when a socket ends', async () => {
+    const { room, a } = makeLifelineRoom({ ...makeEnv(), ETHERCALC_LIVE_ROOM_LIMIT: null });
+    resetLiveRooms();
+    await room.webSocketClose(a);
+    expect(liveRoomCount()).toBe(1);
+    resetLiveRooms();
+  });
+
+  it('refuses a lifeline that names no socket', async () => {
+    const { room } = makeLifelineRoom();
+    const res = await room.fetch(new Request('https://do/_do/ws-lifeline'));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('Bad Request');
+  });
+
+  it.each([
+    ['/_do/ws', 'c', [PEER_TAG, 'c']],
+    ['/_do/legacy-ws', 'c', ['legacy', PEER_TAG, 'c']],
+    ['/_do/ws-lifeline', 'c', [lifelineTag('c')]],
+  ])('%s tags the socket it accepts', async (path, socketId, tags) => {
+    const { room, sockets } = makeLifelineRoom();
+    const server = makeFakeWs({ sent: [] });
+    vi.stubGlobal('WebSocketPair', class {
+      readonly 0 = {};
+      readonly 1 = server;
+    });
+    try {
+      // The socket is accepted first; the 101 `Response` after it is one Node refuses.
+      await room
+        .fetch(new Request(`https://do${path}`, {
+          headers: { Upgrade: 'websocket', [SOCKET_ID_HEADER]: socketId },
+        }))
+        .catch(() => undefined);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(sockets.get(server)).toEqual(tags);
   });
 
   it('webSocketMessage ignores non-string messages', async () => {
@@ -10865,6 +12553,119 @@ describe('RoomDO — private WS gating (Phase A)', () => {
     expect(verifications[257]).toBe(sessionFor('uid-reader', FUTURE_SESSION_EXP));
   });
 
+  /** A private room, one socket per token age; `wake()` builds a fresh instance. */
+  function makePrivateRoomWithPeers(count: number, env: Env) {
+    const record: FakeStorageRecord = { map: new Map() };
+    markPrivate(record);
+    const socket = (log: FakeWsLog, sessionExp: number): WebSocket =>
+      makeFakeWs(log, { user: 'u', room: 'r', auth: 'r', uid: 'uid-owner', sessionExp });
+    const logs = Array.from({ length: count }, (): FakeWsLog => ({ sent: [] }));
+    const peers = logs.map((log, index) => socket(log, FUTURE_SESSION_EXP - 1 - index));
+    const { state } = makeWsAwareState('ws-peer-rounds', record, peers);
+    const sender = socket({ sent: [] }, FUTURE_SESSION_EXP);
+    return {
+      state,
+      logs,
+      peers,
+      wake: () => new RoomDO(state, env),
+      relay: (room: RoomDO) =>
+        room.webSocketMessage(
+          sender,
+          JSON.stringify({ type: 'ecell', room: 'r', user: 'u', ecell: 'A1' }),
+        ),
+    };
+  }
+
+  it('verifies a signed-out peer once, across a burst and a hibernation', async () => {
+    const tokens = Array.from({ length: 300 }, (_unused, index) =>
+      sessionFor('uid-owner', FUTURE_SESSION_EXP - 1 - index),
+    );
+    const verifications: string[] = [];
+    const { logs, peers, wake, relay } = makePrivateRoomWithPeers(
+      tokens.length,
+      withSessionAuth({ ROOM: {} as DurableObjectNamespace }, new Set(tokens), verifications),
+    );
+    peers[0]!.serializeAttachment({
+      ...(peers[0]!.deserializeAttachment() as object),
+      rateMessageCount: 7,
+    });
+    const room = wake();
+    await Promise.all([relay(room), relay(room), relay(room)]);
+    await relay(room);
+    expect(verifications.filter((token) => token !== sessionFor('uid-owner'))).toEqual(tokens);
+    expect(logs.every((log) => log.closeReason === 'Session invalid')).toBe(true);
+    expect(logs[0]!.serializedAttachment).toMatchObject({ sessionExp: 0, rateMessageCount: 7 });
+
+    verifications.length = 0;
+    await relay(wake());
+    expect(verifications).toEqual([sessionFor('uid-owner')]);
+    expect(logs.every((log) => log.sent.length === 0)).toBe(true);
+  });
+
+  it('closes a signed-out peer whose attachment cannot be rewritten', async () => {
+    const { logs, peers, wake, relay } = makePrivateRoomWithPeers(
+      1,
+      withSessionAuth(
+        { ROOM: {} as DurableObjectNamespace },
+        new Set([sessionFor('uid-owner', FUTURE_SESSION_EXP - 1)]),
+      ),
+    );
+    peers[0]!.serializeAttachment = () => {
+      throw new Error('attachment unavailable');
+    };
+    await relay(wake());
+    expect(logs[0]).toMatchObject({ sent: [], closeReason: 'Session invalid' });
+  });
+
+  it('keeps relaying after a peer re-check failed', async () => {
+    const { state, logs, wake, relay } = makePrivateRoomWithPeers(1, makeEnv());
+    const room = wake();
+    const get = vi.spyOn(state.storage, 'get').mockImplementation((async (key: unknown) => {
+      if (Array.isArray(key)) throw new Error('storage unavailable');
+      return undefined;
+    }) as typeof state.storage.get);
+    mockExportCell.mockReturnValueOnce({ formula: 'sendemail a@example.test s b' });
+    await expect(
+      room.fetch(new Request('https://do/_do/fire-trigger?cell=A1', { method: 'POST' })),
+    ).rejects.toThrow('storage unavailable');
+    get.mockRestore();
+    await relay(room);
+    expect(logs[0]!.sent).toHaveLength(1);
+  });
+
+  it('keeps relaying after a peer verification that is never answered', async () => {
+    const env = makeEnv();
+    const auth = env.AUTH!.get({} as DurableObjectId);
+    let calls = 0;
+    const { logs, wake, relay } = makePrivateRoomWithPeers(1, {
+      ...env,
+      AUTH: {
+        idFromName: () => ({}),
+        get: () => ({
+          // AuthDO hears about the sender first and the peer second.
+          fetch: (input: string, init: RequestInit) =>
+            (calls += 1) === 2 ? new Promise(() => {}) : auth.fetch(input, init),
+        }),
+      } as unknown as DurableObjectNamespace,
+    });
+    const room = wake();
+    vi.useFakeTimers();
+    try {
+      void relay(room);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+      const next = relay(room);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await next;
+      expect(logs[0]!.sent).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('fails closed when a private peer attachment cannot deserialize', async () => {
     const record: FakeStorageRecord = { map: new Map() };
     markPrivate(record);
@@ -11088,6 +12889,12 @@ describe('RoomDO — POST /_do/init-private (Phase A)', () => {
     expect(await badSnapshot.text()).toBe(
       'init-private body.snapshot must be string',
     );
+
+    const tooMuchFormula = await post(
+      JSON.stringify({ snapshot: 'cell:A1:vtf:n:15:1+2+3+4+5', acl: PRIVATE_ACL }),
+    );
+    expect(tooMuchFormula.status).toBe(413);
+    expect(await tooMuchFormula.text()).toBe('init-private snapshot exceeds sheet limits');
 
     const badGroup = await post(
       JSON.stringify({ snapshot: 'SAVE', acl: PRIVATE_ACL, group: 9 }),
@@ -11887,4 +13694,985 @@ describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', (
       expect(record.map.size).toBe(0);
     }
   });
+});
+
+it('retains the highest child allocation through a shorter workbook replacement', async () => {
+  const record: FakeStorageRecord = {map:new Map()};
+  const room = new RoomDO(makeState('book', record), makeEnv());
+  for (const next of ['4','2','4.5','8']) {
+    const result = await room.fetch(new Request('https://do/_do/snapshot?name=book', {
+      method:'PUT', body:'snap', headers:{'X-EC-Next-Child':next},
+    }));
+    expect(result.status).toBe(201);
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(next === '8' ? 8 : 4);
+  }
+});
+
+it('uses a fresh second parent read for all checks arriving during the first read', async () => {
+  const record: FakeStorageRecord = {map: new Map([[STORAGE_KEYS.metaParent,'book']])};
+  let resolve!: (reply:Response) => void;
+  const first = new Promise<Response>(r => {resolve = r;});
+  let calls = 0;
+  const room = new RoomDO(makeState('book.1',record), makeEnvWithParentAccess(() => {
+    if (++calls === 1) return first;
+    return Response.json({isPrivate:true,canRead:false,canWrite:false});
+  }));
+  const check = () => room.fetch(new Request('https://do/_do/access?name=book.1'));
+  const before = check();
+  await new Promise(r => setImmediate(r));
+  const after = [check(),check(),check()];
+  await new Promise(r => setImmediate(r));
+  expect(calls).toBe(1);
+  resolve(Response.json({isPrivate:false,canRead:true,canWrite:false}));
+  expect(await (await before).json()).toMatchObject({canRead:true});
+  for (const response of await Promise.all(after)) expect(await response.json()).toMatchObject({canRead:false});
+  expect(calls).toBe(2);
+  await check();
+  expect(calls).toBe(3);
+});
+
+it('does not cache an incomplete read or persist a command during a temporary sibling outage', async () => {
+  const record: FakeStorageRecord = {map:new Map()};
+  let status = 503;
+  const env = makeEnvWithParentAccess(() => new Response(status === 200 ? 'version:1.5\ncell:A1:v:42\n' : '', {status}));
+  const room = new RoomDO(makeState('sheet',record),env);
+  mockFindRefs.mockImplementation(() => ['rates','other']);
+  try {
+    const read = () => room.fetch(new Request('https://do/_do/csv?name=sheet'));
+    const edit = () => room.fetch(new Request('https://do/_do/commands?name=sheet',{method:'POST',body:'set A1 value n 3'}));
+    expect((await read()).status).toBe(503);
+    status = 429;
+    expect((await edit()).status).toBe(503);
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+    status = 200;
+    expect((await read()).status).toBe(200);
+    expect((await edit()).status).toBe(202);
+  } finally { mockFindRefs.mockImplementation(() => []); }
+});
+it("does not cache a private sibling decision across a temporary parent outage", async () => {
+  const record: FakeStorageRecord = { map: new Map() };
+  markPrivate(record);
+  record.map.set('meta:linked-public-sources',['local']);
+  let ready = false;
+  const requests: Request[] = [];
+  const env = makeEnvWithParentAccess((req) => {
+    if (req.url.includes("/access"))
+      return ready
+        ? Response.json({ isPrivate: true, canRead: false, canWrite: false })
+        : new Response(null, { status: 503 });
+    return new Response("version:1.5\ncell:A1:v:1\n");
+  }, requests);
+  const room = new RoomDO(makeState("sheet", record), env);
+  mockFindRefs.mockImplementation(() => ["Rates.1", "local"]);
+  try {
+    const read = () =>
+      room.fetch(
+        new Request("https://do/_do/csv?name=sheet", { headers: { "X-EC-Uid": "uid-owner" } }),
+      );
+    expect((await read()).status).toBe(503);
+    ready = true;
+    expect((await read()).status).toBe(200);
+    expect(requests.some((req) => req.url.includes("snapshot?name=Rates"))).toBe(false);
+    expect(requests.some((req) => req.url.includes("snapshot?name=local"))).toBe(true);
+  } finally {
+    mockFindRefs.mockImplementation(() => []);
+  }
+});
+
+it("gives waiting readers a fresh turn after a different reader exhausts its share", async () => {
+  const { currentErrand } = await import("../src/lib/live-rooms.ts");
+  let first = true;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const room = new RoomDO(
+    makeState("sheet", { map: new Map() }),
+    makeEnvWithParentAccess(async () => {
+      if (first) {
+        first = false;
+        await gate;
+        currentErrand()!.refused = true;
+      }
+      return new Response("version:1.5\ncell:A1:v:1\n");
+    }),
+  );
+  mockFindRefs.mockImplementation(() => ["rates"]);
+  try {
+    const read = (client: string) =>
+      room.fetch(
+        new Request("https://do/_do/csv?name=sheet", {
+          headers: { "X-EC-Errand": "read " + client },
+        }),
+      );
+    const a = read("one");
+    await new Promise((r) => setImmediate(r));
+    const b = read("two");
+    await new Promise((r) => setImmediate(r));
+    release();
+    expect((await a).status).toBe(503);
+    expect((await b).status).toBe(200);
+  } finally {
+    release();
+    mockFindRefs.mockImplementation(() => []);
+  }
+});
+
+it("propagates admission failures to posted commands and frames without saving", async () => {
+  const { InputQueue } = await import("../src/lib/input-queue.ts");
+  const record: FakeStorageRecord = { map: new Map() };
+  const room = new RoomDO(makeState("r", record), makeEnv());
+  const admission = vi.spyOn(InputQueue.prototype, "admit").mockReturnValue(null);
+  const log: FakeWsLog = { sent: [] };
+  const ws = makeFakeWs(log, { user: "writer", room: "r", auth: "", client: "one" });
+  try {
+    await room.webSocketMessage(ws, "{}");
+    expect(log.closeCode).toBe(1008);
+    const r = await room.fetch(
+      new Request("https://do/_do/commands?name=r", {
+        method: "POST",
+        headers: { "X-EC-Errand": "write one" },
+        body: "set A1 value n 8",
+      }),
+    );
+    expect(r.status).toBe(429);
+    expect(await r.text()).toBe("Too many pending commands");
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+  } finally {
+    admission.mockRestore();
+  }
+});
+it("rotates the viewer rate window and rejects only an over-budget frame", async () => {
+  vi.useFakeTimers();
+  try {
+    const peers = Array.from({ length: 5 }, (_, i) =>
+      makeFakeWs(
+        { sent: [] },
+        {
+          user: String(i),
+          room: "r",
+          viewOnly: true,
+          auth: "0",
+          rateWindowStartedAt: Date.now(),
+          rateMessageCount: 300,
+        },
+      ),
+    );
+    const { state } = makeWsAwareState("r", { map: new Map() }, peers);
+    const room = new RoomDO(state, makeEnv());
+    const send = async () => {
+      const log: FakeWsLog = { sent: [] };
+      await room.webSocketMessage(
+        makeFakeWs(log, { user: "viewer", room: "r", viewOnly: true, auth: "0" }),
+        "{}",
+      );
+      return log;
+    };
+    expect((await send()).closeCode).toBe(1008);
+    vi.advanceTimersByTime(11000);
+    expect((await send()).closed).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("does not reuse a failed parent verdict for a waiting round or another reader", async () => {
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.metaParent, "book"]]) };
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  let calls = 0;
+  const room = new RoomDO(
+    makeState("book.1", record),
+    makeEnvWithParentAccess(async (req) => {
+      if (++calls === 1) {
+        await gate;
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({
+        isPrivate: true,
+        canRead: req.headers.get("X-EC-Uid") === "first",
+        canWrite: false,
+      });
+    }),
+  );
+  const read = (uid: string) =>
+    room.fetch(new Request("https://do/_do/access?name=book.1", { headers: { "X-EC-Uid": uid } }));
+  const first = read("first");
+  await new Promise((r) => setImmediate(r));
+  const waiting = [read("first"), read("first")];
+  const other = await read("other");
+  expect(await other.json()).toMatchObject({ canRead: false });
+  release();
+  expect(await (await first).json()).toMatchObject({ canRead: false });
+  for (const r of await Promise.all(waiting))
+    expect(await r.json()).toMatchObject({ canRead: true });
+  expect(calls).toBe(3);
+});
+it("closes on an unavailable sibling and does not commit the edit", async () => {
+  const { SiblingBusyError } = await import("../src/lib/snapshot-budget.ts");
+  const { InputQueue } = await import("../src/lib/input-queue.ts");
+  const record: FakeStorageRecord = { map: new Map() };
+  const room = new RoomDO(makeState("r", record), makeEnv());
+  const log: FakeWsLog = { sent: [] };
+  const queue = vi.spyOn(InputQueue.prototype, "admit").mockImplementationOnce(async () => {
+    throw new SiblingBusyError();
+  });
+  try {
+    await room.webSocketMessage(makeFakeWs(log, { user: "u", room: "r", auth: "" }), "{}");
+    expect(log.closeCode).toBe(1013);
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+  } finally {
+    queue.mockRestore();
+  }
+});
+it("closes legacy and form senders on a busy target", async () => {
+  for (const legacy of [true, false]) {
+    const room = new RoomDO(
+      makeState("r", { map: new Map() }),
+      makeEnvWithParentAccess(() => new Response(null, { status: 503 })),
+    );
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { room: legacy ? "" : "r", user: "u", auth: "", legacy });
+    const frame = legacy
+      ? "5:::" +
+        JSON.stringify({
+          name: "data",
+          args: [{ type: "execute", room: "r", user: "u", cmdstr: "set A1 value n 1" }],
+        })
+      : JSON.stringify({
+          type: "execute",
+          room: "r",
+          user: "u",
+          auth: "r",
+          cmdstr: "submitform\rset B1 value n 7",
+        });
+    await room.webSocketMessage(ws, frame);
+    expect(log.closeCode, String(legacy)).toBe(1013);
+  }
+});
+it("does not allow two simultaneous frames to spend the last room slot twice", async () => {
+  const peers = Array.from({ length: 5 }, (_, i) =>
+    makeFakeWs(
+      { sent: [] },
+      {
+        user: String(i),
+        room: "r",
+        auth: "",
+        rateWindowStartedAt: Date.now(),
+        rateMessageCount: i ? 300 : 299,
+      },
+    ),
+  );
+  const room = new RoomDO(makeWsAwareState("r", { map: new Map() }, peers).state, makeEnv());
+  const logs: FakeWsLog[] = [{ sent: [] }, { sent: [] }];
+  await Promise.all(
+    logs.map((log) =>
+      room.webSocketMessage(makeFakeWs(log, { room: "r", user: "new", auth: "" }), "{}"),
+    ),
+  );
+  expect(logs.filter((l) => l.closeCode === 1008)).toHaveLength(1);
+});
+it("reports a failed index cleanup and permits a safe retry", async () => {
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.snapshot, "SAVE"]]) };
+  const env = makeEnvWithDb([]);
+  const original = env.DB!.prepare.bind(env.DB!);
+  let down = true;
+  vi.spyOn(env.DB!, "prepare").mockImplementation((sql) => {
+    if (down && sql.includes("DELETE FROM rooms")) throw new Error("unavailable");
+    return original(sql);
+  });
+  const room = new RoomDO(makeState("r", record), env);
+  const remove = () =>
+    room.fetch(
+      new Request("https://do/_do/all?name=r", {
+        method: "DELETE",
+        headers: { "X-EC-Errand": "write one" },
+      }),
+    );
+  await expect(remove()).rejects.toThrow("index not updated");
+  expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+  down = false;
+  expect((await remove()).status).toBe(201);
+});
+it("expires a legacy room by the runtime name if no stored name exists", async () => {
+  const record: FakeStorageRecord = {
+    map: new Map<string, unknown>([
+      [STORAGE_KEYS.snapshot, "SAVE"],
+      [STORAGE_KEYS.metaUpdatedAt, 1],
+    ]),
+  };
+  const state = makeState("r", record);
+  Object.assign(state.id, { name: "legacy" });
+  const calls: D1Call[] = [];
+  const room = new RoomDO(state, { ...makeEnvWithDb(calls), ETHERCALC_EXPIRE: "3600" });
+  await room.alarm();
+  expect(calls.find((c) => c.sql.includes("DELETE FROM rooms"))?.params).toEqual(["legacy"]);
+});
+it("rejects UTF-8 HTML above its byte limit and reuses a loaded sheet for trigger reads", async () => {
+  const room = new RoomDO(makeState("r", { map: new Map() }), makeEnv());
+  mockCreateSheetHTML.mockReturnValueOnce("測".repeat(Math.ceil((64 * 1024 * 1024) / 3)));
+  const res = await room.fetch(new Request("https://do/_do/html"));
+  expect(res.status).toBe(413);
+  expect(res.headers.get("X-EC-HTML-Limit")).toBe("1");
+  mockExportCell.mockReturnValueOnce(null);
+  const trigger = await room.fetch(
+    new Request("https://do/_do/fire-trigger?cell=A1", { method: "POST" }),
+  );
+  expect(trigger.status).toBe(200);
+});
+it("defers an upgrade with queued edits when the write check is unavailable", async () => {
+  const record: FakeStorageRecord = { map: new Map() };
+  const env = makeEnvWithParentAccess(() => new Response(null, { status: 503 }));
+  const req = (edits: string) =>
+    new Request("https://do/_do/ws?room=book.1" + edits, {
+      headers: { Upgrade: "websocket", "X-EC-Errand": "upgrade one" },
+    });
+  const room = new RoomDO(makeWsAwareState("x", record).state, env);
+  const r = await room.fetch(req("&edits=1"));
+  expect(r.status).toBe(503);
+  expect(await r.text()).toBe("Service temporarily unavailable");
+});
+it("reads saved dimensions on structural edits and allows an append to a fresh room", async () => {
+  mockExec.mockReturnValueOnce(true).mockReturnValueOnce(true);
+  const room = new RoomDO(makeState("r", { map: new Map() }), makeEnv());
+  const post = (path: string, body: string) =>
+    room.fetch(new Request("https://do/_do/" + path + "?name=r", { method: "POST", body }));
+  expect((await post("append-rows", 'loadclipboard [["2"]]')).status).toBe(202);
+  mockSaveDimensions.mockClear();
+  expect((await post("commands", "insertrow A1")).status).toBe(202);
+  expect(mockSaveDimensions).toHaveBeenCalled();
+});
+it("refuses an uncommitted read when its parent round spends the last share", async () => {
+  const { currentErrand } = await import("../src/lib/live-rooms.ts");
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.metaParent, "book"]]) };
+  const room = new RoomDO(
+    makeState("book.1", record),
+    makeEnvWithParentAccess(() => {
+      currentErrand()!.refused = true;
+      return Response.json({ isPrivate: false, canRead: true, canWrite: true });
+    }),
+  );
+  const res = await room.fetch(
+    new Request("https://do/_do/access?name=book.1", { headers: { "X-EC-Errand": "read first" } }),
+  );
+  expect(res.status).toBe(503);
+});
+it("does not cache a busy share during a command, and succeeds on retry", async () => {
+  const { currentErrand } = await import("../src/lib/live-rooms.ts");
+  const record: FakeStorageRecord = { map: new Map() };
+  let busy = true;
+  const room = new RoomDO(
+    makeState("r", record),
+    makeEnvWithParentAccess(() => {
+      if (busy) currentErrand()!.refused = true;
+      return new Response("version:1.5\ncell:A1:v:5\n");
+    }),
+  );
+  mockFindRefs.mockImplementation(() => ["prices"]);
+  try {
+    const post = () =>
+      room.fetch(
+        new Request("https://do/_do/commands?name=r", {
+          method: "POST",
+          headers: { "X-EC-Errand": "write reader" },
+          body: "set B1 value n 5",
+        }),
+      );
+    expect((await post()).status).toBe(503);
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+    busy = false;
+    expect((await post()).status).toBe(202);
+  } finally {
+    mockFindRefs.mockImplementation(() => []);
+  }
+});
+it.each(["set A1 value n 1", "submitform\rset A1 value n 1"])(
+  "closes editing sockets when write access cannot be determined: %s",
+  async (cmdstr) => {
+    const env = makeEnvWithParentAccess(() => new Response(null, { status: 503 }));
+    const room = new RoomDO(makeState("book.1", { map: new Map() }), env);
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { user: "u", room: "book.1", auth: "book.1" });
+    await room.webSocketMessage(
+      ws,
+      JSON.stringify({ type: "execute", room: "book.1", user: "u", auth: "book.1", cmdstr }),
+    );
+    expect(log.closeCode).toBe(1013);
+  },
+);
+it("falls back to a read-only connection when the parent cannot answer and edits are absent", async () => {
+  const peers = Array.from({ length: 128 }, () =>
+    makeFakeWs({ sent: [] }, { room: "book.1", user: "u", auth: "0" }),
+  );
+  const state = makeWsAwareState("book.1", { map: new Map() }, peers).state;
+  const room = new RoomDO(
+    state,
+    makeEnvWithParentAccess(() => new Response(null, { status: 503 })),
+  );
+  const r = await room.fetch(
+    new Request("https://do/_do/ws?room=book.1", { headers: { Upgrade: "websocket" } }),
+  );
+  expect(r.status).toBe(503);
+  expect(await r.text()).toBe("Too many connections");
+});
+it("propagates a shared load failure to all waiters rather than retrying a broken reader", async () => {
+  const room = new RoomDO(
+    makeState("r", { map: new Map() }),
+    makeEnvWithParentAccess(() => new Response(null, { status: 503 })),
+  );
+  mockFindRefs.mockImplementation(() => ["prices"]);
+  try {
+    const read = () => room.fetch(new Request("https://do/_do/csv?name=r"));
+    expect((await Promise.all([read(), read()])).map((r) => r.status)).toEqual([503, 503]);
+  } finally {
+    mockFindRefs.mockImplementation(() => []);
+  }
+});
+it("keeps a partly spent ordinary output window distinct from an initial snapshot", async () => {
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.snapshot, "data".repeat(64)]]) };
+  const room = new RoomDO(makeState("r", record), makeEnv());
+  const log: FakeWsLog = { sent: [] };
+  const ws = makeFakeWs(log, {
+    user: "u",
+    room: "r",
+    auth: "",
+    outWindowStartedAt: Date.now(),
+    outWindowChars: 2 * 1024 * 1024 - 5,
+  });
+  await room.webSocketMessage(ws, JSON.stringify({ type: "ask.log", room: "r", user: "u" }));
+  expect(log.closeCode).toBe(1008);
+  expect(log.sent).toHaveLength(0);
+});
+it("skips detached sockets and counts unreadable attachments as writers", async () => {
+  const peers = Array.from({ length: 129 }, () =>
+    makeFakeWs({ sent: [] }, { room: "r", user: "u", auth: "r" }),
+  );
+  const { state } = makeWsAwareState("r", { map: new Map() }, peers);
+  Object.assign(state, {
+    getTags: (ws: WebSocket) => {
+      if (ws === peers[0]) throw Error("gone");
+      return [];
+    },
+  });
+  const read = peers[1]!.deserializeAttachment.bind(peers[1]);
+  let reads = 0;
+  Object.assign(peers[1]!, {
+    deserializeAttachment() {
+      if (++reads > 1) throw Error("unreadable");
+      return read();
+    },
+  });
+  const res = await new RoomDO(state, makeEnv()).fetch(
+    new Request("https://do/_do/ws?room=r&auth=r", { headers: { Upgrade: "websocket" } }),
+  );
+  expect(await res.text()).toBe("Too many connections");
+});
+it("temporarily closes a stop request if the parent is unavailable", async () => {
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.metaParent, "book"]]) };
+  const log: FakeWsLog = { sent: [] };
+  const ws = makeFakeWs(log, { user: "u", room: "book.1", auth: "book.1" });
+  let checks = 0;
+  const room = new RoomDO(
+    makeState("book.1", record),
+    makeEnvWithParentAccess(() =>
+      ++checks === 1
+        ? Response.json({ canRead: true, isPrivate: false, canWrite: true })
+        : new Response(null, { status: 503 }),
+    ),
+  );
+  await room.webSocketMessage(
+    ws,
+    JSON.stringify({ type: "stopHuddle", room: "book.1", auth: "book.1" }),
+  );
+  expect(log.closeCode).toBe(1013);
+  expect(record.map.get(STORAGE_KEYS.metaParent)).toBe("book");
+});
+it("rechecks the parent while loading a referenced sheet", async () => {
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.metaParent, "book"]]) };
+  let parents = 0;
+  const room = new RoomDO(
+    makeState("book.1", record),
+    makeEnvWithParentAccess(() =>
+      ++parents === 1
+        ? Response.json({ isPrivate: false, canRead: true, canWrite: true })
+        : new Response(null, { status: 503 }),
+    ),
+  );
+  mockFindRefs.mockImplementation(() => ["external"]);
+  try {
+    const res = await room.fetch(new Request("https://do/_do/csv?name=book.1"));
+    expect(res.status).toBe(503);
+    expect(parents).toBeGreaterThan(1);
+  } finally {
+    mockFindRefs.mockImplementation(() => []);
+  }
+});
+it("evicts a frame calculation after its last sibling share is refused", async () => {
+  const { currentErrand } = await import("../src/lib/live-rooms.ts");
+  const record: FakeStorageRecord = { map: new Map() };
+  let busy = true;
+  const room = new RoomDO(
+    makeState("r", record),
+    makeEnvWithParentAccess(() => {
+      if (busy) currentErrand()!.refused = true;
+      return new Response("version:1.5\ncell:A1:v:5\n");
+    }),
+  );
+  mockFindRefs.mockImplementation(() => ["prices"]);
+  try {
+    const ws = makeFakeWs({ sent: [] }, { user: "u", room: "r", auth: "r", client: "editor" });
+    await room.webSocketMessage(
+      ws,
+      JSON.stringify({
+        type: "execute",
+        room: "r",
+        auth: "r",
+        user: "u",
+        cmdstr: "set A1 value n 5",
+      }),
+    );
+    busy = false;
+    mockCreate.mockClear();
+    expect((await room.fetch(new Request("https://do/_do/csv?name=r"))).status).toBe(200);
+    expect(mockCreate).toHaveBeenCalled();
+  } finally {
+    mockFindRefs.mockImplementation(() => []);
+  }
+});
+
+it('yields a standalone backlog outside the sheet lock and in command order', async () => {
+  const { resetLiveRooms } = await import('../src/lib/live-rooms.ts');
+  const state = makeState('fair', { map: new Map() });
+  const room = new RoomDO(state, { ...makeEnv(), ETHERCALC_SINGLE_PROCESS: '1' });
+  const post = (n: number) => room.fetch(new Request('https://do/_do/commands?name=fair', {
+    method: 'POST', body: `set A1 value n ${n}`,
+  }));
+  const events: string[] = [];
+  let locked = false;
+  const block = state.blockConcurrencyWhile;
+  state.blockConcurrencyWhile = async <T>(cb: () => Promise<T>) => block.call(state, async () => {
+    locked = true;
+    try { return await cb(); } finally { locked = false; }
+  }) as Promise<T>;
+  mockExec.mockImplementationOnce(cmd => {
+    events.push(cmd);
+    setTimeout(() => events.push(locked ? 'locked' : 'free'), 0);
+    return true;
+  }).mockImplementationOnce(cmd => { events.push(cmd); return true; })
+    .mockImplementationOnce(cmd => { events.push(cmd); return true; });
+  try {
+    const replies = await Promise.all([post(1), post(2), post(3)]);
+    expect(replies.map(r => r.status)).toEqual([202, 202, 202]);
+    expect(events).toEqual(['set A1 value n 1', 'free', 'set A1 value n 2', 'set A1 value n 3']);
+  } finally { resetLiveRooms(); }
+});
+it("keeps the tail when a reader acknowledges an earlier snapshot and caps later unread data", async () => {
+  const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.snapshot, "x".repeat(300000)]]) };
+  const room = new RoomDO(makeState("r", record), makeEnv());
+  const log: FakeWsLog = { sent: [] };
+  const ws = makeFakeWs(log, { user: "u", room: "r", auth: "r" });
+  const ask = () =>
+    room.webSocketMessage(
+      ws,
+      JSON.stringify({ type: "ask.log", room: "r", user: "u", receipts: true }),
+    );
+  await ask();
+  const { checkpoint } = JSON.parse(log.sent[1]!);
+  expect(checkpoint).toHaveLength(36);
+  record.map.set(STORAGE_KEYS.snapshot, "x");
+  await ask();
+  const bytes = log.sent[2]!.length;
+  const confirm = () =>
+    room.webSocketMessage(
+      ws,
+      JSON.stringify({ type: "ask.ecell", user: "u", room: "r", received: checkpoint }),
+    );
+  await confirm();
+  expect(log.serializedAttachment).toMatchObject({ flow: { pending: bytes, tail: 0 } });
+  await confirm();
+  await ask();
+  expect(log.serializedAttachment).toMatchObject({ flow: { pending: bytes * 2 } });
+  const unread: FakeWsLog = { sent: [] };
+  const slow = makeFakeWs(unread, {
+    room: "r",
+    user: "u",
+    auth: "r",
+    flow: { pending: 3e6, tail: 2 * 1024 * 1024, marker: checkpoint },
+    outWindowStartedAt: 1,
+  });
+  await room.webSocketMessage(slow, JSON.stringify({ type: "ask.log", user: "u", room: "r" }));
+  expect(unread.closeReason).toBe("Receive window exceeded");
+  expect(unread.sent).toHaveLength(0);
+});
+
+it("bounds distinct parent lookups together and restores availability after settlement", async () => {
+  const gate = Promise.withResolvers<void>();
+  let count = 0;
+  const room = new RoomDO(
+    makeState("book.1", { map: new Map([[STORAGE_KEYS.metaParent, "book"]]) }),
+    makeEnvWithParentAccess(async () => {
+      count++;
+      await gate.promise;
+      return Response.json({ isPrivate: false, canRead: true, canWrite: false });
+    }),
+  );
+  const read = (uid: string) =>
+    room.fetch(new Request("https://do/_do/access?name=book.1", { headers: { "X-EC-Uid": uid } }));
+  const pending = Array.from({ length: 32 }, (_, i) => read(`reader-${i}`));
+  await new Promise((r) => setImmediate(r));
+  try {
+    expect(count).toBe(32);
+    expect(await (await read("late")).json()).toMatchObject({ canRead: false });
+  } finally {
+    gate.resolve();
+    await Promise.all(pending);
+  }
+  expect(await (await read("late")).json()).toMatchObject({ canRead: true });
+  expect(count).toBe(33);
+});
+
+import { APPROVALS, proposedMail, mailEntries } from "../src/lib/mail-approval.ts";
+it("approves only explicit, successful, unlocked literal assignments with scheduled minutes", () => {
+  const text = "sendemail to@example.test subject text";
+  const write = `set A1 text t ${text}`;
+  const trigger = "settimetrigger A1 11,12";
+  const body = write + "\n" + trigger;
+  const proposed = proposedMail(body, {});
+  expect(proposed).toEqual([{ cell: "A1", text, times: [11, 12] }]);
+  expect(proposedMail(body, { A1: { readonly: true } })).toEqual([]);
+  for (const bad of [
+    trigger,
+    write + "\nsettimetrigger A1 clear",
+    "set A1 text t sendemail x",
+    write + "\n" + body,
+    "recalc\n" + body,
+  ])
+    expect(proposedMail(bad, {})).toEqual([]);
+  expect(
+    mailEntries(undefined, proposed, body, { A1: { datatype: "f", datavalue: text } }),
+  ).toEqual({ [APPROVALS]: [] });
+  const cells = { A1: { datatype: "t", datavalue: text } };
+  expect(mailEntries(proposed, [], "set B1 text t test", cells)).toEqual({ [APPROVALS]: proposed });
+  expect(mailEntries(proposed, [], trigger, cells)).toEqual({ [APPROVALS]: [] });
+  expect(mailEntries(proposed, [], "erase A1", {})).toEqual({ [APPROVALS]: [] });
+  const big = "🙂".repeat(25000);
+  expect(() =>
+    mailEntries(undefined, [{ cell: "A1", text: big, times: [1] }], "", {
+      A1: { datatype: "t", datavalue: big },
+    }),
+  ).toThrow(/metadata limit/);
+});
+it("stores operator approval with the snapshot and consumes it before delivery across restarts", async () => {
+  const record: FakeStorageRecord = { map: new Map() };
+  const send = vi.fn(async () => {});
+  const env = {
+    ...makeEnv(),
+    EMAIL: { send },
+    ETHERCALC_KEY: "test",
+    ETHERCALC_EMAIL_ALLOWED_RECIPIENTS: "to@example.test",
+  } as unknown as Env;
+  const room = () => new RoomDO(makeState("mail9", record), env);
+  const text = "sendemail to@example.test Hello message";
+  const cell = { datatype: "t", datavalue: text };
+  const fire = async (minute: string, first: unknown = cell) => {
+    mockExportCell.mockReturnValueOnce(first);
+    return (
+      await room().fetch(
+        new Request("https://do/_do/fire-trigger?cell=A1" + minute, { method: "POST" }),
+      )
+    ).status;
+  };
+  expect(await fire("&minute=11")).toBe(409);
+  mockExportCells.mockReturnValue({ A1: cell });
+  try {
+    const result = await room().fetch(
+      new Request("https://do/_do/commands?name=mail9", {
+        method: "POST",
+        headers: { "X-EC-Schedule": "operator" },
+        body: `set A1 text t ${text}\nsettimetrigger A1 11,12`,
+      }),
+    );
+    expect(result.status).toBe(202);
+    expect(record.map.get(APPROVALS)).toEqual([{ cell: "A1", text, times: [11, 12] }]);
+    expect(await fire("")).toBe(409);
+    expect(await fire("&minute=10")).toBe(409);
+    expect(await fire("&minute=11", { datatype: "t", datavalue: text + "2" })).toBe(409);
+    for (const live of [null, { datatype: "t", datavalue: "different" }, cell]) {
+      mockExportCell.mockReturnValueOnce(cell).mockReturnValueOnce(live);
+      const res = await room().fetch(
+        new Request("https://do/_do/fire-trigger?cell=A1&minute=11", { method: "POST" }),
+      );
+      expect(res.status).toBe(live === cell ? 200 : 409);
+    }
+    expect(await fire("&minute=11")).toBe(409);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(record.map.get(APPROVALS)).toEqual([{ cell: "A1", text, times: [12] }]);
+  } finally {
+    mockExportCells.mockReturnValue({ A1: 1 });
+  }
+});
+it("uses saved formula references only on negotiated sockets and enforces direct reader access", async () => {
+  const name = "workbook.2";
+  const publicSave = "version:1.5\ncell:A1:v:42\n";
+  const requests: Request[] = [];
+  const room = new RoomDO(
+    makeState("workbook", { map: new Map() }),
+    makeEnvWithParentAccess((req) => {
+      if (req.url.includes("Public")) return new Response(publicSave);
+      if (req.headers.get("X-EC-Uid") === "alice") return new Response(publicSave);
+      return new Response(null, { status: 403 });
+    }, requests),
+  );
+  const read = async (ref: string, uid?: string) => {
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, {
+      room: "workbook",
+      user: "u",
+      auth: "workbook",
+      uid,
+      sessionExp: FUTURE_SESSION_EXP,
+      flow: { pending: 0, tail: 0 },
+    });
+    mockFindRefs.mockReturnValueOnce(["workbook", name, "Public"]);
+    await room.webSocketMessage(ws, JSON.stringify({ type: "ask.recalc", room: ref }));
+    return JSON.parse(log.sent[0]!);
+  };
+  expect((await read("other")).snapshot).toBe("");
+  expect((await read("workbook")).snapshot).toBe("");
+  expect(requests).toHaveLength(0);
+  expect((await read(name)).snapshot).toBe("");
+  expect((await read(name, "alice")).snapshot).toBe(publicSave);
+  expect(await read("public")).toMatchObject({ savedCopy: true, snapshot: publicSave });
+});
+it("does not reply to a referencing socket that has expired during its sibling read", async () => {
+  const log: FakeWsLog = { sent: [] };
+  const ws = makeFakeWs(log, {
+    room: "book",
+    user: "u",
+    auth: "book",
+    uid: "alice",
+    sessionExp: FUTURE_SESSION_EXP,
+    flow: { pending: 0, tail: 0 },
+  });
+  const room = new RoomDO(
+    makeState("book", { map: new Map() }),
+    makeEnvWithParentAccess(() => {
+      ws.serializeAttachment({ ...ws.deserializeAttachment(), sessionExp: 1 });
+      return new Response("version:1.5\n");
+    }),
+  );
+  mockFindRefs.mockReturnValueOnce(["book.2"]);
+  await room.webSocketMessage(ws, JSON.stringify({ type: "ask.recalc", room: "book.2" }));
+  expect(log.closeReason).toBe("Session expired");
+  expect(log.sent).toHaveLength(0);
+});
+
+it("matches allocation ownership for a child retry, including a restart and verification", async () => {
+  const record: FakeStorageRecord = { map: new Map() };
+  const env = makeEnvWithParentAccess(() =>
+    Response.json({ isPrivate: false, canWrite: true, canRead: true }),
+  );
+  const write = (id: string, mode: string, uid = "u") => {
+    const req = childSnapshotRequest(
+      "allocation.1",
+      { parent: "allocation", snapshot: "", mode },
+      uid,
+    );
+    req.headers.set("X-EC-Allocation", id);
+    return new RoomDO(makeState("allocation.1", record), env).fetch(req);
+  };
+  expect(await (await write("one", "create")).json()).toMatchObject({ created: true });
+  expect(await (await write("one", "create")).json()).toMatchObject({ created: false });
+  expect((await write("one", "verify")).status).toBe(201);
+  expect((await write("other", "create")).status).toBe(409);
+  expect((await write("one", "verify", "other")).status).toBe(409);
+});
+it("retires an expired lease even for the same request and fences reallocation during commit", async () => {
+  const record: FakeStorageRecord = { map: new Map() };
+  const key = "meta:multi-reservation:repeat";
+  const room = new RoomDO(
+    makeState("book", record),
+    makeEnvWithParentAccess(() => {
+      const v = record.map.get(key) as { firstIndex: number; createdAt: number };
+      record.map.set(key, { ...v, ...change(v) });
+      return Response.json({ created: false, parent: "book" }, { status: 201 });
+    }),
+  );
+  const reserve = () =>
+    room.fetch(
+      appendTocRequest("book", {
+        phase: "reserve",
+        requestId: "repeat",
+        sheets: [{ title: "Test" }],
+      }),
+    );
+  const commit = () =>
+    room.fetch(appendTocRequest("book", { phase: "commit", requestId: "repeat" }));
+  const expire = () => ({ createdAt: Date.now() - 600001 });
+  let change: (v: { firstIndex: number; createdAt: number }) => object = expire;
+  expect((await reserve()).status).toBe(201);
+  record.map.set(key, { ...(record.map.get(key) as object), ...expire() });
+  expect((await commit()).status).toBe(409);
+  expect(await (await reserve()).json()).toMatchObject({ firstIndex: 2 });
+  expect((await commit()).status).toBe(409);
+  await reserve();
+  change = (v) => ({ firstIndex: v.firstIndex + 1 });
+  expect((await commit()).status).toBe(409);
+  change = (v) => ({ createdAt: v.createdAt + 1 });
+  expect((await commit()).status).toBe(409);
+});
+
+it("requires confirmed receipt and a fresh window before another bootstrap; legacy peers have finite credit", async () => {
+  const room = new RoomDO(
+    makeState("r", { map: new Map([[STORAGE_KEYS.snapshot, "x".repeat(2 * 1024 * 1024)]]) }),
+    makeEnv(),
+  );
+  const ask = JSON.stringify({ type: "ask.log", user: "u", room: "r", receipts: true });
+  const a = {
+    user: "u",
+    room: "r",
+    auth: "r",
+    outWindowStartedAt: 1,
+    initialSnapshotBytes: 3_000_000,
+  };
+  for (const marker of [undefined, "outstanding"]) {
+    const log: FakeWsLog = { sent: [] };
+    const ws = makeFakeWs(log, { ...a, flow: { pending: 0, tail: 0, marker } });
+    await room.webSocketMessage(ws, ask);
+    if (marker) expect(log.closeCode).toBe(1008);
+    else expect(log.sent).toHaveLength(2);
+  }
+  const legacy: FakeWsLog = { sent: [] };
+  const slow = makeFakeWs(legacy, { ...a, unconfirmedBytes: 8 * 1024 * 1024 });
+  await room.webSocketMessage(slow, JSON.stringify({ type: "ask.ecells", room: "r" }));
+  expect(legacy.closeReason).toBe("Unconfirmed traffic limit");
+  expect(legacy.sent).toEqual([]);
+});
+
+it('recovers only a committed first sheet after TOC expiry, without rewinding the counter', async () => {
+  const record: FakeStorageRecord = {map:new Map()};
+  const env = {...makeEnvWithParentAccess(() => new Response('ok',{status:201})), ETHERCALC_EXPIRE:'60'};
+  const open = () => new RoomDO(makeState('oldbook',record),env);
+  const reserve = (room:RoomDO, requestId:string, seed:boolean) => room.fetch(appendTocRequest('oldbook',{
+    phase:'reserve',requestId,seed,sheets:[{title:'Sheet1'}],
+  }));
+  const commit = (room:RoomDO, requestId:string) => room.fetch(appendTocRequest('oldbook',{phase:'commit',requestId}));
+  const first=open();
+  expect((await reserve(first,'initial',true)).status).toBe(201);
+  expect((await commit(first,'initial')).status).toBe(201);
+  record.map.set(STORAGE_KEYS.metaNextChildIndex,8);
+  record.map.set(STORAGE_KEYS.metaUpdatedAt,1);
+  await first.alarm();
+  expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+  const reopened=open();
+  expect(await (await reserve(reopened,'newseed',true)).json()).toMatchObject({firstIndex:1,recover:true});
+  expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(8);
+  expect((await reserve(reopened,'newseed',false)).status).toBe(409);
+  expect((await commit(reopened,'newseed')).status).toBe(201);
+  expect(await (await reserve(reopened,'next',false)).json()).toMatchObject({firstIndex:8});
+});
+
+it('passes large raw child saves through the bounded receiver for both create and replace',async()=>{
+  const {childUpload}=await import('../src/routes/multi-import.ts');
+  const record:FakeStorageRecord={map:new Map()};
+  const env=makeEnvWithParentAccess(()=>Response.json({isPrivate:false,canRead:true,canWrite:true}));
+  const room=new RoomDO(makeState('工作.1',record),env);
+  for(const id of ['reserve',undefined]) {
+    const text='version:1.5\ncell:A1:t:'+'a'.repeat(65537)+'🌏\ud800'+String(id)+'\nsheet:c:1:r:1\n';
+    const req = new Request('https://do/_do/child-snapshot?name=工作.1',childUpload('工作',text,id));
+    expect(req.headers.get('Content-Type')).toBe('application/x-ethercalc-sheet');
+    expect((await room.fetch(req)).status).toBe(201);
+    const res=await room.fetch(new Request('https://do/_do/snapshot?name=工作.1'));
+    expect(await res.text()).toBe(text.replace('\ud800','\uFFFD'));
+  }
+  expect((await room.fetch(new Request('https://do/_do/child-snapshot?name=工作.1',{method:'POST',headers:{'Content-Type':'application/x-ethercalc-sheet'}}))).status).toBe(400);
+});
+
+it('fences standalone snapshot reads behind admitted edits without blocking sibling dependencies', async()=>{
+  const {resetLiveRooms}=await import('../src/lib/live-rooms.ts');
+  const record:FakeStorageRecord={map:new Map([[STORAGE_KEYS.snapshot,'old']])};
+  const state=makeState('fence',record);
+  const room=new RoomDO(state,{...makeEnv(),ETHERCALC_SINGLE_PROCESS:'1'});
+  const {promise:began,resolve:start}=Promise.withResolvers<void>();
+  const {promise:gate,resolve:finish}=Promise.withResolvers<void>();
+  const block=state.blockConcurrencyWhile;
+  state.blockConcurrencyWhile=async <T>(cb:()=>Promise<T>)=>{start();await gate;return block.call(state,cb) as Promise<T>};
+  const get=(suffix='')=>room.fetch(new Request('https://do/_do/snapshot?name=fence'+suffix));
+  try {
+    const write=room.fetch(new Request('https://do/_do/commands?name=fence',{method:'POST',body:'set A1 value n 7'}));
+    await began;
+    const reads=Array.from({length:16},()=>get());
+    expect((await get()).status).toBe(503);
+    expect(await (await get('&sibling=1')).text()).toBe('old');
+    finish();expect((await write).status).toBe(202);
+    for(const r of await Promise.all(reads))expect(await r.text()).toBe('SNAP');
+  } finally {finish();resetLiveRooms()}
+});
+
+it('releases the reader barrier after an unsuccessful standalone write', async () => {
+  const {resetLiveRooms}=await import('../src/lib/live-rooms.ts');
+  const state=makeState('failedwrite',{map:new Map([[STORAGE_KEYS.snapshot,'original']])});
+  const room=new RoomDO(state,{...makeEnv(),ETHERCALC_SINGLE_PROCESS:'1'});
+  const {promise:began,resolve:start}=Promise.withResolvers<void>();
+  const {promise:gate,resolve:finish}=Promise.withResolvers<void>();
+  const block=state.blockConcurrencyWhile;
+  state.blockConcurrencyWhile=async <T>(cb:()=>Promise<T>)=>{start();await gate;return block.call(state,cb) as Promise<T>};
+  try {
+    mockExec.mockImplementationOnce(()=>{throw new Error('calculation interrupted')});
+    const write=room.fetch(new Request('https://do/_do/commands?name=failedwrite',{method:'POST',body:'set A1 value n 7'}));
+    const rejected=expect(write).rejects.toThrow('calculation interrupted');
+    await began;
+    const read=room.fetch(new Request('https://do/_do/snapshot?name=failedwrite'));
+    finish();await rejected;
+    expect(await (await read).text()).toBe('original');
+  } finally {finish();resetLiveRooms()}
+});
+
+it('retains a managed replacement seed only through expiry, not explicit removal',async()=>{
+  const record:FakeStorageRecord={map:new Map()};
+  const room=new RoomDO(makeState('seedbook',record),makeEnv());
+  const url='https://do/_do/snapshot?name=seedbook';
+  expect((await room.fetch(new Request(url,{method:'PUT',body:'data',headers:{'X-EC-First-Child':'1','X-EC-Next-Child':'5'}}))).status).toBe(201);
+  expect(record.map.get('meta:committed-first-child')).toBe(true);
+  await room.fetch(new Request('https://do/_do/all?name=seedbook',{method:'DELETE'}));
+  expect(record.map.has('meta:committed-first-child')).toBe(false);
+  expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(5);
+});
+
+it('links only owner-approved public inputs, refreshes values and stops on revocation', async()=>{
+ const record:FakeStorageRecord={map:new Map()};markPrivate(record);
+ const requests:Request[]=[];
+ let price=40;
+ const room=new RoomDO(makeState('book',record),makeEnvWithParentAccess(()=>new Response(`version:1.5\ncell:A1:vtf:n:${price}:B1+1\ncell:B1:v:39:cf:1\nname:x:1\n`),requests));
+ const send=(path:string,method='GET',uid='uid-owner')=>room.fetch(new Request(`https://do/_do/${path}`,{method,headers:{'X-EC-Uid':uid}}));
+ const link='source?name=book&source=rates';
+ expect((await send('source','POST')).status).toBe(400);
+ expect((await send(link)).status).toBe(404);
+ expect((await send(link,'POST','uid-writer')).status).toBe(403);
+ const read=async()=>{ mockFindRefs.mockReturnValueOnce(['rates']);mockAddSibling.mockClear();expect((await send('csv?name=book')).status).toBe(200); };
+ await read();expect(requests).toHaveLength(0);
+ expect((await send(link,'POST')).status).toBe(200);
+ await read();expect(mockAddSibling).toHaveBeenCalledWith('rates','version:1.5\ncell:A1:vt:n:40\ncell:B1:v:39\n');
+ price=42;await read();expect(mockAddSibling).toHaveBeenCalledWith('rates',expect.stringContaining('vt:n:42'));
+ const check=()=>room.fetch(new Request('https://do/_do/'+link,{headers:{'X-EC-Link-Check':'book'}}));
+ expect((await check()).status).toBe(200);
+ expect((await send(link,'DELETE')).status).toBe(200);
+ expect((await check()).status).toBe(403);
+ await read();expect(requests).toHaveLength(2);expect(mockAddSibling).not.toHaveBeenCalled();
+ record.map.set('meta:linked-public-sources',Array.from({length:32},(_,i)=>String(i)));
+ expect((await send(link,'POST')).status).toBe(409);
+});
+it('requires the actual private workbook parent for local sheets and checks grants for external sheets',async()=>{
+ const publicRoom=new RoomDO(makeState('pub',{map:new Map()}),makeEnv());
+ expect((await publicRoom.fetch(new Request('https://do/_do/source?source=rates',{method:'POST'}))).status).toBe(403);
+ for(const headers of [{'X-EC-Expected-Parent':'book'},{'X-EC-Require-Parent':'1'}]) expect((await publicRoom.fetch(new Request('https://do/_do/snapshot',{headers:new Headers(headers as Record<string,string>)}))).ok).toBe(false);
+ for(const status of [200,503]){
+ const room=new RoomDO(makeState('book.1',{map:new Map([[STORAGE_KEYS.metaParent,'book']])}),makeEnvWithParentAccess(req=>{
+ if(req.url.includes('/access')) return Response.json({isPrivate:true,canRead:true,canWrite:true});
+ if(req.url.includes('/source'))return new Response('',{status});
+ return new Response('version:1.5\ncell:B1:t:hello\n');}));
+ mockFindRefs.mockReturnValueOnce(['rates']);
+ expect((await room.fetch(new Request('https://do/_do/csv?name=book.1',{headers:{'X-EC-Uid':'uid-owner'}}))).status).toBe(status);
+ }
 });

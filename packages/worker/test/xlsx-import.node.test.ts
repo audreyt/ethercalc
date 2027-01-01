@@ -32,6 +32,7 @@ import {
   MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
   MAX_IMPORT_CELLS,
   MAX_WORKBOOK_READ_BYTES,
+  DEFAULT_WORKBOOK_READ_LIMITS,
   readBoundedWorkbook,
   sheetReferences,
   textRowsToLoadClipboardCommand,
@@ -182,7 +183,8 @@ describe('flat ODF reader selection', () => {
     const flat = workbookReadBytes(enc(
       `\uFEFF<?xml version="1.0"?>\n<?x ${excel2003}?><!-- a, b -->\t<office:document>${sheet}`,
     ));
-    expect(new TextDecoder().decode(flat)).toBe(`<?xml version="1.0"?><office:document>${sheet}`);
+    expect(new TextDecoder().decode(flat))
+      .toBe(`${'<?xml version="1.0"?>'.padEnd(1024)}<office:document>${sheet}`);
     const zip = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
     expect(workbookReadBytes(zip)).toBe(zip);
     for (const other of [new Uint8Array(), enc('P'), enc('xK'), enc(`<?xml version="1.0"?>${excel2003}`)]) {
@@ -225,6 +227,16 @@ describe('flat ODF reader selection', () => {
       const bytes = enc(`${prolog}<office:document>${sheet}`);
       expect(xlsxToSave(bytes)).toContain('cell:A1:t:odf');
       expect(workbookToLoadClipboardCommand(bytes)).toContain('odf');
+    }
+  });
+
+  it('reads flat ODF whose opening, once lower-cased, wraps a delimiter round to before the `>`', () => {
+    // Each `İ` is two code units in lower case; SheetJS compares positions modulo 1,024.
+    for (const delimiter of [',', ';']) {
+      for (let letters = 490; letters <= 510; letters++) {
+        const bytes = enc(`<office:document>${'\u0130'.repeat(letters)}${delimiter}a${sheet}`);
+        expect(readBoundedWorkbook(bytes).bookType).toBe('fods');
+      }
     }
   });
 
@@ -1661,17 +1673,28 @@ describe('actual archive expansion limit', () => {
       '</語:table></語:document-content>';
     expect(() => enforceActualImportArchiveLimit(packed(hidden())))
       .toThrow(ImportArchiveTooLargeError);
-    // It looks for one in the first 1024 characters only.
-    expect(() => enforceActualImportArchiveLimit(packed(hidden(' '.repeat(1024)))))
+    expect(() => enforceActualImportArchiveLimit(packed('\uFEFF<?xml version="1.0"?><!DOCTYPE x><a/>')))
       .not.toThrow();
-    expect(() => enforceActualImportArchiveLimit(packed('<!DOCTYPE x>'))).not.toThrow();
-    // Behind that element it reads what precedes the DOCTYPE a second time.
-    const table =
-      '<table:table><table:table-row table:number-rows-repeated="150000">' +
-      '<table:table-cell/></table:table-row></table:table>';
-    expect(() => enforceActualImportArchiveLimit(enc(table))).not.toThrow();
-    expect(() => enforceActualImportArchiveLimit(enc(`${table}<!DOCTYPE x>`)))
-      .toThrow(ImportDimensionsTooLargeError);
+    // The reader searches the first 1024 characters only, and a BOM is one of them.
+    const edge = `${' '.repeat(1015)}<!DOCTYPE x>` +
+      '<:table><:table-row :number-rows-repeated="1000000"/></:table><end/>';
+    expect(() => enforceActualImportArchiveLimit(packed(edge))).not.toThrow();
+    // Any DOCTYPE still there after that cut is refused, as the reader cuts once
+    // more within each number style, and that would join a format width here.
+    const style = `${' '.repeat(1024)}<:number-style :name="n">` +
+      '<:number a="<!DOCTYPE"/><w " :decimal-places="500000000"/></:number-style>';
+    for (const bytes of [
+      packed(` ${edge}`),
+      packed(`\uFEFF${edge}`),
+      packZipMembers({ 'META-INF/manifest.xml': '<manifest/>', 'styles.xml': `\uFEFF${edge}` }),
+      packed('<!DOCTYPE x>'),
+      packed('<!DOCTYPE x><a><!DOCTYPE y></a>'),
+      packed(style),
+      enc(style),
+      enc('<!DOCTYPE x>'),
+    ]) {
+      expect(() => enforceActualImportArchiveLimit(bytes)).toThrow(ImportArchiveInvalidError);
+    }
   });
 
   it('takes for a row exactly what the workbook reader takes for one', () => {
@@ -2613,6 +2636,24 @@ describe('actual archive expansion limit', () => {
     expect(MAX_WORKBOOK_READ_BYTES).toBe(100 * 1024 * 1024);
     expect(() => readBoundedWorkbook(aliasedZip)).toThrow(ImportArchiveTooLargeError);
   });
+
+  it('readBoundedWorkbook checks the archive and does not let SheetJS inflate it again', () => {
+    const book = XLSX.utils.book_new() as WorkBook;
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['é', 42]]), 'S');
+    const read = vi.spyOn((XLSX as any).CFB, 'read');
+    try {
+      for (const bookType of ['xlsx', 'ods'] as const) {
+        for (const compression of [false, true]) {
+          const bytes = new Uint8Array(XLSX.write(book, { bookType, type: 'array', compression }));
+          const sheet = readBoundedWorkbook(bytes).Sheets.S;
+          expect([sheet?.A1?.v, sheet?.B1?.v], `${bookType} ${compression}`).toEqual(['é', 42]);
+        }
+      }
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+  });
 });
 
 describe('XLSB parts in an .xlsx package', () => {
@@ -2689,7 +2730,9 @@ describe('XLSB parts in an .xlsx package', () => {
       '[Content_Types].xml': '<Types/>',
       [name]: new Uint8Array(4),
     });
-    const readable = enforceActualImportArchiveLimit(bytes);
+    const members: Array<[string, Uint8Array]> = [];
+    const readable = enforceActualImportArchiveLimit(bytes, members);
+    expect(members.map(([member]) => member)).toContain('xl/embeddings/oleObject1.BI_');
     expect(readable).not.toBe(bytes);
     expect(new TextDecoder().decode(bytes)).toContain(name);
     expect(new TextDecoder().decode(readable)).toContain('xl/embeddings/oleObject1.BI_');
@@ -2705,10 +2748,14 @@ describe('XLSB parts in an .xlsx package', () => {
       local(0, ascii('b.bin'), 'zz');
       local(37, ascii('[Content_Types].xml'), '<x/>');
     }, () => [[ascii('[Content_Types].xml'), 4, 37], [ascii('b.bin'), 2, 0]]);
-    const readable = enforceActualImportArchiveLimit(bytes);
+    const members: Array<[string, Uint8Array]> = [];
+    const readable = enforceActualImportArchiveLimit(bytes, members);
     expect(readable).not.toBe(bytes);
     expect(new TextDecoder().decode(bytes.subarray(30, 35))).toBe('b.bin');
     expect(new TextDecoder().decode(readable.subarray(30, 35))).toBe('b.bi_');
+    // Only the second pass's members are left, and they view the renamed copy.
+    expect(members).toEqual([['[Content_Types].xml', ascii('<x/>')], ['b.bi_', ascii('zz')]]);
+    expect(members[1]![1].buffer).toBe(readable.buffer);
   });
 
   it('refuses an archive in which a rename changes another entry', () => {
@@ -3116,4 +3163,283 @@ describe('enforceImportArchiveLimit', () => {
       ).not.toThrow();
     }
   });
+});
+
+it('accounts for CRLF as one escape and standalone separators individually', () => {
+  const value = 'A\r\nB\rC\nD\u2028E\u2029F:\\';
+  expect(countWorksheetText({ A1: { v: value } })).toBe(value.length + 7 * 2);
+});
+
+it('expands mixed absolute and relative references in a shared OOXML formula', () => {
+  const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const type = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
+  const file = packZipMembers({
+    '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      `<Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/>` +
+      `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="${type}.worksheet+xml"/></Types>`,
+    'xl/workbook.xml': `<workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets>` +
+      '<definedNames><definedName name="Price">S!$A$1</definedName></definedNames></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      `<Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}"><sheetData>` +
+      '<row r="1"><c r="A1"><v>3</v></c><c r="B1"><f t="shared" si="1" ref="B1:B2">A1+$A$1</f><v>6</v></c></row>' +
+      '<row r="2"><c r="A2"><v>7</v></c><c r="B2"><f t="shared" si="1"/><v>10</v></c></row>' +
+      '</sheetData></worksheet>',
+  });
+  const sheet = readBoundedWorkbook(file).Sheets.S!;
+  expect(sheet.B1).toMatchObject({f:'A1+$A$1',v:6});
+  expect(sheet.B2).toMatchObject({f:'A2+$A$1',v:10});
+});
+
+it.each(['ods', 'xlsx'] as const)('round trips a commented workbook through the bounded %s reader', bookType => {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([['標題', 'Price'], ['entry', 3.5]]);
+  ws.A2.c = [{a:'Editor',t:'reviewed'}];
+  ws.A2.l = {Target:'https://example.test/'};
+  ws.B2.z = '0.00';
+  XLSX.utils.book_append_sheet(wb, ws, 'Example');
+  const content = XLSX.write(wb, {bookType, type:'buffer', compression:true});
+  const sheet = readBoundedWorkbook(content).Sheets.Example!;
+  expect(sheet.A1.v).toBe('標題');
+  expect(sheet.B2.v).toBe(3.5);
+  expect(sheet.A2.v).toBe('entry');
+  expect(sheet.A2.c).toBeUndefined();
+});
+it("reads typed annotations, fractional styles and master paragraphs within a flat ODF budget", () => {
+  const xml = `<office:document><office:master-styles><text:p>Title</text:p></office:master-styles>
+ <office:automatic-styles><number:number-style style:name="N1"><number:fraction number:denominator-value="3"/><number:text>units</number:text><number:embedded-text>label</number:embedded-text></number:number-style><style:style style:name="s1" style:data-style-name="N1"/></office:automatic-styles>
+ <table:table><table:table-row><table:table-cell table:style-name="s1" office:string-value="text"><text:p>text</text:p><office:annotation><dc:creator>Ann</dc:creator><text:p>note</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:document>`;
+  const data = new TextEncoder().encode(xml);
+  expect(enforceActualImportArchiveLimit(data)).toBe(data);
+  expect(countWorksheetText({ A1: { v: "abc" }, B1: { v: "def" } }, 1)).toBe(6);
+});
+it("normalizes deflated members with deferred local sizes without mutating the source", () => {
+  for (const text of ["", "<Types/>"]) {
+    const { bytes, central } = makeArchiveEntry(new TextEncoder().encode(text));
+    const v = new DataView(bytes.buffer);
+    v.setUint16(6, 8, true);
+    v.setUint16(central + 8, 8, true);
+    v.setUint32(22, 0, true);
+    const result = enforceActualImportArchiveLimit(bytes);
+    expect(new DataView(result.buffer).getUint32(22, true)).toBe(text.length);
+    expect(v.getUint32(22, true)).toBe(0);
+    expect(result[8]).toBe(text ? 8 : 0);
+  }
+});
+it("bounds format and encoding errors without modifying the next import", () => {
+  const bytes = (s: string) => new TextEncoder().encode(s);
+  const bad = (xml: string) =>
+    expect(
+      () => enforceActualImportArchiveLimit(bytes(`<office:document>${xml}</office:document>`)),
+      xml,
+    ).toThrow(ImportArchiveInvalidError);
+  for (const xml of ["<text:p></text:p/>", `<text:p ${"z".repeat(2049)}="a"/>`, "<text:p"])
+    bad(xml);
+  expect(() =>
+    enforceActualImportArchiveLimit(
+      Uint8Array.from([...bytes("<office:document>"), 255, ...bytes("</office:document>")]),
+    ),
+  ).toThrow(ImportArchiveInvalidError);
+  for (const part of ["<2:Types/>", `<f t="shared" si="${"1".repeat(2049)}"/>`])
+    expect(() =>
+      enforceActualImportArchiveLimit(packZipMembers({ "[Content_Types].xml": part })),
+    ).toThrow(ImportArchiveInvalidError);
+  const data = makeXlsx({ A1: { t: "n", v: 42 } }, "A1:A1");
+  expect(readBoundedWorkbook(data).SheetNames.length).toBe(1);
+});
+
+function sheetFromRows(
+  rows: string,
+  extra: Record<string, string | Uint8Array> = {},
+  maxReadBytes = MAX_WORKBOOK_READ_BYTES,
+) {
+  const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const type = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+  const file = packZipMembers({
+    "0": "x",
+    ...extra,
+    "xl/drawings/vmlDrawing1.vml": "<xml><v:shape><v:textbox>note</v:textbox></v:shape></xml>",
+    "[Content_Types].xml":
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      `<Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/>` +
+      `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="${type}.worksheet+xml"/></Types>`,
+    "xl/workbook.xml":
+      `<workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets>` +
+      '<definedNames><definedName name="Price">S!$A$1</definedName></definedNames></workbook>',
+    "xl/_rels/workbook.xml.rels":
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      `<Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    "xl/worksheets/sheet1.xml":
+      `<worksheet xmlns="${main}"><sheetData>` + rows + "</sheetData></worksheet>",
+  });
+  return readBoundedWorkbook(file, undefined, undefined, {
+    ...DEFAULT_WORKBOOK_READ_LIMITS,
+    maxReadBytes,
+  }).Sheets.S!;
+}
+
+it("preserves root formulas across empty cached results and explicit arrays", () => {
+  const sheet = sheetFromRows(
+    '<row r="1"><c r="A1"><f t="shared" si="1" ref="A1:B1">A1+1</f></c><c r="B1"><f t="shared" si="1"/><v>4</v></c><c r="C1"><f t="array" ref="C1">1+1</f><v>2</v></c></row>',
+  );
+  expect(sheet.A1).toBeUndefined();
+  expect(sheet.B1.f).toBe("B1+1");
+  expect(sheet.C1.v).toBe(2);
+});
+it("reads numeric escapes and CDATA, implied coordinates, and simple chart caches", () => {
+  const sheet = sheetFromRows(
+    '<row><c><f t="shared" si="2" ref="A1:A2">A1&#43;<![CDATA[2]]></f><v>5</v></c></row><row><c><f t="shared" si="2"/><v>3</v></c></row>',
+  );
+  expect(sheet.A1.v).toBe(5);
+  expect(sheet.A2.v).toBe(3);
+  const archive = sheetFromRows(
+    '<row r="1"><c r="A1"><f t="shared" si="3" ref="A1:A2">&#x41;1+_x0031_</f><v>3</v></c></row><row r="2"><c r="A2"><f t="shared" si="3"/><v>1</v></c></row><c:numCache><c:pt idx="0"><c:v>7</c:v></c:pt></c:numCache>',
+  );
+  expect(archive.A2.v).toBe(1);
+});
+it("enforces smaller lookup and cumulative reader budgets per conversion", () => {
+  const file = makeXlsx({ A1: { t: "n", v: 5 } }, "A1");
+  const read = (maxLookupChars: number) =>
+    readBoundedWorkbook(file, undefined, undefined, {
+      ...DEFAULT_WORKBOOK_READ_LIMITS,
+      maxLookupChars,
+    });
+  expect(() => read(NaN)).toThrow(RangeError);
+  expect(() => read(0)).toThrow(ImportArchiveTooLargeError);
+  expect(read(1000000).SheetNames.length).toBe(1);
+  const chart =
+    '<row><c r="A1"><v>5</v></c></row><c:numCache><c:pt idx="2500"><c:v>7</c:v></c:pt></c:numCache>';
+  expect(() => sheetFromRows(chart, {}, 3000)).toThrow(ImportArchiveTooLargeError);
+});
+it("accepts XML style defaults, empty declarations and optional sections", () => {
+  const xml = (s: string) =>
+    enforceActualImportArchiveLimit(
+      new TextEncoder().encode(`<office:document>${s}</office:document>`),
+    );
+  expect(
+    xml(
+      '<office:annotation/><office:styles/><number:number-style/><office:image/><table:table/><table:table><table:table-row><table:table-cell table:style-name="default" office:string-value="a"><text:p>a</text:p><text:p>b</text:p><text:p>c</text:p></table:table-cell></table:table-row></table:table>',
+    ),
+  ).toBeDefined();
+  for (const part of [
+    '<table:table><table:table-row><table:table-cell table:number-columns-repeated="2"><office:annotation></office:annotation><office:annotation></office:annotation></table:table-cell></table:table-row></table:table>',
+    '<x a/="a"/>',
+    '<x a/b="a"/>',
+    " ".repeat(1030) + "<number:number-style><!DOCTYPE text></number:number-style>",
+  ])
+    expect(() => xml(part), part.slice(0, 45)).toThrow(ImportArchiveInvalidError);
+});
+it("reads UTF-16 notes, VML shape metadata and alternate worksheet paths", () => {
+  const row = '<row><c r="A1"><v>4</v></c></row>';
+  const ws = sheetFromRows(row, {
+    "xl/worksheets/sheet.xml": "<worksheet/>",
+    "xl/note.bin": encodeUtf16("<text>unit</text></shape>", [255, 254], true),
+  });
+  expect(ws.A1.v).toBe(4);
+});
+it("normalizes a mixture of local and shared references and ordinary ungrouped formulas", () => {
+  const ws = sheetFromRows(
+    '<row r="1"><c r="B1"><f t="shared" ref="A1:B1" si="0">A1</f><v>3</v></c><c r="A1"><f t="shared" si="0"/><v>4</v></c><c r="C1"><f t="shared" si="4"/><v>0</v></c><c r="D1"><f t="shared" si="6" ref="D1:D1">IF(t="array",1,2)</f><v>1</v></c></row>',
+  );
+  expect(ws.A1.f).toBe("#REF!");
+  expect(ws.C1.v).toBe(0);
+  expect(ws.D1.v).toBe(1);
+});
+it("handles shared formula blocks across the writer batch boundary", () => {
+  const row = '<row r="1"><c r="A1"><f t="shared" si="0" ref="A1:A2050">1</f><v>1</v></c></row>';
+  const ws = sheetFromRows(
+    row +
+      Array.from(
+        { length: 2049 },
+        (_, i) => `<row r="${i + 2}"><c r="A${i + 2}"><f t="shared" si="0"/><v>1</v></c></row>`,
+      ).join(""),
+  );
+  expect(ws.A2050.f).toBe("1");
+});
+import {
+  chargeXmlSharedFormulaCopies as charge,
+  sheetJsText,
+  boundXmlAttribute,
+  ooxmlReadBytes,
+} from "../src/lib/xlsx-import.ts";
+it("measures shared cells with namespace and producer suffixes", () => {
+  const xml = (cells: string, attr: string) => `<sheetData><row ${attr}>${cells}</row></sheetData>`;
+  const base = `<c r='A1'><f t="shared" si="1">A1</f></c>`;
+  const follow = (col: string) => `<c r="${col}1"><f si="1"/></c>`;
+  for (const attr of [`r='1' ext:r="2"`, `s:r="1"`, "r_seq= 1"])
+    expect(charge(xml(base + follow("B"), attr), 0)).toBeGreaterThan(0);
+  expect(charge("<sheetData><row/></sheetData>", 2)).toBe(2);
+  expect(charge("<sheetData/>", 2)).toBe(2);
+  expect(() => charge(xml(base + follow("XFE"), 'r="1"'), 0)).toThrow(ImportColumnOutOfRangeError);
+  expect(() => charge(xml(base, `${"r".repeat(2049)}="1"`), 0)).toThrow(ImportArchiveInvalidError);
+  expect(
+    charge(xml(base.replace("A1</f>", 'IF(t="array",1,2)</f>') + follow("C"), 'r="1"'), 0),
+  ).toBe(0);
+  for (const text of ["\xff", "<![CDATA[abc"])
+    expect(() => charge(xml(base.replace("A1</f>", text + "</f>"), 'r="1"'), 0)).toThrow(
+      ImportArchiveInvalidError,
+    );
+});
+it("decodes both byte orders and handles attributes independently from text", () => {
+  for (const le of [false, true])
+    expect(sheetJsText(encodeUtf16("abc", le ? [255, 254] : [254, 255], le))).toBe("abc");
+  const attr = ' name="' + "a".repeat(2050) + '"';
+  expect(boundXmlAttribute(attr)).toBe(' name=""');
+  expect(boundXmlAttribute(attr.trim())).toBe(attr.trim());
+  const a = '<c t="array"><f t="array">1</f></c>';
+  expect(sheetJsText(ooxmlReadBytes(Buffer.from(a)))).toBe(
+    '<c t="array"><f t="&#97;rray">1</f></c>',
+  );
+});
+it("accounts for trailing formulas and implicit paragraph ends", () => {
+  const file = packZipMembers({
+    "[Content_Types].xml": "<Types/>",
+    "sheet.xml": '<f t="shared" si="1">1',
+  });
+  expect(enforceActualImportArchiveLimit(file)).toBe(file);
+  const xml = (s: string) =>
+    enforceActualImportArchiveLimit(Buffer.from(`<office:document>${s}</office:document>`));
+  expect(xml("</text:p>")).toBeDefined();
+  expect(() => xml('<text:p a/b="1"/>')).toThrow(ImportArchiveInvalidError);
+});
+it("reports a workbook reader error separately from budget refusal", () => {
+  const file = packZipMembers({ "[Content_Types].xml": "<Types/>" });
+  expect(() => readBoundedWorkbook(file)).toThrow(/Unknown Namespace/i);
+});
+it("repairs multiple deferred lengths in a single copy of a compressed workbook", () => {
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[42]]), "S");
+  const bytes = new Uint8Array(
+    XLSX.write(wb, { type: "array", bookType: "xlsx", compression: true }),
+  );
+  const view = new DataView(bytes.buffer);
+  let at = view.getUint32(bytes.length - 6, true);
+  let count = 0;
+  while (view.getUint32(at, true) === 0x02014b50) {
+    const start = view.getUint32(at + 42, true);
+    if (view.getUint16(start + 8, true) === 8) {
+      view.setUint16(start + 6, 8, true);
+      view.setUint16(at + 8, 8, true);
+      view.setUint32(start + 22, 0, true);
+      count++;
+    }
+    at +=
+      46 +
+      view.getUint16(at + 28, true) +
+      view.getUint16(at + 30, true) +
+      view.getUint16(at + 32, true);
+  }
+  expect(count).toBeGreaterThan(1);
+  const original = bytes.slice();
+  expect(readBoundedWorkbook(bytes).Sheets.S!.A1.v).toBe(42);
+  expect(bytes).toEqual(original);
+});
+it("also validates attribute boundaries in auxiliary XML parts", () => {
+  const file = packZipMembers({
+    "[Content_Types].xml": "<Types/>",
+    "styles.xml": '<style a/b="1"/>',
+  });
+  expect(() => enforceActualImportArchiveLimit(file)).toThrow(ImportArchiveInvalidError);
 });

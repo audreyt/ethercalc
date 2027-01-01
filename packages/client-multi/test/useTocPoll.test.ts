@@ -303,12 +303,13 @@ describe('useTocPoll', () => {
     expect(polls).toBe(2);
 
     // Second poll hangs for 5 minutes (300_000ms): rest is capped at MAX_TOC_POLL_REST_MS (60s),
-    // which has already elapsed when the poll settles, so the very next tick polls promptly.
+    // and that rest only begins once the poll has settled.
     await vi.advanceTimersByTimeAsync(300_000);
     expect(polls).toBe(2);
     answer();
-    await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(DEFAULT_TOC_POLL_MS);
+    await vi.advanceTimersByTimeAsync(MAX_TOC_POLL_REST_MS - 1);
+    expect(polls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
     expect(polls).toBe(3);
   });
 
@@ -327,7 +328,7 @@ describe('useTocPoll', () => {
     foldr.id = 'r';
     renderHook(() => useTocPoll(foldr, vi.fn(), { nowFn: () => mono }));
 
-    // Tick 1 starts at mono=10_000; finishes 5_000ms later -> raw rest 100_000ms capped to 60_000ms.
+    // Tick 1 starts at mono=10_000; finishes 5_000ms later -> raw rest 95_000ms capped to 60_000ms.
     await vi.advanceTimersByTimeAsync(DEFAULT_TOC_POLL_MS);
     expect(polls).toBe(1);
     mono += 5_000;
@@ -336,15 +337,78 @@ describe('useTocPoll', () => {
     answer();
     await vi.advanceTimersByTimeAsync(0);
 
-    // At startedAt + 59_999 (mono = 69_999), still resting; at 70_000 (startedAt + 60_000), polls again!
-    mono = 10_000 + MAX_TOC_POLL_REST_MS - 1;
+    // At settledAt + 59_999 (mono = 74_999), still resting; at 75_000 (settledAt + 60_000), polls again!
+    mono = 15_000 + MAX_TOC_POLL_REST_MS - 1;
     await vi.advanceTimersByTimeAsync(DEFAULT_TOC_POLL_MS);
     expect(polls).toBe(1);
 
-    mono = 10_000 + MAX_TOC_POLL_REST_MS;
+    mono = 15_000 + MAX_TOC_POLL_REST_MS;
     await vi.advanceTimersByTimeAsync(DEFAULT_TOC_POLL_MS);
     expect(polls).toBe(2);
     answer();
+  });
+
+  /**
+   * Mounts the hook with fake timers on a room whose requests stay open. The
+   * function it returns lets `seconds` pass, answers the open request with
+   * `status`, and reports which request comes next and after how many seconds.
+   */
+  async function mountSlowRoom(): Promise<(seconds: number, status: number) => Promise<string>> {
+    let open: { resource: string; answer: (res: Response) => void } | undefined;
+    const foldr = new HackFoldr('', {
+      fetchImpl: (url) =>
+        new Promise<Response>((answer) => {
+          open = { resource: String(url).includes('csv.json') ? 'poll' : 'ping', answer };
+        }),
+    });
+    foldr.id = 'r';
+    renderHook(() => useTocPoll(foldr, vi.fn()));
+    await vi.advanceTimersByTimeAsync(DEFAULT_TOC_POLL_MS);
+
+    return async (seconds, status) => {
+      await vi.advanceTimersByTimeAsync(seconds * 1000);
+      open!.answer({ ok: status < 300, status, json: async () => [] as unknown } as Response);
+      open = undefined;
+      const settledAt = performance.now();
+      while (!open) await vi.advanceTimersToNextTimerAsync();
+      const { resource } = open as { resource: string };
+      return `${resource} after ${Math.round((performance.now() - settledAt) / 1000)}`;
+    };
+  }
+
+  it('doubles the rest cap for as long as polls stay slow, up to their full rest', async () => {
+    const settle = await mountSlowRoom();
+    for (const rest of [60, 120, 240, 480, 960, 1710, 1710]) {
+      expect(await settle(90, 200)).toBe(`poll after ${rest}`);
+    }
+  });
+
+  it('restores the rest cap on a prompt answer and on nothing else', async () => {
+    const settle = await mountSlowRoom();
+    expect(await settle(90, 200)).toBe('poll after 60');
+    expect(await settle(0, 503)).toBe('poll after 3');
+    expect(await settle(6, 204)).toBe('poll after 114');
+    expect(await settle(90, 200)).toBe('poll after 120');
+    expect(await settle(3, 204)).toBe('poll after 57');
+    expect(await settle(90, 200)).toBe('poll after 60');
+  });
+
+  it('counts a timed-out poll as running until the room promptly answers a ping', async () => {
+    const settle = await mountSlowRoom();
+    // The poll starts 600s before the prompt ping: in full, 11_400s of rest.
+    for (const rest of [60, 120, 240, 480, 960, 1920, 3840, 7680, 11_400, 11_400]) {
+      expect(await settle(60, 504)).toBe('ping after 3');
+      expect(await settle(0, 503)).toBe('ping after 3');
+      expect(await settle(525, 504)).toBe('ping after 3');
+      // A slow ping may have slipped in between two steps of the export.
+      expect(await settle(3.5, 200)).toBe('ping after 3');
+      expect(await settle(0, 200)).toBe(`poll after ${rest}`);
+    }
+  });
+
+  it('goes on polling while requests are refused promptly', async () => {
+    const settle = await mountSlowRoom();
+    for (let i = 0; i < 100; i++) expect(await settle(0.1, 502)).toBe('poll after 3');
   });
 
   it('keeps the poll interval when polls are answered promptly', async () => {

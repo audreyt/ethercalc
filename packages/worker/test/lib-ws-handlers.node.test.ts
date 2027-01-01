@@ -947,3 +947,43 @@ describe("WsContext wiring corners", () => {
     expect(frame.include_self).toBeUndefined();
   });
 });
+import { SiblingBusyError } from "../src/lib/snapshot-budget.ts";
+it("negotiates commit receipts and never echoes receipt ids to peers", async () => {
+  const edit = {
+    type: "execute",
+    room: "r",
+    user: "u",
+    cmdstr: "insertrow A1",
+    receipt: 9,
+  } as const;
+  for (const options of [{}, { authOk: false }, { applyOk: false }]) {
+    const { ctx, calls } = makeCtx(options);
+    await handleAskLog(ctx, { type: "ask.log", user: "u", room: "r", receipts: true });
+    expect(calls.replies.shift()).toMatchObject({ receipts: true });
+    await handleExecute(ctx, edit);
+    const accepted = !Object.keys(options).length;
+    expect(calls.replies).toEqual([
+      { type: "ignore", receipt: 9, outcome: accepted ? "stored" : "refused" },
+    ]);
+    expect(calls.broadcasts).toHaveLength(Number(accepted));
+    if (accepted) expect(calls.broadcasts[0]!.msg).not.toHaveProperty("receipt");
+  }
+  const { ctx, calls } = makeCtx();
+  const fail = (error: Error) => ({
+    ...ctx,
+    applyCommand: async () => {
+      throw error;
+    },
+  });
+  await handleExecute(fail(new SiblingBusyError()), edit);
+  await expect(handleExecute(fail(new Error("unknown")), edit)).rejects.toThrow("unknown");
+  await expect(
+    handleExecute(fail(new SiblingBusyError()), {
+      type: "execute",
+      room: "r",
+      user: "u",
+      cmdstr: "insertrow A1",
+    }),
+  ).rejects.toBeInstanceOf(SiblingBusyError);
+  expect(calls.replies).toEqual([{ type: "ignore", receipt: 9, outcome: "busy" }]);
+});

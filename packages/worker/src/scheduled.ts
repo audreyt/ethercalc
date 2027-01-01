@@ -44,7 +44,7 @@ import {
 } from './lib/cron.ts';
 import { withCronSchema } from './lib/d1-schema.ts';
 import type { Env } from './env.ts';
-import { roomStubForId } from './lib/do-dispatch.ts';
+import { isBusyStub, roomStubForId } from './lib/do-dispatch.ts';
 import { encodeRoom, isValidRoomName } from './lib/room-name.ts';
 
 /** Bound D1 reads, DO subrequests, and delete statements per invocation. */
@@ -85,9 +85,21 @@ export async function runScheduled(params: {
   const { due, keep } = pickDueTriggers(nowMinutes, rows);
 
   const fired: DueTrigger[] = [];
-  const dueRows = rows.filter(
-    (row: CronTriggerRow) => row.fire_at <= nowMinutes,
-  );
+  // Reserve the actual dispatch stub before deleting a due row. A local
+  // refusal cannot have sent mail. Never replay ambiguous remote failures.
+  const targets = new Map<CronTriggerRow, DurableObjectStub>();
+  const dueRows = rows.filter((row: CronTriggerRow) => {
+    if (row.fire_at > nowMinutes) return false;
+    if (!isValidRoomName(row.room) || !isValidCronCell(row.cell)) return true;
+    try {
+      const stub = roomStubForId(env, env.ROOM.idFromName(encodeRoom(row.room)));
+      if (isBusyStub(stub)) return false;
+      targets.set(row, stub);
+      return true;
+    } catch {
+      return false;
+    }
+  });
   if (dueRows.length === 0) return { due, keep, fired };
 
   const claim = db.prepare(
@@ -108,13 +120,12 @@ export async function runScheduled(params: {
   // and those rows are already claimed, so no later run would deliver them.
   const delivered = await Promise.all(
     claimedRows.map(async (row: CronTriggerRow) => {
-      if (!isValidRoomName(row.room) || !isValidCronCell(row.cell)) return false;
+      const stub = targets.get(row);
+      if (!stub) return false;
       try {
-        const id = env.ROOM.idFromName(encodeRoom(row.room));
-        const stub = roomStubForId(env, id);
         const cell = encodeURIComponent(row.cell);
         const response = await stub.fetch(
-          `https://do.local/_do/fire-trigger?cell=${cell}&room=${encodeURIComponent(row.room)}`,
+          `https://do.local/_do/fire-trigger?cell=${cell}&room=${encodeURIComponent(row.room)}&minute=${row.fire_at}`,
           { method: 'POST' },
         );
         return response.ok;
