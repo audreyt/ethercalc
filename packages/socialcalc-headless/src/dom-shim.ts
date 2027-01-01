@@ -55,6 +55,7 @@ export class HtmlSizeError extends Error {
 // is set for the duration of a single `withHtmlLimit` call and unlimited
 // outside of it.
 let htmlCharsLeft: number | undefined;
+let confineRaw: ((html: string) => string) | undefined;
 
 /**
  * Run a synchronous render whose nodes may serialize to about `limit`
@@ -63,14 +64,26 @@ let htmlCharsLeft: number | undefined;
  * writes it into every cell, so the size of the result is not bounded by the
  * size of the sheet; an over-size render is stopped with `HtmlSizeError`
  * instead of building the whole string first.
+ *
+ * Markup assigned to `innerHTML` is parsed by a browser as a fragment that
+ * cannot leave its element, whereas the shim just splices it in. `confine`
+ * is applied to every such string when it is serialized, which is the last
+ * moment its start and end are still known.
  */
-export function withHtmlLimit<T>(limit: number, render: () => T): T {
+export function withHtmlLimit<T>(
+  limit: number,
+  render: () => T,
+  confine?: (html: string) => string,
+): T {
   const previous = htmlCharsLeft;
+  const previousConfine = confineRaw;
   htmlCharsLeft = limit;
+  confineRaw = confine;
   try {
     return render();
   } finally {
     htmlCharsLeft = previous;
+    confineRaw = previousConfine;
   }
 }
 
@@ -113,11 +126,12 @@ export class ShimNode {
 
   get innerHTML(): string {
     if (this.text !== undefined) return escapeText(this.text);
-    if (this.raw) return this.raw;
+    if (this.raw) return confineRaw ? confineRaw(this.raw) : this.raw;
     return this.elems.map((e) => e.outerHTML).join('\n');
   }
   set innerHTML(v: string) {
-    this.raw = v;
+    // SocialCalc's `RenderCell` assigns a number for a `text-html` constant.
+    this.raw = String(v);
     this.text = undefined;
   }
 

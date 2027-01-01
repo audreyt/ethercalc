@@ -1269,6 +1269,60 @@ describe("session mutation CSRF boundary", () => {
   });
 });
 
+describe("image loads", () => {
+  const files = ["/images/sc_lock.png", "/favicon.ico", "/static/player.js"];
+  // The disk service of a standalone workerd calls every file octet-stream.
+  const ASSETS = {
+    fetch: async (request: Request) =>
+      files.includes(new URL(request.url).pathname)
+        ? new Response("file", { headers: { "Content-Type": "application/octet-stream" } })
+        : new Response("Not Found", { status: 404 }),
+  };
+  const get = (path: string, env: object, headers: Record<string, string>) =>
+    buildApp().fetch(new Request(`https://t.test${path}`, { headers }), { ...env, ASSETS } as never);
+  const asImage = { "Sec-Fetch-Dest": "image", Cookie: AUTH_COOKIE };
+
+  it.each(["/images/sc_lock.png", "/images/sc_lock.png?v=2", "/favicon.ico"])(
+    "serves %s",
+    async (path) => {
+      const response = await get(path, {}, asImage);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("file");
+    },
+  );
+
+  it.each([
+    "/_/other/csv",
+    "/_/other",
+    "/other",
+    "/other.csv",
+    "/images/other.csv",
+    "/favicon-other.png",
+    "/_new",
+    "/static/player.js",
+    `/socket.io/1/xhr-polling/${"0".repeat(32)}`,
+  ])("refuses %s before any room sees it", async (path) => {
+    const { env, calls } = makeFakeRoomNamespace(() => new Response("1"));
+    expect((await get(path, withAuth(env), asImage)).status).toBe(403);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("takes nothing from the rate-limit bucket", async () => {
+    const env = { ETHERCALC_RATELIMIT: "3600:1" };
+    const from = { "CF-Connecting-IP": "192.0.2.44" };
+    expect((await get("/images/sc_lock.png", env, { ...from, ...asImage })).status).toBe(200);
+    expect((await get("/other", env, { ...from, ...asImage })).status).toBe(403);
+    expect((await get("/robots.txt", env, from)).status).toBe(200);
+    expect((await get("/robots.txt", env, from)).status).toBe(429);
+  });
+
+  it.each(["document", "iframe", "empty"])("routes a %s request as before", async (dest) => {
+    const { env, calls } = makeFakeRoomNamespace(() => new Response("1"));
+    expect((await get("/other.csv", env, { "Sec-Fetch-Dest": dest })).status).toBe(200);
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe("global response hardening", () => {
   it("adds browser baseline headers without blocking documented framing", async () => {
     const { env } = makeFakeRoomNamespace(() => new Response());

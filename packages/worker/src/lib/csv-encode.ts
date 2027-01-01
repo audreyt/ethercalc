@@ -44,16 +44,23 @@ const CSV_SEP_DIRECTIVE = /^[\s\ufeff]*sep=/i;
 const CSV_NUMERIC = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 // Readers strip a leading U+FEFF as a byte-order mark.
 const CSV_LEADING_BOM = /^\uFEFF+/;
+// U+0000 is discarded by some readers and makes others guess BOM-less UTF-16.
+// Each match takes a NUL plus a capped run after it, so stripping works chunk
+// by chunk; a separate match for every NUL blows the heap on huge fields.
+// eslint-disable-next-line no-control-regex
+const CSV_NUL_SLICE = /\0[\s\S]{0,4095}/g;
 
 /**
  * Defang a single CSV field against formula/DDE injection. When a field
  * starts with a formula-trigger character (looking past leading U+FEFF BOMs)
  * and is not a plain number, prefix it with a single quote so spreadsheet apps
  * render it as literal text instead of evaluating formulas on download. Also
- * quotes triggers following `;`, `|`, tab, or line breaks.
+ * quotes triggers following `;`, `|`, tab, or line breaks. Every NUL is
+ * dropped up front, since one would mask a trigger (or `sep=`) from the checks.
  */
 export function neutralizeCSVFormula(field: string): string {
-  const safe = field.replace(CSV_INJECTION_INNER, (match, split: string, rest: string) => {
+  const text = field.replace(CSV_NUL_SLICE, (slice) => slice.split('\0').join(''));
+  const safe = text.replace(CSV_INJECTION_INNER, (match, split: string, rest: string) => {
     const visibleRest = rest.replace(CSV_LEADING_BOM, '');
     return CSV_NUMERIC.test(visibleRest) ? match : `${split}'${rest}`;
   });

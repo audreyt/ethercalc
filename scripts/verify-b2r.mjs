@@ -103,6 +103,16 @@ export const cases = [
   ['wipeDeletesKey', [1, 0], 1],
   ['wipeDeletesKey', [1, 1], 0],
   ['wipeDeletesKey', [1, 2], 0],
+  ['imageRequestAction', [0, 0, 0], 0],
+  ['imageRequestAction', [0, 1, 1], 0],
+  ['imageRequestAction', [1, 1, 1], 1],
+  ['imageRequestAction', [1, 0, 1], 2],
+  ['imageRequestAction', [1, 1, 0], 2],
+  ['imageRequestAction', [1, 0, 0], 2],
+  ['privateCopySanitizeMode', [0, 1], 1],
+  ['privateCopySanitizeMode', [1, 1], 0],
+  ['privateCopySanitizeMode', [0, 0], 0],
+  ['privateCopySanitizeMode', [1, 0], 0],
 ].map(([fn, args, expected]) => ({ fn, args, expected }));
 
 export const casesJson = JSON.stringify(cases);

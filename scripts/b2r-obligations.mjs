@@ -62,6 +62,13 @@ export const requiredLaws = [
   'wipe_public_unparented_allows_delete_all',
   'wipe_protected_never_deletes_tombstone',
   'wipe_protected_deletes_data',
+  'image_nonimage_passthrough',
+  'image_valid_asset_served',
+  'image_missing_asset_denied',
+  'image_nonimage_mime_denied',
+  'public_to_private_copy_sanitizes',
+  'private_to_private_copy_keeps',
+  'to_public_copy_keeps',
 ];
 
 // The first refuted law is the target given to b2r. We require the others too,
@@ -135,6 +142,24 @@ export const mutations = [
     find: 'Bool.and(Nat.is_le(accessKind, 1n),\n      Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n)))',
     replace: 'Bool.and(Nat.is_lt(accessKind, 1n),\n      Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n)))',
     refutes: ['wipe_public_unparented_allows_delete_all'],
+  },
+  {
+    name: 'allow missing image asset through',
+    find: 'choose(Bool.and(Nat.is_ge(assetOk, 1n), Nat.is_ge(isImageMime, 1n)), 1n, 2n))',
+    replace: 'choose(Bool.and(Nat.is_ge(assetOk, 1n), Nat.is_ge(isImageMime, 1n)), 1n, 0n))',
+    refutes: ['image_missing_asset_denied', 'image_nonimage_mime_denied'],
+  },
+  {
+    name: 'serve non-image asset on image fetch',
+    find: 'Bool.and(Nat.is_ge(assetOk, 1n), Nat.is_ge(isImageMime, 1n))',
+    replace: 'Nat.is_ge(assetOk, 1n)',
+    refutes: ['image_nonimage_mime_denied'],
+  },
+  {
+    name: 'skip sanitizing public-to-private copy',
+    find: 'choose(Bool.and(Nat.is_eq(sourceIsPrivate, 0n), Nat.is_ge(targetIsPrivate, 1n)), 1n, 0n)',
+    replace: 'choose(Bool.and(Nat.is_eq(sourceIsPrivate, 1n), Nat.is_ge(targetIsPrivate, 1n)), 1n, 0n)',
+    refutes: ['public_to_private_copy_sanitizes', 'private_to_private_copy_keeps'],
   },
 ];
 

@@ -288,8 +288,7 @@ describe('Phase 8 exports — HTML XSS sanitisation (text-html cells)', () => {
     // Every `<` in passed-through text is escaped, so neither payload's
     // markup reaches the browser (the `<script`/`<form`/`<input`/`<button`
     // checks above); what is left is inert text.
-    expect(body).toContain('&lt;script>alert(1)</script>spliced-text');
-    expect(body).toContain('&lt;form action="/_/other-room">');
+    expect(body).toContain('&lt;script>alert(1)spliced-text');
     expect(body).toContain('cdata-text');
     // A rejected duplicate takes every attribute of that name with it.
     expect(body).toContain('<a>dup-link</a>');
@@ -375,6 +374,29 @@ describe('Phase 8 exports — HTML sanitiser work limit', () => {
     const body = await res.text();
     expect(body.split('<hr>').length - 1).toBe(2000);
     expect(body.endsWith('</table>')).toBe(true);
+  });
+
+  it.each([
+    '<video></td></tr><tr><td>forged</td></tr><template>',
+    '</td></tr></tbody></table><!--',
+    '<table><video></table>',
+    '<table><table></table></table>',
+    "<a href='https://evil.test/?",
+    '<svg/><![CDATA[',
+    '<textarea>',
+    '<style>',
+    '<script>',
+    '<title>',
+    '<plaintext>',
+  ])('keeps %s inside its cell', async (html) => {
+    await setHtmlCells([html, 'real']);
+    const body = await (await request('GET', `/_/${TAGS_ROOM}/html`)).text();
+    expect(body).toMatch(/<\/td><\/tr>\n<tr><td [^<>]*>real<\/td><\/tr><\/tbody><\/table>$/);
+    expect(body).not.toContain('<!');
+    // Three rows: the one SocialCalc writes for column widths, and the sheet's two.
+    expect(body.split('<tr>').length - 1).toBe(3);
+    expect(body.split('</tr>').length - 1).toBe(3);
+    expect(body.split('<table').length).toBe(body.split('</table>').length);
   });
 
   it('refuses a document with more elements than the sanitiser may handle', async () => {

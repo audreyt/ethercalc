@@ -32,9 +32,10 @@ import {
   roomCreateLimitFromEnv,
 } from './lib/room-create-limit.ts';
 import { parseSessionCookie } from './lib/session.ts';
+import { core as sheetCore } from './lib/sheet-core.ts';
 import { sandstormBlocksMutation } from './lib/sandstorm-access.ts';
 import { registerAuth } from './routes/auth.ts';
-import { registerAssets, registerRoomCatchAll } from './routes/assets.ts';
+import { registerAssets, registerRoomCatchAll, serveAsset } from './routes/assets.ts';
 import { registerExports } from './routes/exports.ts';
 import { registerMultiSheetImport } from './routes/multi-import.ts';
 import { registerLegacySocketIo } from './routes/legacy-socketio.ts';
@@ -187,6 +188,21 @@ export function buildApp(): Hono<EtherCalcHonoEnv> {
       }
     }
     await next();
+  });
+  // A sheet's author picks the same-origin images (`img-src 'self'`) a cell
+  // shows, and an image request that got as far as a room, a legacy
+  // socket.io session or one of the limiters below would leave state behind
+  // that anybody can read back. Nothing but artwork is an image, so image
+  // loads are answered from ASSETS before any of those run. ASSETS decides,
+  // not the path: `/images/x.csv` and `/favicon-a.png` are room names.
+  app.use('*', async (c, next) => {
+    const isImageDest = c.req.header('Sec-Fetch-Dest') === 'image';
+    if (sheetCore.imageRequestAction(isImageDest, false, false) === 0) return next();
+    const asset = await serveAsset(c.env, c.req.path);
+    const isImageMime = asset.headers.get('Content-Type')?.startsWith('image/') === true;
+    return sheetCore.imageRequestAction(true, asset.ok, isImageMime) === 1
+      ? asset
+      : c.text('Forbidden', 403);
   });
   // Optional self-host abuse belt-and-suspenders (§13 Q7). Default off;
   // when `ETHERCALC_RATELIMIT` is set, apply a per-IP token bucket before

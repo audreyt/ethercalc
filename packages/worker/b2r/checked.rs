@@ -187,3 +187,15 @@ pub fn room_wipe_mode(access_kind: u64, has_acl: bool, has_parent: bool) -> u64 
 pub fn wipe_deletes_key(wipe_mode: u64, key_kind: u64) -> bool {
     kernel::wipe_deletes_key(wipe_mode, key_kind) == 1
 }
+
+/// Image-destination gate action: 0 pass-through, 1 serve static image, 2 deny 403.
+#[must_use]
+pub fn image_request_action(is_image_dest: bool, asset_ok: bool, is_image_mime: bool) -> u64 {
+    kernel::image_request_action(u64::from(is_image_dest), u64::from(asset_ok), u64::from(is_image_mime))
+}
+
+/// Whether copying a template must flatten untrusted formulas (public -> private).
+#[must_use]
+pub fn private_copy_sanitize_mode(source_is_private: bool, target_is_private: bool) -> bool {
+    kernel::private_copy_sanitize_mode(u64::from(source_is_private), u64::from(target_is_private)) == 1
+}

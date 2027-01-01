@@ -509,7 +509,7 @@ const mockExportCell = vi.fn<(coord: string) => unknown>((coord) =>
   coord === 'A1' ? { v: 1 } : null,
 );
 const mockExportCSV = vi.fn<() => string>(() => 'a,b\n1,2\n');
-const mockCreateSheetHTML = vi.fn<(limit?: number) => string>(
+const mockCreateSheetHTML = vi.fn<(limit?: number, confine?: (html: string) => string) => string>(
   () => '<table><tr><td>1</td></tr></table>',
 );
 
@@ -547,7 +547,8 @@ vi.mock('@ethercalc/socialcalc-headless', () => ({
       resetSiblingSheets: () => mockResetSibling(),
       addSiblingSheet: (name: string, save: string) => mockAddSibling(name, save),
       recalc: () => mockRecalc(),
-      createSheetHTML: (limit?: number) => mockCreateSheetHTML(limit),
+      createSheetHTML: (limit?: number, confine?: (html: string) => string) =>
+        mockCreateSheetHTML(limit, confine),
     };
   },
 }));
@@ -2094,7 +2095,18 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
     expect(await res.text()).toBe('<table><tr><td>1</td></tr></table>');
-    expect(mockCreateSheetHTML).toHaveBeenCalledWith(64 * 1024 * 1024);
+    expect(mockCreateSheetHTML).toHaveBeenCalledWith(64 * 1024 * 1024, expect.any(Function));
+  });
+
+  it('GET /_do/html confines each cell, within one tag budget per export', async () => {
+    const half = '</x>'.repeat(500_000);
+    const render = (cells: string[]) => {
+      mockCreateSheetHTML.mockImplementationOnce((_limit, confine) => cells.map(confine!).join('|'));
+      return room.fetch(new Request('https://do/_do/html'));
+    };
+    expect(await (await render(['a</td>', '<table>'])).text()).toBe('a|<table></table>');
+    expect((await render([half, half, '<b>'])).status).toBe(413);
+    expect((await render([half, half])).status).toBe(200);
   });
 
   it('GET /_do/html answers 413 when the export exceeds its size limit', async () => {

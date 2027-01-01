@@ -204,4 +204,29 @@ export const core = {
     );
     return integer(decision, 0, 1) === 1;
   },
+
+  /**
+   * Image-destination request gate (ANT-2026-5S7H8BK6):
+   * 0 pass-through, 1 serve static image asset, 2 deny (403 Forbidden).
+   */
+  imageRequestAction(isImageDest: boolean, assetOk: boolean, isImageMime: boolean): 0 | 1 | 2 {
+    const action = wasm.image_request_action(
+      Number(isImageDest),
+      Number(assetOk),
+      Number(isImageMime),
+    );
+    return integer(action, 0, 2) as 0 | 1 | 2;
+  },
+
+  /**
+   * Whether copying a template must flatten untrusted formulas and constants
+   * (public/unknown source copied to private target, ANT-2026-YTCUADOW).
+   */
+  privateCopySanitizeMode(sourceIsPrivate: boolean, targetIsPrivate: boolean): boolean {
+    const decision = wasm.private_copy_sanitize_mode(
+      Number(sourceIsPrivate),
+      Number(targetIsPrivate),
+    );
+    return integer(decision, 0, 1) === 1;
+  },
 };

@@ -72,6 +72,7 @@ import { neutralizeCSVDocument } from "./lib/csv-encode.ts";
 import { parseCSV } from "./lib/csv-parse.ts";
 import { parseSendemail } from "./lib/email.ts";
 import { formdataSiblingRoom } from "./lib/formdata-sibling.ts";
+import { confineCellHtml, MAX_HTML_EXPORT_ELEMENTS } from "./lib/html-sanitize.ts";
 import { verifyMigrateToken } from "./lib/migrate-auth.ts";
 import { csvToMarkdown } from "./lib/md.ts";
 import { getMaxSubsheetIndex } from "./lib/multi-sheet-import.ts";
@@ -525,7 +526,7 @@ export class RoomDO implements DurableObject {
       return this.#postPitrTouch(roomName);
     }
     if (path === "/_do/snapshot") {
-      if (request.method === "GET") return this.#getSnapshot();
+      if (request.method === "GET") return this.#getSnapshot(uid);
       if (request.method === "PUT") return this.#putSnapshot(request, roomName);
     }
     if (path === "/_do/log" && request.method === "GET") {
@@ -1306,14 +1307,24 @@ export class RoomDO implements DurableObject {
     return jsonResponse({ exists: true, updatedAt });
   }
 
-  async #getSnapshot(): Promise<Response> {
+  async #getSnapshot(uid: string | null = null): Promise<Response> {
     // Fast path: single-key. Small snapshots stay materialized (they
     // fit under CF's 96 MB DO-response body ceiling with plenty of
     // headroom).
     const single = await this.#state.storage.get<string>(STORAGE_KEYS.snapshot);
-    if (typeof single === "string") return plainResponse(single);
+    if (typeof single === "string") {
+      const sourcePrivate = (await this.#effectiveAccess(uid)).isPrivate;
+      return new Response(single, {
+        status: 200,
+        headers: {
+          "Content-Type": PLAIN_TEXT,
+          "X-EC-Source-Private": sourcePrivate ? "1" : "0",
+        },
+      });
+    }
     const meta = await readSnapshotMeta(this.#state.storage);
     if (meta === null) return notFound();
+    const sourcePrivate = (await this.#effectiveAccess(uid)).isPrivate;
     // Chunked path: stream the reassembled save. Materializing a 148 MB
     // string into a Response body hits workerd's DO-response-size limit
     // (empirically ~96 MB on the paid plan); a streamed body bypasses
@@ -1351,7 +1362,10 @@ export class RoomDO implements DurableObject {
         i += 1;
       },
     });
-    const headers: Record<string, string> = { "Content-Type": PLAIN_TEXT };
+    const headers: Record<string, string> = {
+      "Content-Type": PLAIN_TEXT,
+      "X-EC-Source-Private": sourcePrivate ? "1" : "0",
+    };
     if (typeof meta.bytes === "number") {
       headers["Content-Length"] = String(meta.bytes);
     }
@@ -1906,8 +1920,11 @@ export class RoomDO implements DurableObject {
 
   async #getHtml(uid: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
+    // Every element the export is allowed may bring a start tag and an end tag.
+    const budget = { tags: 2 * MAX_HTML_EXPORT_ELEMENTS };
     try {
-      return textResponse(ss.createSheetHTML(MAX_HTML_EXPORT_CHARS), TEXT_HTML);
+      const html = ss.createSheetHTML(MAX_HTML_EXPORT_CHARS, (cell) => confineCellHtml(cell, budget));
+      return textResponse(html, TEXT_HTML);
     } catch (error) {
       if (!(error instanceof HtmlSizeError)) throw error;
       return plainResponse("html export exceeds resource limits", 413);

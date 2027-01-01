@@ -497,6 +497,14 @@ describe('SocialCalc runtime boundaries', () => {
     expect(sheet.createSheetHTML()).toContain('id="cell_A1100"');
   });
 
+  it('hands the markup of each cell to confineCell as a string of its own', () => {
+    const sheet = createSpreadsheet();
+    sheet.executeCommand('set A1 text th a</td>\nset B1 constant th 0 0\nset C1 text t <b>');
+    const confined = sheet.createSheetHTML(Infinity, (cell) => `[${cell.replace('</td>', '')}]`);
+    expect(confined).toMatch(/>\[a\]<\/td>\n<td [^>]*>\[0\]<\/td>\n<td [^>]*>\[&lt;b&gt;\]<\/td>/);
+    expect(sheet.createSheetHTML()).toContain('>a</td></td>');
+  });
+
   it('ignores malformed saved cell coordinates without affecting other sheets', () => {
     const seed = createSpreadsheet().createSpreadsheetSave();
     const incoming = seed.replace('sheet:c:1:r:1\n', 'sheet:c:1:r:1\ncell:__proto__:e:foreign\n');

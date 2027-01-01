@@ -236,3 +236,14 @@ fn protected_room_wipe_decisions() {
     assert!(!sheet::wipe_deletes_key(1, 1));
     assert!(!sheet::wipe_deletes_key(1, 2));
 }
+
+#[test]
+fn image_gate_and_private_copy_decisions() {
+    assert_eq!(sheet::image_request_action(false, false, false), 0);
+    assert_eq!(sheet::image_request_action(true, true, true), 1);
+    assert_eq!(sheet::image_request_action(true, false, true), 2);
+    assert_eq!(sheet::image_request_action(true, true, false), 2);
+    assert!(sheet::private_copy_sanitize_mode(false, true));
+    assert!(!sheet::private_copy_sanitize_mode(true, true));
+    assert!(!sheet::private_copy_sanitize_mode(false, false));
+}

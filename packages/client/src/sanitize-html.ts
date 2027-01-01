@@ -24,9 +24,27 @@ export interface PurifyLike {
   sanitize: (dirty: string, config?: Record<string, unknown>) => string;
 }
 
+/** DOMPurify when asked for the cleaned `<body>` of its inert document. */
+export interface PurifyToDomLike {
+  sanitize: (dirty: string, config: Record<string, unknown> & { RETURN_DOM: true }) => Node;
+}
+
+/** What a SocialCalc sheet records about the origin of a cell's text. */
+export interface CellSourceSheet {
+  cells: Record<string, { datatype?: string | null; textvalueformat?: number } | undefined>;
+  attribs: { defaulttextvalueformat?: number };
+  valueformats: Array<string | undefined>;
+}
+
 /** Just the slice of `window.SocialCalc` this module touches. */
 export interface SecurityPolicyHost {
   sanitizeHTML?: (raw: string) => string;
+  FormatValueForDisplay?: (
+    sheet: CellSourceSheet,
+    value: unknown,
+    coord: string,
+    linkstyle?: unknown,
+  ) => string;
   Callbacks?: {
     untrustedContent?: boolean;
     securityPolicy?: {
@@ -302,4 +320,48 @@ export function installSecurityPolicy(host: SecurityPolicyHost, purify: PurifyLi
   }
 
   return true;
+}
+
+/** True for a formula's result and for a value a `text-custom:` template wraps. */
+function isComputedText(sheet: CellSourceSheet, coord: string): boolean {
+  const cell = sheet.cells[coord];
+  if (cell?.datatype === 'f') return true;
+  const format =
+    sheet.valueformats[Number(cell?.textvalueformat)] ||
+    sheet.valueformats[Number(sheet.attribs.defaulttextvalueformat)];
+  return format?.startsWith('text-custom:') === true;
+}
+
+/**
+ * Stop computed cells from fetching images.
+ *
+ * Formulas and formats are written by a sheet's author, yet they are
+ * evaluated on values that only the viewer is allowed to read. Were the
+ * browser to request the images they produce, which addresses it asked for
+ * and how often would tell those values to anyone able to watch the server:
+ * a room that got loaded, a rate-limit bucket, plain load. A computed image
+ * is therefore drawn without a request — a `data:` source is kept, one of
+ * our icons is taken from `artwork` (`images/<file>` → `data:` URL) — and
+ * every other one is replaced by its text. Images typed straight into a
+ * cell still load; the Worker answers those from static artwork only.
+ */
+export function installComputedImagePolicy(
+  host: SecurityPolicyHost,
+  purify: PurifyToDomLike,
+  artwork: ReadonlyMap<string, string>,
+): void {
+  const format = host.FormatValueForDisplay;
+  if (!format) return;
+  host.FormatValueForDisplay = (sheet, value, coord, linkstyle) => {
+    const html = format(sheet, value, coord, linkstyle);
+    if (!/<img/i.test(html) || !isComputedText(sheet, coord)) return html;
+    const body = purify.sanitize(html, { ...TEXT_HTML_SANITIZE_CONFIG, RETURN_DOM: true }) as Element;
+    for (const image of body.querySelectorAll<HTMLImageElement>('img[src]:not([src^="data:"])')) {
+      const src = image.getAttribute('src')!;
+      const inline = artwork.get(/(?:images|static)\/[^/?#]+(?=[?#]|$)/.exec(src)?.[0] ?? '');
+      if (inline) image.setAttribute('src', inline);
+      else image.replaceWith(image.alt || image.title || src);
+    }
+    return body.innerHTML;
+  };
 }

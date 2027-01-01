@@ -32,6 +32,8 @@ export!(final_row(size, quoted, last));
 export!(repeated(spent, rows, cols));
 export!(room_wipe_mode(access_kind, has_acl, has_parent));
 export!(wipe_deletes_key(wipe_mode, key_kind));
+export!(image_request_action(is_image_dest, asset_ok, is_image_mime));
+export!(private_copy_sanitize_mode(source_is_private, target_is_private));
 
 // Each count is positive. Custom JS limits may be fractional or unbounded.
 // In particular, rows * columns need not fit a 32-bit word.

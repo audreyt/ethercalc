@@ -409,3 +409,46 @@ law wipe_protected_never_deletes_tombstone:
 law wipe_protected_deletes_data:
   for +wipeMode: Nat
   {K.wipeDeletesKey(wipeMode, 0n) == 1n : Nat}
+
+# Image-destination requests must never reach rooms or limiters (ANT-2026-5S7H8BK6).
+law image_nonimage_passthrough:
+  for +assetOk: Nat
+  for +isImageMime: Nat
+  {K.imageRequestAction(0n, assetOk, isImageMime) == 0n : Nat}
+
+law image_valid_asset_served:
+  for +isImageDest: Nat
+  for +assetOk: Nat
+  for +isImageMime: Nat
+  for hd: {Nat.is_ge(isImageDest, 1n) == True{} : Bool}
+  for ha: {Nat.is_ge(assetOk, 1n) == True{} : Bool}
+  for hm: {Nat.is_ge(isImageMime, 1n) == True{} : Bool}
+  {K.imageRequestAction(isImageDest, assetOk, isImageMime) == 1n : Nat}
+
+law image_missing_asset_denied:
+  for +isImageDest: Nat
+  for +isImageMime: Nat
+  for hd: {Nat.is_ge(isImageDest, 1n) == True{} : Bool}
+  {K.imageRequestAction(isImageDest, 0n, isImageMime) == 2n : Nat}
+
+law image_nonimage_mime_denied:
+  for +isImageDest: Nat
+  for +assetOk: Nat
+  for hd: {Nat.is_ge(isImageDest, 1n) == True{} : Bool}
+  {K.imageRequestAction(isImageDest, assetOk, 0n) == 2n : Nat}
+
+# Public-to-private template copies must flatten untrusted formulas (ANT-2026-YTCUADOW).
+law public_to_private_copy_sanitizes:
+  for +targetIsPrivate: Nat
+  for ht: {Nat.is_ge(targetIsPrivate, 1n) == True{} : Bool}
+  {K.privateCopySanitizeMode(0n, targetIsPrivate) == 1n : Nat}
+
+law private_to_private_copy_keeps:
+  for +sourceIsPrivate: Nat
+  for +targetIsPrivate: Nat
+  for hs: {Nat.is_ge(sourceIsPrivate, 1n) == True{} : Bool}
+  {K.privateCopySanitizeMode(sourceIsPrivate, targetIsPrivate) == 0n : Nat}
+
+law to_public_copy_keeps:
+  for +sourceIsPrivate: Nat
+  {K.privateCopySanitizeMode(sourceIsPrivate, 0n) == 0n : Nat}

@@ -306,12 +306,17 @@ export class HeadlessSpreadsheet {
   }
   /**
    * Render the sheet as an HTML table. With `limit`, the render is stopped
-   * with `HtmlSizeError` once the markup passes that many characters.
+   * with `HtmlSizeError` once the markup passes that many characters. With
+   * `confineCell`, each cell's raw HTML markup is passed through it before
+   * being spliced into the cell's `<td>`.
    */
-  createSheetHTML(limit = Number.POSITIVE_INFINITY): string {
+  createSheetHTML(
+    limit = Number.POSITIVE_INFINITY,
+    confineCell?: (html: string) => string,
+  ): string {
     try {
       return withSharedRecalcBudget(this.#SC, () =>
-        withHtmlLimit(limit, () => this.#ss.CreateSheetHTML()),
+        withHtmlLimit(limit, () => this.#ss.CreateSheetHTML(), confineCell),
       );
     } catch (error) {
       if (error instanceof FormatLimitError) throw new HtmlSizeError();

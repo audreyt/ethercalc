@@ -107,4 +107,14 @@ describe('sheet scalar boundary', () => {
     vi.spyOn(raw, 'wipe_deletes_key').mockReturnValue(2);
     expect(() => core.wipeDeletesKey(1, 1)).toThrow(RangeError);
   });
+
+  it('decides image-destination admission and private-copy sanitization through Wasm', () => {
+    expect(core.imageRequestAction(false, false, false)).toBe(0);
+    expect(core.imageRequestAction(true, true, true)).toBe(1);
+    expect(core.imageRequestAction(true, false, true)).toBe(2);
+    expect(core.imageRequestAction(true, true, false)).toBe(2);
+    expect(core.privateCopySanitizeMode(false, true)).toBe(true);
+    expect(core.privateCopySanitizeMode(true, true)).toBe(false);
+    expect(core.privateCopySanitizeMode(false, false)).toBe(false);
+  });
 });

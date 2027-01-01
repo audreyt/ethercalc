@@ -114,6 +114,21 @@ describe('neutralizeCSVFormula', () => {
     expect(neutralizeCSVFormula('a\uFEFF=1+1')).toBe('a\uFEFF=1+1');
   });
 
+  it('strips NUL, which readers discard, ahead of the trigger checks', () => {
+    expect(neutralizeCSVFormula('\0=1+1')).toBe("'=1+1");
+    expect(neutralizeCSVFormula('\0\0\uFEFF\0=1+1')).toBe("'\uFEFF=1+1");
+    expect(neutralizeCSVFormula('x;\0=A5')).toBe("x;'=A5");
+    expect(neutralizeCSVFormula('x;"\0"\0=A5')).toBe('x;""\'=A5');
+    // A NUL beside every character makes the bytes decode as UTF-16.
+    expect(neutralizeCSVFormula('\0=\0A\x005\0')).toBe("'=A5");
+    expect(neutralizeCSVFormula('a,\0=\0A\x005\0\n\0')).toBe('a,=A5\n');
+    expect(neutralizeCSVFormula('\0-\x005')).toBe('-5');
+    expect(neutralizeCSVFormula('\0')).toBe('');
+    // Fields that span several slices.
+    expect(neutralizeCSVFormula(`${'\0'.repeat(10_000)}=A5`)).toBe("'=A5");
+    expect(neutralizeCSVFormula('\0a \n'.repeat(5_000))).toBe('a \n'.repeat(5_000));
+  });
+
   it('leaves plain numbers (including signed/scientific) untouched', () => {
     expect(neutralizeCSVFormula('-5')).toBe('-5');
     expect(neutralizeCSVFormula('+3.14')).toBe('+3.14');
@@ -188,6 +203,7 @@ describe('neutralizeCSVDocument', () => {
     expect(neutralizeCSVDocument('"sep=;\nx"\n')).toBe('"\'sep=;\nx"\n');
     expect(neutralizeCSVDocument('\ufeffsep=;\n')).toBe("'\ufeffsep=;\n");
     expect(neutralizeCSVDocument(' sep=;\n')).toBe("' sep=;\n");
+    expect(neutralizeCSVDocument('\0s\0ep=Z\nxZ=A5\n')).toBe("'sep=Z\nxZ=A5\n");
   });
 
   it('only treats sep= as a directive at the very start of the document', () => {

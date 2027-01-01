@@ -37,6 +37,8 @@ import { doFetch } from '../lib/do-dispatch.ts';
 import { enrichLoadClipboard, isBannedWikiFormat, isLoadClipboard } from '../lib/loadclipboard.ts';
 import { isViewerRequest } from '../lib/live-rooms.ts';
 import { verifyMigrateToken } from '../lib/migrate-auth.ts';
+import { core as sheetCore } from '../lib/sheet-core.ts';
+import { flattenUntrustedTemplateLine } from '../lib/template-sanitize.ts';
 import { parsePitrRequest } from '../lib/pitr.ts';
 import { shouldDisableRoomIndex } from '../lib/room-index-access.ts';
 import { encodeRoom, encodeRoomPath, generateRoomId, isValidRoomName } from '../lib/room-name.ts';
@@ -186,30 +188,72 @@ async function readBodyBytes(request: Request): Promise<Uint8Array> {
  */
 function privateInitBody(
   snapshot: ReadableStream<Uint8Array> | null,
-  acl: { owner: string; readers: string[]; writers: string[] },
-): BodyInit {
-  if (snapshot === null) return JSON.stringify({ snapshot: '', acl });
-  const encoder = new TextEncoder();
+  acl: { readonly owner: string; readonly readers: readonly string[]; readonly writers: readonly string[] },
+  sanitizeUntrusted = false,
+): string | ReadableStream<Uint8Array> {
+  if (!snapshot) return JSON.stringify({ snapshot: '', acl });
   const decoder = new TextDecoder();
-  // A streaming decode never splits a character, so each piece can be
-  // escaped on its own.
+  const encoder = new TextEncoder();
   const escaped = (text: string): string => JSON.stringify(text).slice(1, -1);
+  if (!sanitizeUntrusted) {
+    return snapshot.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"snapshot":"'));
+        },
+        transform(chunk, controller) {
+          controller.enqueue(
+            encoder.encode(escaped(decoder.decode(chunk, { stream: true }))),
+          );
+        },
+        flush(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `${escaped(decoder.decode())}","acl":${JSON.stringify(acl)}}`,
+            ),
+          );
+        },
+      }),
+    );
+  }
+  let pending = '';
+  let emittedAny = false;
+  const emitLine = (
+    controller: TransformStreamDefaultController<Uint8Array>,
+    line: string,
+  ): void => {
+    const clean = flattenUntrustedTemplateLine(line);
+    if (clean === null) return;
+    const prefix = emittedAny ? '\\n' : '';
+    emittedAny = true;
+    controller.enqueue(encoder.encode(`${prefix}${escaped(clean)}`));
+  };
   return snapshot.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       start(controller) {
         controller.enqueue(encoder.encode('{"snapshot":"'));
       },
       transform(chunk, controller) {
-        controller.enqueue(
-          encoder.encode(escaped(decoder.decode(chunk, { stream: true }))),
-        );
+        pending += decoder.decode(chunk, { stream: true });
+        let nl = pending.indexOf('\n');
+        while (nl !== -1) {
+          emitLine(controller, pending.slice(0, nl));
+          pending = pending.slice(nl + 1);
+          nl = pending.indexOf('\n');
+        }
       },
       flush(controller) {
-        controller.enqueue(
-          encoder.encode(
-            `${escaped(decoder.decode())}","acl":${JSON.stringify(acl)}}`,
-          ),
-        );
+        pending += decoder.decode();
+        let nl = pending.indexOf('\n');
+        while (nl !== -1) {
+          emitLine(controller, pending.slice(0, nl));
+          pending = pending.slice(nl + 1);
+          nl = pending.indexOf('\n');
+        }
+        if (pending.length > 0 || emittedAny) {
+          emitLine(controller, pending);
+        }
+        controller.enqueue(encoder.encode(`","acl":${JSON.stringify(acl)}}`));
       },
     }),
   );
@@ -351,6 +395,8 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     // A missing template still yields a private room, matching the
     // blank-room fallback of the public copy route above.
     const snapshot = snapshotRes.status === 404 ? null : snapshotRes.body;
+    const sourceIsPrivate = snapshotRes.headers.get('X-EC-Source-Private') === '1';
+    const sanitizeUntrusted = sheetCore.privateCopySanitizeMode(sourceIsPrivate, true);
     const newRoom = generateRoomId();
     const initRes = await doFetch(
       c.env,
@@ -358,11 +404,15 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
       '/_do/init-private',
       {
         method: 'POST',
-        body: privateInitBody(snapshot, {
-          owner: principal.uid,
-          readers: [],
-          writers: [],
-        }),
+        body: privateInitBody(
+          snapshot,
+          {
+            owner: principal.uid,
+            readers: [],
+            writers: [],
+          },
+          sanitizeUntrusted,
+        ),
         headers: { 'Content-Type': 'application/json' },
       },
       principal,
