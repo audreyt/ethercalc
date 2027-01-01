@@ -30,6 +30,8 @@ export!(columns_after(columns, event));
 export!(field_after(size, event));
 export!(final_row(size, quoted, last));
 export!(repeated(spent, rows, cols));
+export!(room_wipe_mode(access_kind, has_acl, has_parent));
+export!(wipe_deletes_key(wipe_mode, key_kind));
 
 // Each count is positive. Custom JS limits may be fractional or unbounded.
 // In particular, rows * columns need not fit a 32-bit word.

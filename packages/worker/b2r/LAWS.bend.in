@@ -360,3 +360,52 @@ law text_field_table_exact:
   {K.fieldAfter(n, e) == Nat.add(
     Nat.mul(n, Nat.sub(K.fieldAfter(1n, e), K.fieldAfter(0n, e))),
     K.fieldAfter(0n, e)) : Nat}
+
+# Protected rooms (private, malformed access, ACL-bearing, or parented children)
+# must never use storage.deleteAll(), which unlinks the SQLite file before any
+# follow-up tombstone put() can commit.
+law wipe_private_preserves_tombstone:
+  for +hasAcl: Nat
+  for +hasParent: Nat
+  {K.roomWipeMode(2n, hasAcl, hasParent) == 1n : Nat}
+
+law wipe_nonpublic_preserves_tombstone:
+  for +accessKind: Nat
+  for +hasAcl: Nat
+  for +hasParent: Nat
+  for h: {Nat.is_ge(accessKind, 2n) == True{} : Bool}
+  {K.roomWipeMode(accessKind, hasAcl, hasParent) == 1n : Nat}
+
+law wipe_parented_preserves_tombstone:
+  for +accessKind: Nat
+  for +hasAcl: Nat
+  for +hasParent: Nat
+  for h: {Nat.is_ge(hasParent, 1n) == True{} : Bool}
+  {K.roomWipeMode(accessKind, hasAcl, hasParent) == 1n : Nat}
+
+law wipe_acl_preserves_tombstone:
+  for +accessKind: Nat
+  for +hasAcl: Nat
+  for +hasParent: Nat
+  for h: {Nat.is_ge(hasAcl, 1n) == True{} : Bool}
+  {K.roomWipeMode(accessKind, hasAcl, hasParent) == 1n : Nat}
+
+# Positive path: unparented public rooms with no ACL still reclaim disk space
+# via deleteAll().
+law wipe_public_unparented_allows_delete_all:
+  for +accessKind: Nat
+  for h: {Nat.is_le(accessKind, 1n) == True{} : Bool}
+  {K.roomWipeMode(accessKind, 0n, 0n) == 0n : Nat}
+
+# During a protected wipe, tombstone metadata (1) and meta:updated_at (2) are
+# never deleted by the scan, while data keys (0) are always deleted.
+law wipe_protected_never_deletes_tombstone:
+  for +wipeMode: Nat
+  for +keyKind: Nat
+  for hm: {Nat.is_ge(wipeMode, 1n) == True{} : Bool}
+  for hk: {Nat.is_ge(keyKind, 1n) == True{} : Bool}
+  {K.wipeDeletesKey(wipeMode, keyKind) == 0n : Nat}
+
+law wipe_protected_deletes_data:
+  for +wipeMode: Nat
+  {K.wipeDeletesKey(wipeMode, 0n) == 1n : Nat}

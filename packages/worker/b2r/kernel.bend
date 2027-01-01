@@ -120,3 +120,27 @@ def workbookRefusal(cells: Nat, merged: Nat, text: Nat, grid: Nat, +cellCap: Nat
     choose(Nat.is_le(merged, cellCap),
       choose(Nat.is_le(text, textCap),
         choose(Nat.is_le(grid, gridCap), 0n, 4n), 3n), 2n), 1n)
+
+# Room wipe mode for RoomDO.#deleteAllAndUnindex:
+#   accessKind: 0 absent, 1 public, 2 private, 3+ other/malformed
+#   hasAcl:     0 absent, 1+ present
+#   hasParent:  0 absent, 1+ present
+# Returns 0 to permit storage.deleteAll() (unparented public room with no ACL),
+# or 1 to require crash-safe tombstone-preserving deletion (NEVER deleteAll()).
+def roomWipeMode(accessKind: Nat, hasAcl: Nat, hasParent: Nat) -> Nat:
+  choose(
+    Bool.and(Nat.is_le(accessKind, 1n),
+      Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n))),
+    0n,
+    1n)
+
+# Per-key wipe deletion rule:
+#   wipeMode: 0 public (deleteAll), 1+ protected tombstone-preserving wipe
+#   keyKind:  0 data key (snapshot, chunks, log, audit, chat, ecell, other)
+#             1 tombstone metadata (meta:access, meta:acl, meta:parent,
+#               meta:next_child_index, meta:group)
+#             2 meta:updated_at (kept stale until wipe finishes so crash retries)
+# Returns 1 iff this key may be deleted during the wipe scan.
+def wipeDeletesKey(wipeMode: Nat, keyKind: Nat) -> Nat:
+  choose(Nat.is_eq(wipeMode, 0n), 1n,
+    choose(Nat.is_eq(keyKind, 0n), 1n, 0n))

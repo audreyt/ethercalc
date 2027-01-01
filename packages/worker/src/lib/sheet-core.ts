@@ -178,4 +178,30 @@ export const core = {
     const event = wasm.final_row(count(bytes.length), Number(quoted), bytes.at(-1) ?? 0);
     return integer(event, 0, 1) === 1;
   },
+
+  /**
+   * Whether wiping a room must preserve its tombstone (1) instead of calling
+   * `storage.deleteAll()` (0). Access kinds: 0 absent, 1 public, 2 private,
+   * 3 malformed/other. Only the literal `0` permits `deleteAll()`.
+   */
+  roomWipeMode(accessKind: number, hasAcl: boolean, hasParent: boolean): 0 | 1 {
+    const mode = wasm.room_wipe_mode(
+      integer(accessKind, 0, 3),
+      Number(hasAcl),
+      Number(hasParent),
+    );
+    return integer(mode, 0, 1) as 0 | 1;
+  },
+
+  /**
+   * Whether a key of `keyKind` (0 data, 1 tombstone metadata, 2 `meta:updated_at`)
+   * should be deleted during a wipe with `wipeMode`. Only `1` permits deletion.
+   */
+  wipeDeletesKey(wipeMode: 0 | 1, keyKind: number): boolean {
+    const decision = wasm.wipe_deletes_key(
+      integer(wipeMode, 0, 1),
+      integer(keyKind, 0, 2),
+    );
+    return integer(decision, 0, 1) === 1;
+  },
 };

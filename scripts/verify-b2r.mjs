@@ -91,6 +91,18 @@ export const cases = [
   ['quotedAfter', [1, 5], 1],
   ['columnsAfter', [7, 5], 1],
   ['fieldAfter', [9, 5], 0],
+  ['roomWipeMode', [0, 0, 0], 0],
+  ['roomWipeMode', [1, 0, 0], 0],
+  ['roomWipeMode', [2, 0, 0], 1],
+  ['roomWipeMode', [3, 0, 0], 1],
+  ['roomWipeMode', [0, 1, 0], 1],
+  ['roomWipeMode', [0, 0, 1], 1],
+  ['roomWipeMode', [1, 0, 1], 1],
+  ['wipeDeletesKey', [0, 0], 1],
+  ['wipeDeletesKey', [0, 1], 1],
+  ['wipeDeletesKey', [1, 0], 1],
+  ['wipeDeletesKey', [1, 1], 0],
+  ['wipeDeletesKey', [1, 2], 0],
 ].map(([fn, args, expected]) => ({ fn, args, expected }));
 
 export const casesJson = JSON.stringify(cases);

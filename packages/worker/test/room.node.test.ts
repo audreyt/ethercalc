@@ -109,15 +109,22 @@ function fakeStorage(record: FakeStorageRecord): DurableObjectStorage {
     },
     async list(opts?: {
       prefix?: string;
+      startAfter?: string;
       end?: string;
       reverse?: boolean;
       limit?: number;
     }): Promise<Map<string, unknown>> {
       const out = new Map<string, unknown>();
       const prefix = opts?.prefix ?? '';
+      const startAfter = opts?.startAfter;
       const end = opts?.end;
       let keys = Array.from(m.keys())
-        .filter((k) => k.startsWith(prefix) && (end === undefined || k < end))
+        .filter(
+          (k) =>
+            k.startsWith(prefix) &&
+            (startAfter === undefined || k > startAfter) &&
+            (end === undefined || k < end),
+        )
         .sort();
       if (opts?.reverse) keys.reverse();
       if (opts?.limit !== undefined) keys = keys.slice(0, opts.limit);
@@ -11686,5 +11693,138 @@ describe('RoomDO — save bodies in flight across the isolate', () => {
     }
     expect(record.map.get(STORAGE_KEYS.snapshot)).toBe('SAVE-2');
     expect(record.map.get(STORAGE_KEYS.metaParent)).toBe('parent');
+  });
+});
+
+describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', () => {
+  it('never calls deleteAll() during private TTL expiry and survives a mid-wipe crash', async () => {
+    const record: FakeStorageRecord = { map: new Map(), alarm: null };
+    markPrivate(record);
+    record.map.set(STORAGE_KEYS.metaNextChildIndex, 3);
+    record.map.set(STORAGE_KEYS.snapshot, 'PRIVATE-TOC');
+    record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
+    for (let i = 0; i < 40; i++) {
+      record.map.set(logKey(i), `cmd-${i}`);
+      record.map.set(auditKey(i), `audit-${i}`);
+    }
+    const state = makeState('crash-private', record);
+    const deleteAllSpy = vi.spyOn(state.storage, 'deleteAll');
+    const listSizes: number[] = [];
+    const realList = state.storage.list.bind(state.storage) as (
+      opts?: unknown,
+    ) => Promise<Map<string, unknown>>;
+    Object.assign(state.storage, {
+      async list(opts?: unknown) {
+        const res = await realList(opts);
+        listSizes.push(res.size);
+        return res;
+      },
+    });
+    const realDelete = state.storage.delete.bind(state.storage) as (
+      key: string | string[],
+    ) => Promise<boolean | number>;
+    let deleteCalls = 0;
+    Object.assign(state.storage, {
+      async delete(key: string | string[]) {
+        deleteCalls += 1;
+        // Simulate an OOM crash halfway through the paginated wipe (after
+        // snapshot headers and the first page of logs are dropped).
+        if (deleteCalls === 3) {
+          throw new Error('simulated mid-wipe crash');
+        }
+        return realDelete(key);
+      },
+    });
+
+    const env: Env = {
+      ROOM: {} as DurableObjectNamespace,
+      ETHERCALC_EXPIRE: '60',
+    };
+    const room = new RoomDO(state, env);
+    await expect(room.alarm()).rejects.toThrow('simulated mid-wipe crash');
+
+    // Crash invariant: deleteAll() was NEVER invoked, every tombstone key
+    // stayed on disk throughout, snapshot is already gone, and meta:updated_at
+    // stayed stale so a retried alarm finishes cleanup.
+    expect(deleteAllSpy).not.toHaveBeenCalled();
+    expect(record.map.get(STORAGE_KEYS.metaAccess)).toBe('private');
+    expect(record.map.get(STORAGE_KEYS.metaAcl)).toEqual(PRIVATE_ACL);
+    expect(record.map.get(STORAGE_KEYS.metaGroup)).toBe('group-private');
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(3);
+    expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
+    expect(record.map.get(STORAGE_KEYS.metaUpdatedAt)).toBe(1);
+
+    // Anonymous /_do/access MUST still deny after the crash (simulating
+    // a workbook child P.1 querying P after restart).
+    const recovered = new RoomDO(makeState('crash-private', record), env);
+    const anonAccess = await recovered.fetch(new Request('https://do/_do/access'));
+    expect(await anonAccess.json()).toMatchObject({
+      isPrivate: true,
+      canRead: false,
+      canWrite: false,
+    });
+
+    // Retried alarm completes cleanup with bounded page sizes (<= 16) and
+    // refreshes meta:updated_at only after all data keys are gone.
+    await recovered.alarm();
+    expect(Math.max(...listSizes)).toBeLessThanOrEqual(16);
+    expect(record.map.get(STORAGE_KEYS.metaAccess)).toBe('private');
+    expect(record.map.get(STORAGE_KEYS.metaAcl)).toEqual(PRIVATE_ACL);
+    expect(record.map.get(STORAGE_KEYS.metaGroup)).toBe('group-private');
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(3);
+    expect(record.map.get(STORAGE_KEYS.metaUpdatedAt)).toBeGreaterThan(1);
+    for (const key of record.map.keys()) {
+      expect(
+        key === STORAGE_KEYS.metaAccess ||
+          key === STORAGE_KEYS.metaAcl ||
+          key === STORAGE_KEYS.metaGroup ||
+          key === STORAGE_KEYS.metaNextChildIndex ||
+          key === STORAGE_KEYS.metaUpdatedAt,
+      ).toBe(true);
+    }
+  });
+
+  it('never calls deleteAll() for parented, malformed-access, or ACL-only rooms', async () => {
+    const cases: Array<[string, Array<[string, unknown]>]> = [
+      ['parented child', [[STORAGE_KEYS.metaParent, 'parent-book']]],
+      ['malformed access', [[STORAGE_KEYS.metaAccess, 'restricted']]],
+      ['acl-only', [[STORAGE_KEYS.metaAcl, PRIVATE_ACL]]],
+    ];
+    for (const [label, entries] of cases) {
+      const record: FakeStorageRecord = { map: new Map(), alarm: null };
+      for (const [k, v] of entries) record.map.set(k, v);
+      record.map.set(STORAGE_KEYS.snapshot, 'SAVE');
+      record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
+      const state = makeState(`protected-${label}`, record);
+      const deleteAllSpy = vi.spyOn(state.storage, 'deleteAll');
+      const room = new RoomDO(state, {
+        ROOM: {} as DurableObjectNamespace,
+        ETHERCALC_EXPIRE: '60',
+      });
+      await room.alarm();
+      expect(deleteAllSpy, label).not.toHaveBeenCalled();
+      expect(record.map.has(STORAGE_KEYS.snapshot), label).toBe(false);
+      for (const [k, v] of entries) {
+        expect(record.map.get(k), `${label}:${k}`).toEqual(v);
+      }
+    }
+  });
+
+  it('still calls deleteAll() for unparented public rooms (absent or explicit public access)', async () => {
+    for (const explicitPublic of [false, true]) {
+      const record: FakeStorageRecord = { map: new Map(), alarm: null };
+      if (explicitPublic) record.map.set(STORAGE_KEYS.metaAccess, 'public');
+      record.map.set(STORAGE_KEYS.snapshot, 'PUBLIC-SAVE');
+      record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
+      const state = makeState(`public-${explicitPublic}`, record);
+      const deleteAllSpy = vi.spyOn(state.storage, 'deleteAll');
+      const room = new RoomDO(state, {
+        ROOM: {} as DurableObjectNamespace,
+        ETHERCALC_EXPIRE: '60',
+      });
+      await room.alarm();
+      expect(deleteAllSpy).toHaveBeenCalledOnce();
+      expect(record.map.size).toBe(0);
+    }
   });
 });

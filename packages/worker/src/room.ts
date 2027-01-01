@@ -106,9 +106,11 @@ import {
   type SnapshotMeta,
   snapshotEntries,
 } from "./lib/snapshot-storage.ts";
+import { core as sheetCore } from "./lib/sheet-core.ts";
 import {
   DO_STORAGE_BATCH_KEYS,
   deleteStorageKeysBatched,
+  deleteStorageKeysMatching,
   putStorageEntriesBatched,
   replaceStorageEntriesBatched,
 } from "./lib/storage-batch.ts";
@@ -372,6 +374,27 @@ function parseExpireMs(raw: string | undefined): number | null {
   const seconds = Number(raw);
   if (!Number.isFinite(seconds) || seconds <= 0) return null;
   return seconds * 1000;
+}
+
+const PROTECTED_TOMBSTONE_KEYS: ReadonlySet<string> = new Set([
+  STORAGE_KEYS.metaAccess,
+  STORAGE_KEYS.metaAcl,
+  STORAGE_KEYS.metaParent,
+  STORAGE_KEYS.metaNextChildIndex,
+  STORAGE_KEYS.metaGroup,
+]);
+
+function classifyAccessKind(access: unknown): number {
+  if (access == null) return 0;
+  if (access === "public") return 1;
+  if (access === "private") return 2;
+  return 3;
+}
+
+function classifyWipeKey(key: string): number {
+  if (PROTECTED_TOMBSTONE_KEYS.has(key)) return 1;
+  if (key === STORAGE_KEYS.metaUpdatedAt) return 2;
+  return 0;
 }
 
 export class RoomDO implements DurableObject {
@@ -1749,23 +1772,51 @@ export class RoomDO implements DurableObject {
    * formdata sibling; TTL expiry (`alarm()`) must not, because the sibling
    * is a room with its own activity timestamp and its own expiry alarm.
    */
-  async #deleteAllAndUnindex(roomName: string | null): Promise<void> {
+  async #wipeStorage(): Promise<void> {
     await this.#state.blockConcurrencyWhile(async () => {
-      const accessEntries = await this.#readAccessEntries();
-      const keptProtectedTombstone =
-        accessEntries[STORAGE_KEYS.metaAccess] === "private" ||
-        typeof accessEntries[STORAGE_KEYS.metaParent] === "string";
-      await this.#state.storage.deleteAll();
-      if (keptProtectedTombstone) {
-        accessEntries[STORAGE_KEYS.metaUpdatedAt] = Date.now();
-        await this.#state.storage.put(accessEntries);
+      try {
+        const stored = await this.#state.storage.get<unknown>([
+          STORAGE_KEYS.metaAccess,
+          STORAGE_KEYS.metaAcl,
+          STORAGE_KEYS.metaParent,
+        ]);
+        const wipeMode = sheetCore.roomWipeMode(
+          classifyAccessKind(stored.get(STORAGE_KEYS.metaAccess)),
+          stored.has(STORAGE_KEYS.metaAcl),
+          stored.has(STORAGE_KEYS.metaParent),
+        );
+        if (wipeMode === 0) {
+          await this.#state.storage.deleteAll();
+        } else {
+          // Never call `deleteAll()` on a protected room: standalone workerd
+          // unlinks `<id>.sqlite` synchronously before a follow-up `put()`
+          // commits, so a crash in that gap strips `meta:access`/`meta:parent`
+          // and makes the room (and every surviving workbook child) public.
+          // Drop snapshot headers first so an interrupted wipe already reports
+          // `exists: false` while staying private, delete remaining data keys
+          // in bounded pages, and only stamp `meta:updated_at` once done so a
+          // crashed TTL alarm retries and finishes cleanup.
+          await this.#state.storage.delete([
+            STORAGE_KEYS.snapshot,
+            STORAGE_KEYS.snapshotMeta,
+          ]);
+          await deleteStorageKeysMatching(this.#state.storage, (key) =>
+            sheetCore.wipeDeletesKey(wipeMode, classifyWipeKey(key)),
+          );
+          await this.#state.storage.put(STORAGE_KEYS.metaUpdatedAt, Date.now());
+        }
+      } finally {
+        this.#ss = null;
+        this.#nextLogSeq = 0;
+        this.#nextAuditSeq = 0;
+        this.#nextChatSeq = 0;
+        this.#resetVolatile();
       }
-      this.#ss = null;
-      this.#nextLogSeq = 0;
-      this.#nextAuditSeq = 0;
-      this.#nextChatSeq = 0;
-      this.#resetVolatile();
     });
+  }
+
+  async #deleteAllAndUnindex(roomName: string | null): Promise<void> {
+    await this.#wipeStorage();
     // Protected tombstones are permanent: reclaiming a private parent's ACL
     // would declassify every surviving child, and reclaiming a child's parent
     // marker would make a surviving TOC reopen it as standalone public.
@@ -1946,14 +1997,7 @@ export class RoomDO implements DurableObject {
     if (!installRes.ok) {
       return new Response(`install failed: ${installRes.status}`, { status: 502 });
     }
-    await this.#state.blockConcurrencyWhile(async () => {
-      await this.#state.storage.deleteAll();
-      this.#ss = null;
-      this.#nextLogSeq = 0;
-      this.#nextAuditSeq = 0;
-      this.#nextChatSeq = 0;
-      this.#resetVolatile();
-    });
+    await this.#wipeStorage();
     return plainResponse("OK", 201);
   }
 

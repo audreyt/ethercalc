@@ -21,4 +21,6 @@ export declare const core: {
   readonly repeated: (spent: number, rows: number, cols: number) => number;
   readonly workbook_refusal: (cells: number, merged: number, text: number, grid: number,
     cellCap: number, textCap: number, gridCap: number) => number;
+  readonly room_wipe_mode: (accessKind: number, hasAcl: number, hasParent: number) => number;
+  readonly wipe_deletes_key: (wipeMode: number, keyKind: number) => number;
 };

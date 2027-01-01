@@ -55,6 +55,13 @@ export const requiredLaws = [
   'text_quoted_charges_one',
   'text_columns_table_exact',
   'text_field_table_exact',
+  'wipe_private_preserves_tombstone',
+  'wipe_nonpublic_preserves_tombstone',
+  'wipe_parented_preserves_tombstone',
+  'wipe_acl_preserves_tombstone',
+  'wipe_public_unparented_allows_delete_all',
+  'wipe_protected_never_deletes_tombstone',
+  'wipe_protected_deletes_data',
 ];
 
 // The first refuted law is the target given to b2r. We require the others too,
@@ -104,6 +111,30 @@ export const mutations = [
     find: 'Nat.mul(rows, Nat.max(1n, cols))',
     replace: 'Nat.mul(rows, cols)',
     refutes: ['repeated_blank_rows_not_free'],
+  },
+  {
+    name: 'deleteAll on private room',
+    find: 'Nat.is_le(accessKind, 1n)',
+    replace: 'Nat.is_le(accessKind, 2n)',
+    refutes: ['wipe_private_preserves_tombstone', 'wipe_nonpublic_preserves_tombstone'],
+  },
+  {
+    name: 'deleteAll on parented child',
+    find: 'Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n))',
+    replace: 'Nat.is_eq(hasAcl, 0n)',
+    refutes: ['wipe_parented_preserves_tombstone'],
+  },
+  {
+    name: 'protected wipe deletes tombstone key',
+    find: 'choose(Nat.is_eq(keyKind, 0n), 1n, 0n)',
+    replace: 'choose(Nat.is_le(keyKind, 1n), 1n, 0n)',
+    refutes: ['wipe_protected_never_deletes_tombstone'],
+  },
+  {
+    name: 'refused deleteAll on public room',
+    find: 'Bool.and(Nat.is_le(accessKind, 1n),\n      Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n)))',
+    replace: 'Bool.and(Nat.is_lt(accessKind, 1n),\n      Bool.and(Nat.is_eq(hasAcl, 0n), Nat.is_eq(hasParent, 0n)))',
+    refutes: ['wipe_public_unparented_allows_delete_all'],
   },
 ];
 

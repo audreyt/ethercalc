@@ -544,9 +544,12 @@ Requirements and behavior:
   legacy HMAC key never signs sessions, and on private rooms ACL
   membership replaces legacy `?auth=` tokens outright (deny-overrides).
 - Private rooms are excluded from `/_rooms*` mirrors and answer 403 on
-  every read/write/export/WS path for non-members; deleting one leaves
-  an access tombstone so the name cannot be squatted (a TTL from
-  `ETHERCALC_EXPIRE` still reclaims it fully).
+  every read/write/export/WS path for non-members; both explicit
+  deletion and `ETHERCALC_EXPIRE` TTL expiry keep the access/parent
+  tombstone in place without calling `deleteAll()`, so no crash window
+  can strip a parent workbook's ACL and declassify its surviving
+  sheets (public unparented rooms still use `deleteAll()` to reclaim
+  storage immediately).
 - Partial configuration fails closed: missing anchors ⇒ `/_auth/*`
   responds 404 at the Worker and the AuthDO itself answers 503.
 

@@ -221,3 +221,18 @@ fn workbook_budgets_name_the_first_excess() {
         assert_eq!(sheet::workbook_refusal(totals, caps), refusal);
     }
 }
+
+#[test]
+fn protected_room_wipe_decisions() {
+    assert_eq!(sheet::room_wipe_mode(0, false, false), 0);
+    assert_eq!(sheet::room_wipe_mode(1, false, false), 0);
+    assert_eq!(sheet::room_wipe_mode(2, false, false), 1);
+    assert_eq!(sheet::room_wipe_mode(3, false, false), 1);
+    assert_eq!(sheet::room_wipe_mode(0, true, false), 1);
+    assert_eq!(sheet::room_wipe_mode(0, false, true), 1);
+    assert!(sheet::wipe_deletes_key(0, 0));
+    assert!(sheet::wipe_deletes_key(0, 1));
+    assert!(sheet::wipe_deletes_key(1, 0));
+    assert!(!sheet::wipe_deletes_key(1, 1));
+    assert!(!sheet::wipe_deletes_key(1, 2));
+}

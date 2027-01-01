@@ -73,8 +73,8 @@ function fixture(lawText = laws) {
 test('covers every column from A to ZZ once, plus the scalar edges', () => {
   const functions = [...kernel.matchAll(/^def (\w+)\(/gm)].map((match) => match[1]);
   assert.deepEqual([...new Set(cases.map(({ fn }) => fn))].sort(), functions.sort());
-  assert.equal(cases.length, 776);
-  assert.equal(new Set(cases.map((row) => JSON.stringify(row))).size, 776);
+  assert.equal(cases.length, 788);
+  assert.equal(new Set(cases.map((row) => JSON.stringify(row))).size, 788);
   const letters = cases.filter(({ fn }) => fn === 'letters');
   assert.deepEqual(letters.map(({ args }) => args[0]), Array.from({ length: 702 }, (_, index) => index));
   for (const [index, packed] of [[0, 0x41], [25, 0x5a], [26, 0x4141], [701, 0x5a5a]]) {
@@ -83,7 +83,7 @@ test('covers every column from A to ZZ once, plus the scalar edges', () => {
 });
 
 test('accepts a complete receipt, including one for an appended law', () => {
-  assert.equal(checkReceipt(fixture(), kernel, laws).cases, 776);
+  assert.equal(checkReceipt(fixture(), kernel, laws).cases, 788);
   const more = `${laws}\nlaw another:\n  {1n == 1n : Nat}\n`;
   assert.equal(checkReceipt(fixture(more), kernel, more).laws, sourceLaws(laws).length + 1);
   // The new source law must be covered as well.
@@ -120,6 +120,8 @@ test('controls both sides of the paste cost, its refusal and blank ODS rows', ()
   assert.deepEqual(mutations.map(({ name }) => name), [
     'undersized paste', 'undercounted rectangle', 'overcharged paste',
     'undercharged excess paste', 'refused paste at the exact budget', 'free blank ODS rows',
+    'deleteAll on private room', 'deleteAll on parented child',
+    'protected wipe deletes tombstone key', 'refused deleteAll on public room',
   ]);
   for (const { name, refutes } of mutations) {
     assert.deepEqual(refutes.filter((law) => !requiredLaws.includes(law)), [], name);
@@ -177,7 +179,7 @@ for (const [violation, change, reason] of [
   ['a client proof standing in', (r) => { r.coverage[0].proof = { file: 'x.antt' }; }, /span_same/],
   ['no requested mutations', (r) => { r.mutations = null; }, /null/],
   ['another mutation plan', (r) => { r.mutations.planSha256 = sha256(''); }, /another mutation plan/],
-  ['a missing mutation', (r) => { r.mutations.results.pop(); }, /free blank ODS rows/],
+  ['a missing mutation', (r) => { r.mutations.results.pop(); }, /refused deleteAll on public room/],
   ['a different changed kernel', (r) => { r.mutations.results[0].kernelSha256 = sha256(kernel); }, /changed kernel/],
   ['a mutation without a changed spec', (r) => {
     r.mutations.results[0].specSha256 = r.translation.files['specs/Lib.antt'];
@@ -215,8 +217,8 @@ const args = process.argv.slice(2);
 assert.deepEqual(args, ['verify', 'kernel.bend', '--laws', 'LAWS.bend', '--proof', 'antt',
   '--require-core', '--compare', 'native,wasm,rust', '--cases', 'cases.json',
   '--mutations', 'mutants', '--receipt', 'receipt.json']);
-assert.equal(JSON.parse(readFileSync('cases.json')).length, 776);
-assert.equal(JSON.parse(readFileSync('mutants/mutations.json')).mutations.length, 6);
+assert.equal(JSON.parse(readFileSync('cases.json')).length, 788);
+assert.equal(JSON.parse(readFileSync('mutants/mutations.json')).mutations.length, 10);
 if (process.env.BEHAVIOR !== 'silent') copyFileSync(process.env.RECEIPT, 'receipt.json');
 if (process.env.BEHAVIOR === 'fail') process.exitCode = 1;
 `;
@@ -242,7 +244,7 @@ const save = (dir) => ['--receipt', join(dir, 'saved.json')];
 test('the command saves the exact receipt it checked', (t) => {
   const { status, stdout, stderr, dir, text } = run(t, { args: save });
   assert.equal(status, 0, stderr);
-  assert.match(stdout, /776 cases/);
+  assert.match(stdout, /788 cases/);
   assert.equal(readFileSync(join(dir, 'saved.json'), 'utf8'), text);
 });
 
