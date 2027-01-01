@@ -70,7 +70,10 @@ it('counts sparse rows, positions, merges, cached values, formulas, styles and n
 
 it('accounts for large cells only above two MiB, including wrapper bytes', () => {
   const size = 2 * 1024 * 1024;
-  const v = 'a'.repeat(size - 37);
+  // Each &quot; costs six bytes. Keep the exact wire boundary without
+  // instrumenting two million individual iterations per assertion.
+  const textBytes = size - 37;
+  const v = '"'.repeat(Math.floor(textBytes / 6)) + 'a'.repeat(textBytes % 6);
   expect(writtenXmlBytes(book({ A1: { v } }), 'xlsx')).toBe(44 + size);
   expect(writtenXmlBytes(book({ A1: { v: v + 'a' } }), 'xlsx')).toBe(44 + 3 * (size + 1));
 });
