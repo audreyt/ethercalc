@@ -465,11 +465,16 @@ describe('exceedsHtmlExportElementLimit', () => {
     expect(exceeds('<hr>', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(true);
   });
 
-  it('counts every `<`, since each cuts the text into another chunk', () => {
-    for (const markup of ['<HR>', '<', '<1', 'a<!>', 'a<?>', 'a</x>', 'a</>']) {
+  // Keep each full-size boundary independent under Stryker instrumentation.
+  it.each(['<HR>', '<', '<1', 'a<!>', 'a<?>', 'a</x>', 'a</>'])(
+    'counts every `<` in %s, since each cuts the text into another chunk',
+    (markup) => {
       expect(exceeds(markup, MAX_HTML_EXPORT_ELEMENTS)).toBe(false);
       expect(exceeds(markup, MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(true);
-    }
+    },
+  );
+
+  it('does not count a closing bracket alone', () => {
     expect(exceeds('b> ', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(false);
   });
 

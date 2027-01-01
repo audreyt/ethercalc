@@ -2045,26 +2045,34 @@ describe('RoomDO (unit, direct construction)', () => {
     expect(await oneUnlocked.json()).toEqual(unlockedJson);
   });
 
-  it('cell JSON answers 413 past what the stored save accounts for', async () => {
-    // A control character costs six bytes of JSON, so this many of them land
-    // just above the allowance of a one-chunk save.
-    const limit = cellsJsonLimit(SNAPSHOT_CHUNK_BYTES);
-    const cell = { comment: '\u0001'.repeat(Math.ceil(limit / 6)) };
-    const plain = { comment: 'x'.repeat(limit + 1) };
-
-    mockExportCells.mockReturnValueOnce({ A1: cell });
-    const all = await room.fetch(new Request('https://do/_do/cells'));
-    mockExportCell.mockReturnValueOnce(plain);
-    const one = await room.fetch(new Request('https://do/_do/cells/A1'));
-    mockExportCells.mockReturnValueOnce({ A1: plain });
-    const view = await room.fetch(new Request('https://do/_do/sheet-data'));
-    for (const res of [all, one, view]) {
+  // Under per-test mutation instrumentation, counting millions of escaped
+  // code points can take longer than the ordinary five-second unit timeout.
+  // Keep the real one-chunk and two-chunk budgets in both tests.
+  it.each(['cells', 'cells/A1', 'sheet-data'])(
+    'cell JSON answers 413 past what the stored save accounts for: %s',
+    { timeout: 30_000 },
+    async (endpoint) => {
+      const limit = cellsJsonLimit(SNAPSHOT_CHUNK_BYTES);
+      // A control character costs six bytes in JSON. The plain text cases
+      // exercise the fast size check without needing escape expansion.
+      const plain = { comment: 'x'.repeat(limit + 1) };
+      if (endpoint === 'cells/A1') mockExportCell.mockReturnValueOnce(plain);
+      else mockExportCells.mockReturnValueOnce({
+        A1: endpoint === 'cells' ? { comment: '\u0001'.repeat(Math.ceil(limit / 6)) } : plain,
+      });
+      const res = await room.fetch(new Request(`https://do/_do/${endpoint}`));
       expect(res.status).toBe(413);
       expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
       expect(await res.text()).toBe('cells export exceeds resource limits');
-    }
+    },
+  );
 
+  it('allows the same escaped cell JSON for a two-chunk save', { timeout: 30_000 }, async () => {
+    const limit = cellsJsonLimit(SNAPSHOT_CHUNK_BYTES);
+    const cell = { comment: '\u0001'.repeat(Math.ceil(limit / 6)) };
     record.map.set(STORAGE_KEYS.snapshotMeta, { chunks: 2 });
+    record.map.set(snapshotChunkKey(0), 'version:1.5\n');
+    record.map.set(snapshotChunkKey(1), 'cell:A1:v:1\n');
     mockExportCells.mockReturnValueOnce({ A1: cell });
     expect((await room.fetch(new Request('https://do/_do/cells'))).status).toBe(200);
   });

@@ -209,8 +209,8 @@ it("releases capacity on a failed conversion and rejects a cancelled request bef
   await withImportCapacity(run, "replace", new AbortController().signal);
   expect(run).toHaveBeenCalledTimes(1);
 });
-it("drops an unsupported ODS format without changing the source; charges expanded XML bytes", async () => {
-  const { sheetViewToBinaryWorkbook, writtenXmlBytes, WorkbookTooLargeError } =
+it("drops an unsupported ODS format without changing the source", async () => {
+  const { sheetViewToBinaryWorkbook } =
     await import("../src/lib/xlsx-build.ts");
   const view = {
     cells: { A1: { valuetype: "n", datatype: "v", datavalue: 1, nontextvalueformat: 1 } },
@@ -218,6 +218,10 @@ it("drops an unsupported ODS format without changing the source; charges expande
   };
   expect(sheetViewToBinaryWorkbook(view, "ods").length).toBeGreaterThan(0);
   expect(view.valueformats[1]).toBe('hh:mm"');
+});
+// Retain the full-size export fixtures even with per-code-point instrumentation.
+it("charges expanded ODS XML bytes", { timeout: 120_000 }, async () => {
+  const { writtenXmlBytes } = await import("../src/lib/xlsx-build.ts");
   const value = "a".repeat(2100000);
   expect(
     writtenXmlBytes(
@@ -225,6 +229,9 @@ it("drops an unsupported ODS format without changing the source; charges expande
       "ods",
     ),
   ).toBeGreaterThan(value.length * 3);
+});
+it("refuses an ODS workbook beyond the aggregate UTF-8 limit", { timeout: 120_000 }, async () => {
+  const { sheetViewToBinaryWorkbook, WorkbookTooLargeError } = await import("../src/lib/xlsx-build.ts");
   const text = "文".repeat(2700000);
   const cell = { valuetype: "t", datatype: "t", datavalue: text };
   expect(() =>
