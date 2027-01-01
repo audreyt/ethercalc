@@ -39,7 +39,9 @@ describe('flattenUntrustedTemplateSave (ANT-2026-YTCUADOW)', () => {
 
   it('preserves CRLF endings, trailing empty tokens, and truncated vtf/vtc fields safely', () => {
     expect(flattenUntrustedTemplateLine('cell:A1:vtf:t:hello:1+1\r')).toBe('cell:A1:vt:t:hello\r');
+    expect(flattenUntrustedTemplateLine('col:A:vtf:n:1:1+1')).toBe('col:A:vtf:n:1:1+1');
     expect(flattenUntrustedTemplateLine('cell:A1:t:ok::vtf:n:1:1+1\r')).toBe('cell:A1:t:ok::vtf:n:1:1+1\r');
+    expect(flattenUntrustedTemplateLine('cell:A1:t:ok::x:vtf:n:1:1+1\r')).toBe('cell:A1:t:ok::x:vtf:n:1:1+1\r');
     expect(flattenUntrustedTemplateLine('cell:A1:b:1:2:3:vtf:vtf:n:7:1+1')).toBe('cell:A1:b:1:2:3:vtf:vt:n:7');
     expect(flattenUntrustedTemplateLine('cell:A1:vtf')).toBe('cell:A1:vt::');
     expect(flattenUntrustedTemplateLine('name:X::=A1\r')).toBeNull();

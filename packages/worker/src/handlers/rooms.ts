@@ -30,11 +30,6 @@ export type DecodedBody =
   | { readonly kind: 'xlsx-deferred' }
   | { readonly kind: 'empty' };
 
-const XLSX_MIMES: readonly string[] = [
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.oasis.opendocument.spreadsheet',
-];
-
 /**
  * Classify a raw request body into a DecodedBody. `contentType` should be
  * the raw header value (or empty string); `bytes` is the read body. JSON
@@ -48,8 +43,12 @@ export function classifyRequestBody(
   isPrivate = false,
   ownRoom?: string,
 ): DecodedBody {
+  const xlsxMimes: readonly string[] = [
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.oasis.opendocument.spreadsheet',
+  ];
   const ct = contentType.split(';')[0]!.trim().toLowerCase();
-  if (XLSX_MIMES.includes(ct)) {
+  if (xlsxMimes.includes(ct)) {
     if (bytes.byteLength === 0) return { kind: 'empty' };
     return { kind: 'xlsx-deferred' };
   }

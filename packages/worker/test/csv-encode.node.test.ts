@@ -125,6 +125,7 @@ describe('neutralizeCSVFormula', () => {
     expect(neutralizeCSVFormula('\0-\x005')).toBe('-5');
     expect(neutralizeCSVFormula('\0')).toBe('');
     // Fields that span several slices.
+    expect(neutralizeCSVFormula('a\0')).toBe('a');
     expect(neutralizeCSVFormula(`${'\0'.repeat(10_000)}=A5`)).toBe("'=A5");
     expect(neutralizeCSVFormula('\0a \n'.repeat(5_000))).toBe('a \n'.repeat(5_000));
   });

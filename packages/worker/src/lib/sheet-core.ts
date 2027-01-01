@@ -14,17 +14,27 @@ function integer(n: number, min: number, max: number): number {
   return n;
 }
 
-const axis = (n: number): number => integer(n, 0, MAX_SOCIALCALC_ROW);
-const column = (n: number): number => integer(n, 0, MAX_SOCIALCALC_COL);
-const ascii = (n: number): number => integer(n, 65, 90);
+function axis(n: number): number {
+  return integer(n, 0, MAX_SOCIALCALC_ROW);
+}
+function column(n: number): number {
+  return integer(n, 0, MAX_SOCIALCALC_COL);
+}
+function ascii(n: number): number {
+  return integer(n, 65, 90);
+}
 // Any amount past the cap is refused alike. Stop there, so that a legacy
 // sheet's area, which can exceed 2^53, never narrows into an affordable one.
 function saturated(n: number, cap: number): number {
   const refused = integer(cap, 0, 0xffff_fffe) + 1;
   return integer(Math.min(n, refused), 0, refused);
 }
-const count = (n: number): number => integer(n, 0, 0xffff_ffff);
-const textEvent = (n: number): number => integer(n, 0, 5);
+function count(n: number): number {
+  return integer(n, 0, 0xffff_ffff);
+}
+function textEvent(n: number): number {
+  return integer(n, 0, 5);
+}
 
 /** The next count carries over or restarts from zero, then may grow by one. */
 export interface CountStep {

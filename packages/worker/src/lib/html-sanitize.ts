@@ -279,21 +279,24 @@ export function exceedsHtmlExportElementLimit(html: string): boolean {
   return false;
 }
 
-/** The members of `DANGEROUS_ELEMENTS` that are void: no contents, no end tag. */
-const VOID_DANGEROUS_ELEMENTS: readonly string[] = ['base', 'embed', 'frame', 'link', 'meta'];
+/**
+ * Build the shared tag budget for one HTML export: every allowed element may
+ * bring both a start tag and an end tag.
+ */
+export function htmlExportTagBudget(
+  maxElements = MAX_HTML_EXPORT_ELEMENTS,
+): { tags: number } {
+  return { tags: 2 * maxElements };
+}
 
-/** Elements a browser puts into, or closes within, the nearest open `table`. */
-const TABLE_PARTS: readonly string[] = [
-  'caption',
-  'col',
-  'colgroup',
-  'tbody',
-  'td',
-  'tfoot',
-  'th',
-  'thead',
-  'tr',
-];
+/**
+ * Return a cell-confinement callback bound to one export's shared tag budget.
+ */
+export function createCellHtmlConfine(
+  budget: { tags: number } = htmlExportTagBudget(),
+): (cell: string) => string {
+  return (cell) => confineCellHtml(cell, budget);
+}
 
 /**
  * Rewrite the markup of a single cell so that it cannot reach past the cell.
@@ -316,6 +319,20 @@ const TABLE_PARTS: readonly string[] = [
  * to bound its own work.
  */
 export function confineCellHtml(html: string, budget: { tags: number }): string {
+  // Members of `DANGEROUS_ELEMENTS` that are void: no contents, no end tag.
+  const voidDangerous: readonly string[] = ['base', 'embed', 'frame', 'link', 'meta'];
+  // Elements a browser puts into, or closes within, the nearest open `table`.
+  const tableParts: readonly string[] = [
+    'caption',
+    'col',
+    'colgroup',
+    'tbody',
+    'td',
+    'tfoot',
+    'th',
+    'thead',
+    'tr',
+  ];
   // A tag as far as the end of its name, an entire (bogus) comment, or a bare `<`.
   const markup = /<(?:(\/?)([a-z][^\t\n\f\r />]*)|!--(?:-?>|[^]*?(?:--!?>|$))|[!?/][^>]*>?|)/gi;
   const attribute =
@@ -344,7 +361,7 @@ export function confineCellHtml(html: string, budget: { tags: number }): string 
     if (close === -1) break;
 
     if (!ALLOWED_ELEMENTS.includes(tag)) {
-      if (isEnd || !DANGEROUS_ELEMENTS.includes(tag) || VOID_DANGEROUS_ELEMENTS.includes(tag)) continue;
+      if (isEnd || !DANGEROUS_ELEMENTS.includes(tag) || voidDangerous.includes(tag)) continue;
       if (selfClosing && (tag === 'svg' || tag === 'math')) continue;
       // Pass over the contents: to the element's end tag, failing that to the cell's end.
       const endTag = new RegExp(`</${tag}[\\t\\n\\f\\r />]`, 'gi');
@@ -357,7 +374,7 @@ export function confineCellHtml(html: string, budget: { tags: number }): string 
       if (nestable) tables += 1;
       else out += '</table>';
       nestable = false;
-    } else if (tag === 'table' || TABLE_PARTS.includes(tag)) {
+    } else if (tag === 'table' || tableParts.includes(tag)) {
       if (tables === 0) continue;
       if (tag === 'table') tables -= 1;
       nestable = isEnd ? tag === 'table' : tag === 'td' || tag === 'th' || tag === 'caption';

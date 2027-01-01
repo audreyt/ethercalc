@@ -72,7 +72,7 @@ import { neutralizeCSVDocument } from "./lib/csv-encode.ts";
 import { parseCSV } from "./lib/csv-parse.ts";
 import { parseSendemail } from "./lib/email.ts";
 import { formdataSiblingRoom } from "./lib/formdata-sibling.ts";
-import { confineCellHtml, MAX_HTML_EXPORT_ELEMENTS } from "./lib/html-sanitize.ts";
+import { createCellHtmlConfine } from "./lib/html-sanitize.ts";
 import { verifyMigrateToken } from "./lib/migrate-auth.ts";
 import { csvToMarkdown } from "./lib/md.ts";
 import { getMaxSubsheetIndex } from "./lib/multi-sheet-import.ts";
@@ -201,7 +201,6 @@ function subrequestDeadline(): { signal: AbortSignal; cancel: () => void } {
  * here (it is the append-only record).
  */
 const MULTI_RESERVATION_PREFIX = "meta:multi-reservation:";
-const MULTI_RESERVATION_TTL_MS = 10 * 60 * 1000;
 const MAX_MULTI_RESERVATIONS = 16;
 /**
  * Longest chain of `meta:parent` markers one access check follows. A sheet
@@ -252,7 +251,6 @@ const MAX_WS_BROADCAST_FRAME_CHARS = MAX_WS_FRAME_CHARS;
  * stalling peer can accumulate.
  */
 const WS_OUT_WINDOW_MS = 60_000;
-const MAX_WS_OUT_CHARS_PER_WINDOW = 2 * 1024 * 1024;
 
 /**
  * Marks a `POST /_do/commands` as one `execute` frame that a legacy
@@ -264,36 +262,11 @@ const MAX_WS_OUT_CHARS_PER_WINDOW = 2 * 1024 * 1024;
 const LEGACY_FRAME_HEADER = "X-EC-Legacy-Frame";
 
 /**
- * Ceiling on one HTML export, in characters of markup. SocialCalc stores a
- * style string once but writes it into every exported cell, blank ones
- * included, so the size of an export is not bounded by the size of the sheet
- * and a few kilobytes of save could exhaust the isolate's heap. A blank cell
- * costs about 150 characters; a full `MAX_SHEET_CELLS` sheet may use twice
- * that before the export is refused with 413.
- */
-const MAX_HTML_EXPORT_CHARS = 64 * 1024 * 1024;
-
-/**
- * Cadence (ms) at which the housekeeping alarm re-fires while a room stays
- * active. One hour keeps chat-trim/TTL checks cheap without a tight loop.
- */
-const ALARM_INTERVAL_MS = 60 * 60 * 1000;
-
-/**
  * Give the accepted restore response time to cross the DO boundary before
  * aborting the instance that produced it. The exact delay is not semantic.
  */
 // Stryker disable next-line all : any short positive delay has the same contract
 const PITR_ABORT_DELAY_MS = 100;
-
-/**
- * Most trailing `.<N>` levels of a room name the write gate follows upwards.
- * Each level costs one more RoomDO subrequest, so a longer name fails closed.
- */
-const MAX_DOTTED_WRITE_LEVELS = 8;
-const DOTTED_WRITE_LEVELS_EXCEEDED = new RegExp(
-  `(?:\\.[1-9]\\d*){${MAX_DOTTED_WRITE_LEVELS + 1}}$`,
-);
 
 function plainResponse(body: string, status = 200): Response {
   return new Response(body, {
@@ -378,14 +351,6 @@ function parseExpireMs(raw: string | undefined): number | null {
   return seconds * 1000;
 }
 
-const PROTECTED_TOMBSTONE_KEYS: ReadonlySet<string> = new Set([
-  STORAGE_KEYS.metaAccess,
-  STORAGE_KEYS.metaAcl,
-  STORAGE_KEYS.metaParent,
-  STORAGE_KEYS.metaNextChildIndex,
-  STORAGE_KEYS.metaGroup,
-]);
-
 function classifyAccessKind(access: unknown): number {
   if (access == null) return 0;
   if (access === "public") return 1;
@@ -393,8 +358,8 @@ function classifyAccessKind(access: unknown): number {
   return 3;
 }
 
-function classifyWipeKey(key: string): number {
-  if (PROTECTED_TOMBSTONE_KEYS.has(key)) return 1;
+function classifyWipeKey(key: string, protectedKeys: ReadonlySet<string>): number {
+  if (protectedKeys.has(key)) return 1;
   if (key === STORAGE_KEYS.metaUpdatedAt) return 2;
   return 0;
 }
@@ -797,7 +762,14 @@ export class RoomDO implements DurableObject {
       const dot = name.lastIndexOf(".");
       const suffix = name.slice(dot + 1);
       if (dot > 0 && /^[1-9]\d*$/.test(suffix)) {
-        if (DOTTED_WRITE_LEVELS_EXCEEDED.test(name)) {
+        // Most trailing `.<N>` levels of a room name the write gate follows
+        // upwards. Each level costs one more RoomDO subrequest, so a longer
+        // name fails closed.
+        const maxDottedWriteLevels = 8;
+        const dottedWriteLevelsExceeded = new RegExp(
+          `(?:\\.[1-9]\\d*){${maxDottedWriteLevels + 1}}$`,
+        );
+        if (dottedWriteLevelsExceeded.test(name)) {
           return { isPrivate: true, canRead: false, canWrite: false, parented: true };
         }
         const parent = name.slice(0, dot);
@@ -1519,13 +1491,14 @@ export class RoomDO implements DurableObject {
             return { ok: true, reservation: existing };
           }
 
+          const reservationTtlMs = 10 * 60 * 1000;
           const now = Date.now();
           const pending = await this.#state.storage.list<Reservation>({
             prefix: MULTI_RESERVATION_PREFIX,
           });
           const live: Reservation[] = [];
           for (const [key, reservation] of pending) {
-            if (now - reservation.createdAt >= MULTI_RESERVATION_TTL_MS) {
+            if (now - reservation.createdAt >= reservationTtlMs) {
               await this.#state.storage.delete(key);
             } else if (reservation.committedAt === undefined) {
               live.push(reservation);
@@ -1819,8 +1792,15 @@ export class RoomDO implements DurableObject {
           // reports false, delete remaining data keys in bounded pages, and
           // only stamp `meta:updated_at` once done so a crashed TTL alarm
           // retries and finishes cleanup.
+          const protectedTombstoneKeys = new Set<string>([
+            STORAGE_KEYS.metaAccess,
+            STORAGE_KEYS.metaAcl,
+            STORAGE_KEYS.metaParent,
+            STORAGE_KEYS.metaNextChildIndex,
+            STORAGE_KEYS.metaGroup,
+          ]);
           const shouldDelete = (key: string) =>
-            sheetCore.wipeDeletesKey(wipeMode, classifyWipeKey(key));
+            sheetCore.wipeDeletesKey(wipeMode, classifyWipeKey(key, protectedTombstoneKeys));
           await deleteStorageKeysMatching(
             this.#state.storage,
             shouldDelete,
@@ -1926,10 +1906,15 @@ export class RoomDO implements DurableObject {
 
   async #getHtml(uid: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
-    // Every element the export is allowed may bring a start tag and an end tag.
-    const budget = { tags: 2 * MAX_HTML_EXPORT_ELEMENTS };
+    // Ceiling on one HTML export, in characters of markup. SocialCalc stores a
+    // style string once but writes it into every exported cell, blank ones
+    // included, so the size of an export is not bounded by the size of the sheet
+    // and a few kilobytes of save could exhaust the isolate's heap. A blank cell
+    // costs about 150 characters; a full `MAX_SHEET_CELLS` sheet may use twice
+    // that before the export is refused with 413.
+    const maxHtmlExportChars = 64 * 1024 * 1024;
     try {
-      const html = ss.createSheetHTML(MAX_HTML_EXPORT_CHARS, (cell) => confineCellHtml(cell, budget));
+      const html = ss.createSheetHTML(maxHtmlExportChars, createCellHtmlConfine());
       return textResponse(html, TEXT_HTML);
     } catch (error) {
       if (!(error instanceof HtmlSizeError)) throw error;
@@ -3207,12 +3192,13 @@ export class RoomDO implements DurableObject {
         attachment.outWindowChars >= 0
           ? attachment.outWindowChars
           : 0;
+      const maxWsOutCharsPerWindow = 2 * 1024 * 1024;
       const windowStartedAt = inWindow ? startedAt : now;
       if (
-        priorChars >= MAX_WS_OUT_CHARS_PER_WINDOW ||
+        priorChars >= maxWsOutCharsPerWindow ||
         (allowInitialBurst &&
           priorChars > 0 &&
-          priorChars + peerFrame.length > MAX_WS_OUT_CHARS_PER_WINDOW)
+          priorChars + peerFrame.length > maxWsOutCharsPerWindow)
       ) {
         // workerd keeps a closed socket listed until its peer acknowledges, so
         // an unread peer that spent its rolling budget receives nothing more.
@@ -3221,7 +3207,7 @@ export class RoomDO implements DurableObject {
       }
       const charged =
         allowInitialBurst && priorChars === 0
-          ? Math.min(peerFrame.length, MAX_WS_OUT_CHARS_PER_WINDOW / 2)
+          ? Math.min(peerFrame.length, maxWsOutCharsPerWindow / 2)
           : priorChars + peerFrame.length;
       // Record the charge first: a frame that cannot be accounted for
       // in the hibernation-safe attachment is not queued at all.
@@ -3236,7 +3222,7 @@ export class RoomDO implements DurableObject {
         return;
       }
       peer.send(peerFrame);
-      if (charged >= MAX_WS_OUT_CHARS_PER_WINDOW) {
+      if (charged >= maxWsOutCharsPerWindow) {
         peer.close(1008, "Broadcast budget exceeded");
       }
     } catch {
@@ -3792,7 +3778,10 @@ export class RoomDO implements DurableObject {
       this.#alarmArmed = true;
       return;
     }
-    await this.#state.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+    // Cadence (ms) at which the housekeeping alarm re-fires while a room stays
+    // active. One hour keeps chat-trim/TTL checks cheap without a tight loop.
+    const alarmIntervalMs = 60 * 60 * 1000;
+    await this.#state.storage.setAlarm(Date.now() + alarmIntervalMs);
     this.#alarmArmed = true;
   }
 

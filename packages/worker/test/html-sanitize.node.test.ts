@@ -14,6 +14,8 @@ import {
   attributeAction,
   attributesToRemove,
   confineCellHtml,
+  createCellHtmlConfine,
+  htmlExportTagBudget,
   escapeTextMarkup,
   MAX_HTML_EXPORT_ELEMENTS,
   exceedsHtmlExportElementLimit,
@@ -535,6 +537,16 @@ describe('confineCellHtml', () => {
     expect(confineCellHtml('1 < 2', budget)).toBe('1 &lt; 2');
     expect(confineCellHtml('text', budget)).toBe('text');
     expect(() => confineCellHtml('<b>', budget)).toThrow(HtmlSizeError);
+  });
+
+  it('builds the default export tag budget and shares it across cells via createCellHtmlConfine', () => {
+    expect(htmlExportTagBudget()).toEqual({ tags: 2 * MAX_HTML_EXPORT_ELEMENTS });
+    expect(htmlExportTagBudget(2)).toEqual({ tags: 4 });
+    expect(createCellHtmlConfine()('a</td>')).toBe('a');
+
+    const atLimit = createCellHtmlConfine(htmlExportTagBudget(2));
+    expect(['</x></x>', '</x></x>'].map(atLimit)).toEqual(['', '']);
+    expect(() => atLimit('<b>')).toThrow(HtmlSizeError);
   });
 });
 

@@ -11,17 +11,6 @@
  */
 
 /**
- * Exact field arities matching `SocialCalc.CellFromStringParts` in
- * `packages/socialcalc-headless/src/socialcalc.bundled.ts`.
- */
-const CELL_FIELD_VALUES: ReadonlyMap<string, number> = new Map([
-  ['vt', 2],
-  ['vtf', 3],
-  ['vtc', 3],
-  ['b', 4],
-]);
-
-/**
  * Sanitize a single SocialCalc save line (without its terminating `\n`).
  * Returns `null` when the line should be dropped (`name:` / `condfmt:`),
  * or the rewritten line (preserving any trailing `\r`).
@@ -35,6 +24,14 @@ export function flattenUntrustedTemplateLine(line: string): string | null {
   if (!body.startsWith('cell:')) {
     return line;
   }
+  // Exact field arities matching `SocialCalc.CellFromStringParts` in
+  // `packages/socialcalc-headless/src/socialcalc.bundled.ts`.
+  const cellFieldValues: ReadonlyMap<string, number> = new Map([
+    ['vt', 2],
+    ['vtf', 3],
+    ['vtc', 3],
+    ['b', 4],
+  ]);
   const parts = body.split(':');
   const kept: string[] = parts.slice(0, 2);
   for (let at = 2; at < parts.length; ) {
@@ -43,7 +40,7 @@ export function flattenUntrustedTemplateLine(line: string): string | null {
       kept.push(...parts.slice(at));
       break;
     }
-    const arity = CELL_FIELD_VALUES.get(key) ?? 1;
+    const arity = cellFieldValues.get(key) ?? 1;
     const next = at + 1 + arity;
     if (key === 'vtf' || key === 'vtc') {
       kept.push('vt', parts[at + 1] ?? '', parts[at + 2] ?? '');

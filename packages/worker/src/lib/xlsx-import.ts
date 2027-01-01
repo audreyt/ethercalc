@@ -123,43 +123,26 @@ export class ImportOdfUnsupportedFeatureError extends Error {
   }
 }
 
-const MAX_ODF_TEXT_SPACES = 1024 * 1024;
-const MAX_ODF_FORMAT_WIDTH = 4096;
-const ODF_FORMAT_WIDTH_ATTRIBUTES = new Set([
-  'decimal-places',
-  'min-decimal-places',
-  'min-integer-digits',
-  'min-exponent-digits',
-  'min-numerator-digits',
-  'min-denominator-digits',
-]);
-
-/**
- * The flat ODF root tag in the one shape SheetJS's tag pattern (`xlmlregex`)
- * matches: whitespace-separated `name="value"` attributes, double-quoted,
- * with no `<` in a value. SheetJS skips a root it does not match, and the
- * first tag behind it then picks the reader.
- */
-const FLAT_ODF_ROOT = /^<office:document(?:\s+[^<>=?"'\s]+="[^"<]*")*\s*>/;
-
-/**
- * `XLSX.read` ignores the caller's format. For text it sniffs the first
- * 1,024 characters (`,` or `;` ahead of the first `>` selects delimited
- * text; `<table`, `<div`... without `<?xml` selects HTML) and then takes the
- * first tag it matches anywhere, inside a processing instruction too. Only
- * `<office:document>` there selects the ODF reader. This declaration directly
- * in front of the root tag settles all three.
- */
-const FLAT_ODF_DECLARATION = '<?xml version="1.0"?>';
-
 /**
  * Find the flat ODF root after XML declarations and comments of any length.
- * Returns the document from its root tag on, behind
- * {@link FLAT_ODF_DECLARATION}, or `null` when `xml` is not flat ODF. That
- * text is what gets checked and what gets read, so SheetJS never sees the
- * skipped prolog and cannot read the upload as anything but ODF.
+ * Returns the document from its root tag on, behind a minimal XML declaration,
+ * or `null` when `xml` is not flat ODF. That text is what gets checked and
+ * what gets read, so SheetJS never sees the skipped prolog and cannot read the
+ * upload as anything but ODF.
  */
 function flatOdfDocument(xml: string): string | null {
+  // The flat ODF root tag in the one shape SheetJS's tag pattern (`xlmlregex`)
+  // matches: whitespace-separated `name="value"` attributes, double-quoted,
+  // with no `<` in a value. SheetJS skips a root it does not match, and the
+  // first tag behind it then picks the reader.
+  const flatOdfRoot = /^<office:document(?:\s+[^<>=?"'\s]+="[^"<]*")*\s*>/;
+  // `XLSX.read` ignores the caller's format. For text it sniffs the first
+  // 1,024 characters (`,` or `;` ahead of the first `>` selects delimited
+  // text; `<table`, `<div`... without `<?xml` selects HTML) and then takes the
+  // first tag it matches anywhere, inside a processing instruction too. Only
+  // `<office:document>` there selects the ODF reader. This declaration directly
+  // in front of the root tag settles all three.
+  const flatOdfDeclaration = '<?xml version="1.0"?>';
   // TextDecoder strips a UTF-8 BOM, if present.
   let offset = 0;
   while (offset < xml.length) {
@@ -178,7 +161,7 @@ function flatOdfDocument(xml: string): string | null {
       offset = end + 2;
     } else {
       const fromRoot = xml.slice(offset);
-      return FLAT_ODF_ROOT.test(fromRoot) ? FLAT_ODF_DECLARATION + fromRoot : null;
+      return flatOdfRoot.test(fromRoot) ? flatOdfDeclaration + fromRoot : null;
     }
   }
   return null;
@@ -214,6 +197,16 @@ function normalizeOdfXml(xml: string): string {
  * small. This covers flat FODS and an ODS archive's content.xml alike.
  */
 function enforceOdfXmlLimits(source: string): void {
+  const maxOdfTextSpaces = 1024 * 1024;
+  const maxOdfFormatWidth = 4096;
+  const odfFormatWidthAttributes = new Set([
+    'decimal-places',
+    'min-decimal-places',
+    'min-integer-digits',
+    'min-exponent-digits',
+    'min-numerator-digits',
+    'min-denominator-digits',
+  ]);
   const xml = normalizeOdfXml(source);
   // SheetJS's ODF tokenizer (`xlmlregex`), anchored. The reader expands only
   // what this matches, so the preflight must split tags the same way.
@@ -318,14 +311,14 @@ function enforceOdfXmlLimits(source: string): void {
         repeatedColumns = Math.max(repeatedColumns, count);
       } else if (isSpace && !closing && key === 'c') {
         const count = parseCount(raw, true);
-        if (count > MAX_ODF_TEXT_SPACES) {
-          throw new ImportArchiveTooLargeError(count, MAX_ODF_TEXT_SPACES);
+        if (count > maxOdfTextSpaces) {
+          throw new ImportArchiveTooLargeError(count, maxOdfTextSpaces);
         }
         spaces = Math.max(spaces, count);
-      } else if (ODF_FORMAT_WIDTH_ATTRIBUTES.has(key)) {
+      } else if (odfFormatWidthAttributes.has(key)) {
         const count = parseCount(raw, true);
-        if (count > MAX_ODF_FORMAT_WIDTH) {
-          throw new ImportArchiveTooLargeError(count, MAX_ODF_FORMAT_WIDTH);
+        if (count > maxOdfFormatWidth) {
+          throw new ImportArchiveTooLargeError(count, maxOdfFormatWidth);
         }
         chargeText(count);
       } else if (isCell && !closing && (key === 'string-value' || key === 'formula')) {
@@ -1115,9 +1108,6 @@ function hasIndirectCall(formula: string): boolean {
   );
 }
 
-/** How many values follow each key of a saved cell that takes more than one. */
-const CELL_FIELD_VALUES = new Map([['vt', 2], ['vtf', 3], ['vtc', 3], ['b', 4]]);
-
 /**
  * Strip references to other sheets (and `INDIRECT` calls) from a SocialCalc
  * save uploaded into a private room or workbook (ANT-2026-DIXHAZLD).
@@ -1132,6 +1122,12 @@ const CELL_FIELD_VALUES = new Map([['vt', 2], ['vtf', 3], ['vtc', 3], ['b', 4]])
  * definitions become `=#REF!` and foreign `condfmt:` lines are dropped.
  */
 export function dropSheetReferences(save: string, ownRoom?: string): string {
+  const cellFieldValues = new Map([
+    ['vt', 2],
+    ['vtf', 3],
+    ['vtc', 3],
+    ['b', 4],
+  ]);
   const SC = loadSocialCalc() as any;
   const isForeign = (formula: string): boolean =>
     hasIndirectCall(formula) || sheetReferences(formula).some((name) => name !== ownRoom);
@@ -1159,7 +1155,7 @@ export function dropSheetReferences(save: string, ownRoom?: string): string {
         kept.push(...parts.slice(at));
         break;
       }
-      const next = at + 1 + (CELL_FIELD_VALUES.get(key) ?? 1);
+      const next = at + 1 + (cellFieldValues.get(key) ?? 1);
       const field = parts.slice(at, next);
       const [, type, value, formula] = field;
       if ((key === 'vtf' || key === 'vtc') && isForeign(SC.decodeFromSave(formula))) {
@@ -1180,7 +1176,9 @@ export function dropSheetReferences(save: string, ownRoom?: string): string {
 export type SheetRefImport = (formula: string) => string | null;
 
 /** A single-sheet import brings along none of the sheets such a formula names. */
-const importSheetRefAsValue: SheetRefImport = () => null;
+function importSheetRefAsValue(): null {
+  return null;
+}
 
 // Stryker disable all
 export function cellToCommand(
