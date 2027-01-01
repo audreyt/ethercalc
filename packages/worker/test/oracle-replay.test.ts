@@ -2,7 +2,7 @@ import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:
 import { beforeAll, describe, it, expect } from 'vite-plus/test';
 
 import type { HttpScenario } from '@ethercalc/shared/oracle-scenarios';
-import { dispatchMatcher } from '@ethercalc/oracle-harness/matchers';
+import { dispatchMatcher } from '../../oracle-harness/src/matchers.ts';
 
 import worker from '../src/index.ts';
 
