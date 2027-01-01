@@ -83,12 +83,14 @@ export async function deleteStorageKeysMatching(
   storage: BatchWipeStorage,
   shouldDelete: (key: string) => boolean,
   pageSize: number = DO_STORAGE_WIPE_LIST_BATCH,
+  prefix?: string,
 ): Promise<void> {
   let startAfter: string | undefined;
   for (;;) {
-    const page = await storage.list(
-      startAfter === undefined ? { limit: pageSize } : { limit: pageSize, startAfter },
-    );
+    const opts: DurableObjectListOptions =
+      prefix === undefined ? { limit: pageSize } : { limit: pageSize, prefix };
+    if (startAfter !== undefined) opts.startAfter = startAfter;
+    const page = await storage.list(opts);
     const keys = Array.from(page.keys());
     await deleteStorageKeysBatched(storage, keys.filter(shouldDelete));
     if (keys.length < pageSize) break;

@@ -94,6 +94,7 @@
     "b2r:build": "node scripts/build-b2r.mjs --write",
     "b2r:check": "node scripts/build-b2r.mjs --check",
     "b2r:verify": "node scripts/verify-b2r.mjs",
+    "b2r:cli": "node scripts/verify-cli-b2r.mjs",
     "b2r:sequences": "node scripts/check-b2r-sequences.mjs",
     "b2r:mathlib": "node scripts/check-b2r-mathlib.mjs",
     "b2r:parity": "bun scripts/check-sheet-parity.ts",

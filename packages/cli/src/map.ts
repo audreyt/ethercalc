@@ -68,7 +68,7 @@ function isBareIpv6(value: string): boolean {
  * widening to a wider bind.
  */
 function normalizeHost(raw: string, sourceName: string): string {
-  if (raw.length === 0 || /[\s/\u0000-\u001f\u007f]/.test(raw)) {
+  if (raw.length === 0 || /[\s/=\u0000-\u001f\u007f]/.test(raw)) {
     throw new CliError(`${sourceName} must be a valid host address, got "${raw}"`);
   }
   if (raw.startsWith('[') || raw.endsWith(']')) {
@@ -76,6 +76,9 @@ function normalizeHost(raw: string, sourceName: string): string {
       const inner = raw.slice(1, -1);
       if (isBareIpv6(inner)) return inner;
     }
+    throw new CliError(`${sourceName} must be a valid host address, got "${raw}"`);
+  }
+  if (raw.includes('[') || raw.includes(']')) {
     throw new CliError(`${sourceName} must be a valid host address, got "${raw}"`);
   }
   if (raw.includes(':')) {
@@ -157,6 +160,9 @@ export function buildLaunchPlan(
   const hasKey = key !== undefined && key !== '';
   if (hasKey) {
     env['ETHERCALC_KEY'] = key;
+  } else if (flags.key === '' && inheritedEnv.ETHERCALC_KEY) {
+    // Explicit empty --key overrides an inherited secret so workerd sees no key.
+    env['ETHERCALC_KEY'] = '';
   }
   if (flags.cors === true) {
     env['ETHERCALC_CORS'] = '1';
@@ -202,6 +208,9 @@ export function buildLaunchPlan(
     : { host, port, socketAddr, persistTo, env, warnings };
 }
 
+const IPV4_LOOPBACK_RE =
+  /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
 function isLoopbackHost(host: string): boolean {
-  return host === 'localhost' || host === '::1' || host.startsWith('127.');
+  return host === 'localhost' || host === '::1' || IPV4_LOOPBACK_RE.test(host);
 }

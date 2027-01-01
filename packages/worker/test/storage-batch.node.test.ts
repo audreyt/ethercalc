@@ -8,12 +8,15 @@ import {
 
 function makeBatchStorage(initial: ReadonlyArray<[string, unknown]>) {
   const map = new Map<string, unknown>(initial);
-  const listCalls: Array<{ limit?: number; startAfter?: string }> = [];
+  const listCalls: Array<{ limit?: number; startAfter?: string; prefix?: string }> = [];
   const deleteCalls: string[][] = [];
   const storage = {
-    async list(opts?: { limit?: number; startAfter?: string }) {
+    async list(opts?: { limit?: number; startAfter?: string; prefix?: string }) {
       listCalls.push({ ...(opts ?? {}) });
       let keys = Array.from(map.keys()).sort();
+      if (opts?.prefix !== undefined) {
+        keys = keys.filter((k) => k.startsWith(opts.prefix!));
+      }
       if (opts?.startAfter !== undefined) {
         keys = keys.filter((k) => k > opts.startAfter!);
       }
@@ -83,5 +86,22 @@ describe('deleteStorageKeysMatching', () => {
       { limit: 2, startAfter: 'keep:1' },
     ]);
     expect(deleteCalls).toEqual([['a', 'b'], ['c']]);
+  });
+
+  it('scopes pagination to prefix when provided', async () => {
+    const { map, storage, listCalls, deleteCalls } = makeBatchStorage([
+      ['audit:0', 1],
+      ['log:0', 2],
+      ['log:1', 3],
+      ['log:2', 4],
+      ['snapshot', 5],
+    ]);
+    await deleteStorageKeysMatching(storage, () => true, 2, 'log:');
+    expect(Array.from(map.keys())).toEqual(['audit:0', 'snapshot']);
+    expect(listCalls).toEqual([
+      { limit: 2, prefix: 'log:' },
+      { limit: 2, prefix: 'log:', startAfter: 'log:1' },
+    ]);
+    expect(deleteCalls).toEqual([['log:0', 'log:1'], ['log:2']]);
   });
 });

@@ -12,6 +12,7 @@
 ## Rebuild and verify
 
 ```sh
+vp run b2r:cli   # checks kernel.bend, kernel.mjs, 11 laws, 5 mutants, 18 cases
 bend packages/cli/b2r/kernel.bend --verdict
 bend packages/cli/b2r/kernel.bend -o packages/cli/b2r/kernel.mjs
 (cd packages/cli/b2r && b2r-0.5.0 verify kernel.bend --laws LAWS.bend \

@@ -50,13 +50,16 @@ describe('buildLaunchPlan — per-flag and env precedence (ANT-2026-3ZZ63ODR)', 
     expect(plan.warnings).toEqual([]);
   });
 
-  it('canonicalizes bracketed IPv6 and suppresses keyless warnings for loopback hosts', () => {
+  it('canonicalizes bracketed IPv6 and suppresses keyless warnings only for real loopback hosts', () => {
     expect(buildLaunchPlan({ host: 'localhost' }).warnings).toEqual([]);
     expect(buildLaunchPlan({ host: '::1' }).warnings).toEqual([]);
+    expect(buildLaunchPlan({ host: '127.0.0.2' }).warnings).toEqual([]);
     const bracketed = buildLaunchPlan({ host: '[::1]' });
     expect(bracketed.host).toBe('::1');
     expect(bracketed.socketAddr).toBe('http=[::1]:8000');
     expect(bracketed.warnings).toEqual([]);
+    // Non-loopback hostnames starting with 127. must still emit the keyless warning.
+    expect(buildLaunchPlan({ host: '127.example.com' }).warnings).toHaveLength(1);
   });
 
   it('honours inherited ETHERCALC_HOST and ETHERCALC_PORT when flags are absent', () => {
@@ -110,6 +113,9 @@ describe('buildLaunchPlan — per-flag and env precedence (ANT-2026-3ZZ63ODR)', 
     expect(() => buildLaunchPlan({}, { ETHERCALC_HOST: '[::1' })).toThrow(CliError);
     expect(() => buildLaunchPlan({}, { ETHERCALC_HOST: 'http://127.0.0.1' })).toThrow(CliError);
     expect(() => buildLaunchPlan({}, { ETHERCALC_HOST: 'bad host' })).toThrow(CliError);
+    expect(() => buildLaunchPlan({}, { ETHERCALC_HOST: 'http=127.0.0.1' })).toThrow(CliError);
+    expect(() => buildLaunchPlan({}, { ETHERCALC_HOST: '127.0.0.1[x]y' })).toThrow(CliError);
+    expect(() => buildLaunchPlan({}, { ETHERCALC_HOST: '127.0.0.1]y' })).toThrow(CliError);
     expect(() => buildLaunchPlan({ persistTo: '' })).toThrow(CliError);
   });
 
@@ -133,6 +139,10 @@ describe('buildLaunchPlan — per-flag and env precedence (ANT-2026-3ZZ63ODR)', 
     const empty = buildLaunchPlan({ key: '' });
     expect(empty.env['ETHERCALC_KEY']).toBeUndefined();
     expect(empty.warnings).toHaveLength(1);
+
+    const cleared = buildLaunchPlan({ key: '' }, { ETHERCALC_KEY: 'from-env' });
+    expect(cleared.env['ETHERCALC_KEY']).toBe('');
+    expect(cleared.warnings).toHaveLength(1);
   });
 
   it('honours --cors, ETHERCALC_CORS, and ETHERCALC_DISABLE_ROOM_INDEX', () => {

@@ -109,6 +109,7 @@ import {
 import { core as sheetCore } from "./lib/sheet-core.ts";
 import {
   DO_STORAGE_BATCH_KEYS,
+  DO_STORAGE_WIPE_LIST_BATCH,
   deleteStorageKeysBatched,
   deleteStorageKeysMatching,
   putStorageEntriesBatched,
@@ -1792,17 +1793,25 @@ export class RoomDO implements DurableObject {
           // unlinks `<id>.sqlite` synchronously before a follow-up `put()`
           // commits, so a crash in that gap strips `meta:access`/`meta:parent`
           // and makes the room (and every surviving workbook child) public.
-          // Drop snapshot headers first so an interrupted wipe already reports
-          // `exists: false` while staying private, delete remaining data keys
-          // in bounded pages, and only stamp `meta:updated_at` once done so a
-          // crashed TTL alarm retries and finishes cleanup.
+          // Delete `log:*` before dropping snapshot headers so a crash
+          // mid-wipe cannot leave `#loadSpreadsheet()` replaying stale logs
+          // onto an empty snapshot. Then drop snapshot headers so `exists`
+          // reports false, delete remaining data keys in bounded pages, and
+          // only stamp `meta:updated_at` once done so a crashed TTL alarm
+          // retries and finishes cleanup.
+          const shouldDelete = (key: string) =>
+            sheetCore.wipeDeletesKey(wipeMode, classifyWipeKey(key));
+          await deleteStorageKeysMatching(
+            this.#state.storage,
+            shouldDelete,
+            DO_STORAGE_WIPE_LIST_BATCH,
+            STORAGE_KEYS.logPrefix,
+          );
           await this.#state.storage.delete([
             STORAGE_KEYS.snapshot,
             STORAGE_KEYS.snapshotMeta,
           ]);
-          await deleteStorageKeysMatching(this.#state.storage, (key) =>
-            sheetCore.wipeDeletesKey(wipeMode, classifyWipeKey(key)),
-          );
+          await deleteStorageKeysMatching(this.#state.storage, shouldDelete);
           await this.#state.storage.put(STORAGE_KEYS.metaUpdatedAt, Date.now());
         }
       } finally {

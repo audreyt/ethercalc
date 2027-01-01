@@ -11704,7 +11704,7 @@ describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', (
     record.map.set(STORAGE_KEYS.snapshot, 'PRIVATE-TOC');
     record.map.set(STORAGE_KEYS.metaUpdatedAt, 1);
     for (let i = 0; i < 40; i++) {
-      record.map.set(logKey(i), `cmd-${i}`);
+      record.map.set(logKey(i), `set A${i + 1} text t leaked-${i}`);
       record.map.set(auditKey(i), `audit-${i}`);
     }
     const state = makeState('crash-private', record);
@@ -11723,16 +11723,23 @@ describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', (
     const realDelete = state.storage.delete.bind(state.storage) as (
       key: string | string[],
     ) => Promise<boolean | number>;
-    let deleteCalls = 0;
+    let snapshotDropped = false;
+    let deletesAfterSnapshot = 0;
     Object.assign(state.storage, {
       async delete(key: string | string[]) {
-        deleteCalls += 1;
-        // Simulate an OOM crash halfway through the paginated wipe (after
-        // snapshot headers and the first page of logs are dropped).
-        if (deleteCalls === 3) {
-          throw new Error('simulated mid-wipe crash');
+        if (snapshotDropped) {
+          deletesAfterSnapshot += 1;
+          // Simulate an OOM crash mid-wipe right after snapshot headers and
+          // the first remaining page are dropped.
+          if (deletesAfterSnapshot === 2) {
+            throw new Error('simulated mid-wipe crash');
+          }
         }
-        return realDelete(key);
+        const res = await realDelete(key);
+        if (Array.isArray(key) && key.includes(STORAGE_KEYS.snapshot)) {
+          snapshotDropped = true;
+        }
+        return res;
       },
     });
 
@@ -11754,8 +11761,13 @@ describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', (
     expect(record.map.has(STORAGE_KEYS.snapshot)).toBe(false);
     expect(record.map.get(STORAGE_KEYS.metaUpdatedAt)).toBe(1);
 
+    // Every log:* entry must already have been removed BEFORE snapshot headers
+    // were dropped so #loadSpreadsheet() cannot resurrect deleted edits.
+    expect(Array.from(record.map.keys()).some((k) => k.startsWith(STORAGE_KEYS.logPrefix))).toBe(false);
+
     // Anonymous /_do/access MUST still deny after the crash (simulating
-    // a workbook child P.1 querying P after restart).
+    // a workbook child P.1 querying P after restart), and an owner CSV read
+    // must observe an empty sheet rather than replayed log entries.
     const recovered = new RoomDO(makeState('crash-private', record), env);
     const anonAccess = await recovered.fetch(new Request('https://do/_do/access'));
     expect(await anonAccess.json()).toMatchObject({
@@ -11763,6 +11775,12 @@ describe('RoomDO — crash-safe protected tombstone wipe (ANT-2026-VPNE3KL1)', (
       canRead: false,
       canWrite: false,
     });
+    mockCreate.mockClear();
+    const ownerCsv = await recovered.fetch(
+      new Request('https://do/_do/csv', { headers: { 'X-EC-Uid': PRIVATE_ACL.owner } }),
+    );
+    expect(ownerCsv.status).toBe(200);
+    expect(mockCreate).toHaveBeenCalledWith({ log: [] });
 
     // Retried alarm completes cleanup with bounded page sizes (<= 16) and
     // refreshes meta:updated_at only after all data keys are gone.

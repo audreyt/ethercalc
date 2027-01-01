@@ -33,7 +33,7 @@ import type { LaunchPlan } from '../packages/cli/src/map.ts';
 import { main as migrateMain } from '../packages/migrate/src/cli.ts';
 import { RespClient } from '../packages/migrate/src/resp-client.ts';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = path.dirname(realpathSync(fileURLToPath(import.meta.url)));
 const repoRoot = path.resolve(here, '..');
 const workerDir = path.join(repoRoot, 'packages', 'worker');
 const workerdDir = path.join(workerDir, 'workerd');
@@ -66,14 +66,29 @@ function isExecutable(filePath: string): boolean {
  * does not pass `--control-fd=3` and requires Node.js). Prefers the version
  * pinned by `wrangler` in `bun.lock` so `compatibilityDate` always matches.
  */
+function expectedWorkerdPlatformPkg(): { pkg: string; binName: string } | null {
+  const arch = process.arch === 'x64' ? '64' : process.arch;
+  if (process.platform === 'darwin' && (arch === 'arm64' || arch === '64')) {
+    return { pkg: `workerd-darwin-${arch}`, binName: 'workerd' };
+  }
+  if (process.platform === 'linux' && (arch === 'arm64' || arch === '64')) {
+    return { pkg: `workerd-linux-${arch}`, binName: 'workerd' };
+  }
+  if (process.platform === 'win32' && arch === '64') {
+    return { pkg: 'workerd-windows-64', binName: 'workerd.exe' };
+  }
+  return null;
+}
+
 function findWorkerdBinary(): string | null {
+  const target = expectedWorkerdPlatformPkg();
+  const binName = target?.binName ?? 'workerd';
   const findPlatformUnder = (parentDir: string): string | null => {
     const cfDir = path.join(parentDir, '@cloudflare');
     if (!existsSync(cfDir)) return null;
-    for (const entry of readdirSync(cfDir)) {
-      if (!entry.startsWith('workerd-')) continue;
-      const bin = path.join(cfDir, entry, 'bin', 'workerd');
-      if (isExecutable(bin)) return bin;
+    if (target) {
+      const exact = path.join(cfDir, target.pkg, 'bin', target.binName);
+      return isExecutable(exact) ? exact : null;
     }
     return null;
   };
@@ -98,11 +113,12 @@ function findWorkerdBinary(): string | null {
   const direct = findPlatformUnder(path.join(repoRoot, 'node_modules'));
   if (direct) return direct;
 
-  // 3. Bun store layout: node_modules/.bun/@cloudflare+workerd-<arch>@<ver>/...
+  // 3. Bun store layout: node_modules/.bun/@cloudflare+<pkg>@<ver>/...
   const bunStore = path.join(repoRoot, 'node_modules', '.bun');
-  if (existsSync(bunStore)) {
+  if (target && existsSync(bunStore)) {
+    const prefix = `@cloudflare+${target.pkg}@`;
     const candidates = readdirSync(bunStore)
-      .filter((name) => name.startsWith('@cloudflare+workerd-'))
+      .filter((name) => name.startsWith(prefix))
       .sort()
       .reverse();
     for (const entry of candidates) {
@@ -114,7 +130,7 @@ function findWorkerdBinary(): string | null {
   // 4. Fallback: workerd on PATH.
   for (const dir of (process.env['PATH'] ?? '').split(path.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, 'workerd');
+    const candidate = path.join(dir, binName);
     if (isExecutable(candidate)) return candidate;
   }
   return null;
@@ -202,6 +218,12 @@ async function launchWorkerd(plan: LaunchPlan): Promise<number> {
 
   try {
     const doDir = path.resolve(plan.persistTo ?? '.ethercalc-data');
+    if (doDir === path.parse(doDir).root) {
+      process.stderr.write(
+        'ethercalc: ERROR — persistence directory must not be filesystem root.\n',
+      );
+      return 64;
+    }
     mkdirSync(doDir, { recursive: true });
     if (existsSync(path.join(doDir, 'v3', 'do'))) {
       process.stderr.write(
