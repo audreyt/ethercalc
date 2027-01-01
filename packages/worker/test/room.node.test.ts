@@ -14684,3 +14684,371 @@ it('requires the actual private workbook parent for local sheets and checks gran
  expect((await room.fetch(new Request('https://do/_do/csv?name=book.1',{headers:{'X-EC-Uid':'uid-owner'}}))).status).toBe(status);
  }
 });
+
+describe("room transport and workbook contracts", () => {
+  function fixture(name = "book", env = makeEnv()) {
+    const record: FakeStorageRecord = { map: new Map() };
+    const room = new RoomDO(makeState(name, record), env);
+    const call = (path: string, method = "GET", headers: Record<string, string> = {}) =>
+      room.fetch(new Request(`https://do/_do/${path}`, { method, headers }));
+    return { record, room, call };
+  }
+  async function plain(pending: Promise<Response>, status: number, text: string) {
+    const response = await pending;
+    expect([response.status, await response.text()]).toEqual([status, text]);
+  }
+
+  it("keeps method-specific handlers off unimplemented methods", async () => {
+    const { call, record } = fixture();
+    for (const path of [
+      "access",
+      "pitr-restore",
+      "pitr-touch",
+      "append-rows",
+      "child-snapshot",
+      "set-parent",
+      "backfill-children",
+      "import-append-toc",
+      "workbook-kind",
+      "sheet-data",
+      "rename",
+      "install",
+      "clone",
+      "seed",
+      "snapshot-chunk",
+      "init-private",
+      "ws",
+      "legacy-ws",
+      "ws-lifeline",
+      "fire-trigger",
+      "housekeeping-queue",
+      "cells/",
+      "unknown/cells/A1",
+    ]) {
+      await plain(call(`${path}?name=book`, "PATCH"), 501, "Not implemented");
+    }
+    expect(record.map.size).toBe(0);
+  });
+
+  it("keeps source selection and source membership separate across the 32nd link", async () => {
+    const { record, call } = fixture();
+    const owner = { "X-EC-Uid": "uid-owner" };
+    const check = { "X-EC-Link-Check": "book" };
+    const uri = (name: string) => `source?name=book&source=${name}`;
+    await plain(fixture().call(uri("data"), "POST", owner), 403, "Private workbook required");
+    markPrivate(record);
+    await plain(call(uri("data"), "GET", check), 403, "");
+    await plain(call(uri("data"), "POST", { "X-EC-Uid": "uid-writer" }), 403, "Owner required");
+    await plain(call(uri("x".repeat(257)), "POST", owner), 400, "Invalid source");
+    const names = Array.from({ length: 31 }, (_, i) => `data${i}`);
+    record.map.set("meta:linked-public-sources", names);
+    const last = "x".repeat(256);
+    await plain(call(uri(last), "POST", owner), 200, "OK");
+    await plain(call(uri(last), "POST", owner), 200, "OK");
+    await plain(call(uri("other"), "POST", owner), 409, "Too many linked sources");
+    await plain(call(uri(last), "GET", check), 200, "");
+    await plain(call(uri("other"), "GET", check), 403, "");
+    await plain(call("source", "GET", check), 403, "");
+    await plain(call(uri(last), "DELETE", owner), 200, "OK");
+    expect(record.map.get("meta:linked-public-sources")).toEqual(names);
+    await plain(call(uri(last), "GET", check), 403, "");
+  });
+
+  it("validates the reservation envelope before making any changes", async () => {
+    const { record, room } = fixture();
+    const send = (body: unknown) => room.fetch(appendTocRequest("book", body));
+    const base = { requestId: "Req_2-Z", phase: "reserve" };
+    await plain(room.fetch(appendTocRequest(null, base)), 400, "room name required");
+    await plain(send("{"), 400, "invalid JSON body");
+    for (const body of [null, 0, {}, []]) await plain(send(body), 400, "phase required");
+    for (const requestId of [undefined, "", 2, "z".repeat(129), "!", "x!", "!x"]) {
+      await plain(send({ ...base, requestId }), 400, "valid requestId required");
+    }
+    for (const sheets of [null, {}, [], [null], [42], [{}], [{ title: 0 }]]) {
+      await plain(send({ ...base, sheets }), 400, "sheets array required");
+    }
+    await plain(
+      send({ ...base, sheets: Array(257).fill({ title: "X" }) }),
+      413,
+      "workbook exceeds 256 sheets (257)",
+    );
+    await plain(send({ ...base, phase: "other" }), 400, "invalid phase");
+    await plain(send({ ...base, phase: "commit" }), 409, "reservation not found");
+    expect(record.map.size).toBe(0);
+  });
+
+  it("holds up to sixteen reservations until exactly ten minutes and does not recycle ids", async () => {
+    const { room, record } = fixture();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1700000000000);
+    onTestFinished(() => {
+      clock.mockRestore();
+    });
+    const reserve = (requestId: string, title = "News", uid = "author") =>
+      room.fetch(
+        appendTocRequest("book", { requestId, phase: "reserve", sheets: [{ title }] }, uid),
+      );
+    const first = "Z".repeat(128);
+    const initial = await reserve(first);
+    expect(initial.status).toBe(201);
+    const stored = await initial.json();
+    expect(stored).toEqual({
+      requestId: first,
+      firstIndex: 1,
+      sheets: [{ subroom: "book.1", link: "/book.1", title: "News" }],
+    });
+    for (let i = 1; i < 16; i++) expect((await reserve(`r${i}`)).status).toBe(201);
+    await plain(reserve(first, "Changed"), 409, "requestId already reserved");
+    await plain(reserve(first, "News", "another"), 409, "requestId already reserved");
+    clock.mockReturnValue(1700000599999);
+    expect(await (await reserve(first)).json()).toEqual(stored);
+    await plain(reserve("last"), 429, "too many pending sheet operations");
+    clock.mockReturnValue(1700000600000);
+    expect(await (await reserve("last", "a".repeat(257))).json()).toEqual({
+      requestId: "last",
+      firstIndex: 17,
+      sheets: [{ subroom: "book.17", link: "/book.17", title: "a".repeat(256) }],
+    });
+    expect(record.map.has(`meta:multi-reservation:${first}`)).toBe(false);
+  });
+
+  it("forwards a matching verification request and preserves retry details", async () => {
+    const requests: Request[] = [];
+    let reply = new Response("retry", { status: 400 });
+    const { room } = fixture(
+      "book",
+      makeEnvWithParentAccess(() => reply, requests),
+    );
+    const send = (phase: string, uid = "writer") =>
+      room.fetch(
+        appendTocRequest(
+          "book",
+          {
+            phase,
+            requestId: "op",
+            sheets: [{ title: "Q1" }],
+          },
+          uid,
+        ),
+      );
+    expect((await send("reserve")).status).toBe(201);
+    await plain(send("commit", "other"), 403, "Forbidden");
+    expect(requests).toHaveLength(0);
+    await plain(send("commit"), 400, "retry");
+    const req = requests[0]!;
+    expect(req.method).toBe("POST");
+    expect(req.url).toBe("https://do.local/_do/child-snapshot?name=book.1");
+    expect(req.headers.get("X-EC-Allocation")).toBe("op");
+    expect(req.headers.get("X-EC-Uid")).toBe("writer");
+    expect(req.headers.get("Content-Type")).toBe("application/json");
+    expect(await req.json()).toEqual({ mode: "verify", parent: "book", snapshot: "" });
+    reply = new Response(null, { status: 200 });
+    await plain(send("commit"), 500, "child verification failed");
+    reply = new Response(null, { status: 501 });
+    await plain(send("commit"), 501, "Not implemented");
+    reply = new Response("discarded", { status: 409 });
+    await reply.text();
+    await plain(send("commit"), 409, "child verification failed");
+  });
+});
+
+it("never reattaches a committed first child during an ordinary or overlapping import", async () => {
+  for (const [seed, titles, existing, pending, proof, expected] of [
+    [true, ["Sheet1"], false, false, true, 1],
+    [false, ["Sheet1"], false, false, true, 30],
+    ["true", ["Sheet1"], false, false, true, 30],
+    [true, ["Sheet1", "Sheet2"], false, false, true, 30],
+    [true, ["Data"], false, false, true, 30],
+    [true, ["Sheet1"], true, false, true, 30],
+    [true, ["Sheet1"], false, true, true, 31],
+    [true, ["Sheet1"], false, false, false, 30],
+    [true, ["Sheet1"], false, false, "true", 30],
+  ] as const) {
+    const record: FakeStorageRecord = { map: new Map() };
+    record.map.set("meta:committed-first-child", proof);
+    record.map.set(STORAGE_KEYS.metaNextChildIndex, 30);
+    if (existing) record.map.set(STORAGE_KEYS.snapshot, "version:1.5\n");
+    const room = new RoomDO(makeState("book", record), makeEnv());
+    const reserve = (requestId: string, seedFlag: unknown) =>
+      room.fetch(
+        appendTocRequest("book", {
+          phase: "reserve",
+          requestId,
+          seed: seedFlag,
+          sheets: titles.map((title) => ({ title })),
+        }),
+      );
+    if (pending) expect((await reserve("first", false)).status).toBe(201);
+    expect(await (await reserve("second", seed)).json()).toMatchObject({ firstIndex: expected });
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(
+      Math.max(30, expected + titles.length),
+    );
+  }
+});
+
+it("publishes explicit origin visibility and content type for direct snapshots", async () => {
+  for (const isPrivate of [false, true]) {
+    const record: FakeStorageRecord = { map: new Map([[STORAGE_KEYS.snapshot, "version:1.5\n"]]) };
+    if (isPrivate) markPrivate(record);
+    const room = new RoomDO(makeState("data", record), makeEnv());
+    const response = await room.fetch(
+      new Request("https://do/_do/snapshot?name=data", { headers: { "X-EC-Uid": "uid-owner" } }),
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(response.headers.get("X-EC-Source-Private")).toBe(isPrivate ? "1" : "0");
+    expect(await response.text()).toBe("version:1.5\n");
+  }
+});
+
+it("returns actionable metadata errors without changing the child or parent", async () => {
+  const env = { ...makeEnv(), ETHERCALC_MIGRATE_TOKEN: "migrate-token" };
+  for (const parent of [true, false]) {
+    const record: FakeStorageRecord = { map: new Map() };
+    if (parent) markPrivate(record);
+    const before = new Map(record.map);
+    const endpoint = parent ? "/_do/backfill-children" : "/_do/set-parent";
+    const name = parent ? "book" : "book.19";
+    const room = new RoomDO(makeState(name, record), env);
+    const send = async (
+      body: unknown,
+      status: number,
+      message: string,
+      roomName: string | null = name,
+      uid: string | null = "uid-owner",
+    ) => {
+      const res = await room.fetch(operatorRequest(endpoint, roomName, body, uid));
+      expect([res.status, await res.text()]).toEqual([status, message]);
+    };
+    const label = parent ? "backfill" : "set-parent";
+    const data = parent ? { children: ["book.19"] } : { parent: "book" };
+    await send({}, 400, "room name required", null);
+    await send("{", 400, `${label} body must be valid JSON`);
+    for (const value of [null, 3]) await send(value, 400, `${label} body must be an object`);
+    for (const body of [
+      {},
+      data,
+      { ...data, approved: 1 },
+      { ...data, approved: true, dryRun: "false" },
+    ]) {
+      await send(
+        body,
+        400,
+        `${label} body must be ${parent ? "{children,approved:true,dryRun?:boolean}" : "{parent,approved:true,dryRun?:boolean}"}`,
+      );
+    }
+    const valid = { ...data, approved: true };
+    await send(valid, 403, "Forbidden", name, null);
+    if (!parent)
+      for (const suffix of ["", "0", "01", "-1", "1a", "a1", "1.2"]) {
+        await send(valid, 400, "child room is outside parent namespace", `book.${suffix}`);
+      }
+    expect(record.map).toEqual(before);
+  }
+});
+
+it("restores the earliest live writer window at eviction and expires it exactly at ten seconds", async () => {
+  const now = 1712345678900;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  onTestFinished(() => {
+    clock.mockRestore();
+  });
+  const attach = (startedAt: unknown, count: unknown) => ({
+    room: "r",
+    auth: "r",
+    user: "u",
+    rateWindowStartedAt: startedAt,
+    rateMessageCount: count,
+  });
+  const frame = JSON.stringify({ type: "ask.ecell", user: "u", room: "r" });
+  for (const [start, count, expected] of [
+    [now + 1, 123, 1],
+    [now - 10000, 2, 1],
+    [now - 9999, 3, 4],
+    [now, "10", 1],
+    [String(now), 5, 1],
+    [now, -2, 1],
+    [now, Infinity, 1],
+    [now, 0, 1],
+  ] as const) {
+    const log: FakeWsLog = { sent: [] };
+    const sender = makeFakeWs(log, attach(start, count));
+    const room = new RoomDO(makeState("r", { map: new Map() }), makeEnv());
+    await room.webSocketMessage(sender, frame);
+    expect(log.serializedAttachment).toMatchObject({
+      rateMessageCount: expected,
+      rateWindowStartedAt: expected === 1 ? now : start,
+    });
+  }
+  const peer = (at: unknown, n: unknown) => makeFakeWs({ sent: [] }, attach(at, n));
+  const peers = [
+    peer(now - 9999, 300),
+    peer(now, 300),
+    peer(now, 300),
+    peer(now, 300),
+    peer(now, 299),
+    peer(now - 10000, 1),
+    peer(now + 1, 1),
+    peer(now, "1"),
+    peer(String(now), 1),
+  ];
+  const room = new RoomDO(makeWsAwareState("r", { map: new Map() }, peers).state, makeEnv());
+  const send = async () => {
+    const log: FakeWsLog = { sent: [] };
+    await room.webSocketMessage(makeFakeWs(log, attach(now, 0)), frame);
+    return log;
+  };
+  expect((await send()).closed).not.toBe(true);
+  expect(await send()).toMatchObject({
+    closeCode: 1008,
+    closeReason: "Room message rate exceeded",
+  });
+  clock.mockReturnValue(now + 1);
+  expect((await send()).closed).not.toBe(true);
+});
+
+it("keeps the next child watermark monotone on replacement, independent of the first-child flag", async () => {
+  for (const [prior, next, flag, expected] of [
+    [3, 4, "1", 4],
+    [7, 2, "1", 7],
+    [3, 3, "0", 3],
+    [3, 1, "1", 3],
+    ["7", 4, "1", 4],
+    [4.5, 2, "1", 2],
+    [3, 8.1, "1", 3],
+    [3, 10, "0", 10],
+  ] as const) {
+    const record: FakeStorageRecord = { map: new Map() };
+    record.map.set(STORAGE_KEYS.metaNextChildIndex, prior);
+    const room = new RoomDO(makeState("book", record), makeEnv());
+    const res = await room.fetch(
+      new Request("https://do/_do/snapshot?name=book", {
+        method: "PUT",
+        headers: { "X-EC-First-Child": flag, "X-EC-Next-Child": String(next) },
+        body: "version:1.5\n",
+      }),
+    );
+    expect(res.status).toBe(201);
+    expect(record.map.get(STORAGE_KEYS.metaNextChildIndex)).toBe(expected);
+    expect(record.map.has("meta:committed-first-child")).toBe(
+      flag === "1" && next > 1 && Number.isInteger(next),
+    );
+  }
+});
+
+it("reports exact octets and source visibility on a multi-chunk save", async () => {
+  for (const privateSheet of [true, false]) {
+    const record: FakeStorageRecord = { map: new Map() };
+    if (privateSheet) markPrivate(record);
+    record.map.set(STORAGE_KEYS.snapshotMeta, { chunks: 2, bytes: 8 });
+    record.map.set(snapshotChunkKey(0), "表");
+    record.map.set(snapshotChunkKey(1), "💡!");
+    const room = new RoomDO(makeState("book", record), makeEnv());
+    const res = await room.fetch(
+      new Request("https://do/_do/snapshot?name=book", { headers: { "X-EC-Uid": "uid-owner" } }),
+    );
+    expect(res.headers.get("Content-Length")).toBe("8");
+    expect(res.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(res.headers.get("X-EC-Source-Private")).toBe(privateSheet ? "1" : "0");
+    expect(await res.text()).toBe("表💡!");
+  }
+});

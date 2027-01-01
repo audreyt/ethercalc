@@ -162,19 +162,6 @@ const ODF_REWINDING_STATE =
 const ODF_PLAIN_TAG = /^<(?:\/[^\s/]+\s*|[^\s/]+(?:\s+[^\s/"]+"[^"]*")*\s*\/?)>$/;
 
 /**
- * Every element the ODF reader in SheetJS pushes on its state stack. While
- * `master-styles` is the top one it reads no paragraph, and each name from
- * `annotation` onwards makes it lose the start of the paragraph that is open.
- */
-const ODF_READER_SCOPES = new Set([
-  'document', 'document-content', '电子表格文档', 'spreadsheet', '主体', 'scripts', 'styles',
-  'font-face-decls', 'master-styles',
-  'annotation', 'meta', '元数据', 'settings', 'config-item-set', 'config-item-map-indexed',
-  'config-item-map-entry', 'config-item-map-named', 'shapes', 'frame', 'text-box', 'image',
-  'data-pilot-tables', 'list-style', 'form', 'dde-links', 'event-listeners', 'chart',
-]);
-
-/**
  * Find the flat ODF root after XML declarations and comments of any length.
  * Returns the document from its root tag on, behind a minimal XML declaration,
  * or `null` when `xml` is not flat ODF. That text is what gets checked and
@@ -302,6 +289,11 @@ function* sheetJsAttributes(tag: string): Generator<[key: string, value: string,
  * reader gets the text (`content`), track its state and charge every copy.
  */
 function enforceOdfXmlLimits(source: string, expandedText = 0, isContent = true): number {
+  return measureOdfXml(source, expandedText, isContent).expandedText;
+}
+
+/** Source rereads and expanded cell copies have independent limits. */
+function measureOdfXml(source: string, expandedText = 0, isContent = true) {
   const odfFormatDigitBytes = 40;
   const maxOdfTextSpaces = 1024 * 1024;
   const maxOdfFormatWidth = 4096;
@@ -488,6 +480,8 @@ function enforceOdfXmlLimits(source: string, expandedText = 0, isContent = true)
       chargeText(spaces * Math.max(1, rowRepeat) * cellRepeat);
       spacesBefore += spaces;
     }
+    const rewinds = ODF_REWINDING_STATE.test(name);
+    const scope = rewinds || ODF_STATE.test(name);
     if (name === 'p' || name === '文本串') {
       // SheetJS copies, at each end tag, everything since the last paragraph
       // start it recorded, whichever paragraph that was. The part a previous
@@ -501,7 +495,7 @@ function enforceOdfXmlLimits(source: string, expandedText = 0, isContent = true)
           paragraphStart = start + spacesBefore;
         }
       }
-    } else if (ODF_READER_SCOPES.has(name)) {
+    } else if (scope) {
       if (closing) scopes.pop();
       else if (!selfClosing) scopes.push(name);
       if (name !== 'annotation') {
@@ -520,8 +514,7 @@ function enforceOdfXmlLimits(source: string, expandedText = 0, isContent = true)
     if (isContent) {
       // A style on which the reader sees no name is filed as "undefined".
       if (styleNames.length === 0 || !/[ \r\n]/.test(tag)) styleNames.push('undefined');
-      const rewinds = ODF_REWINDING_STATE.test(name);
-      if (rewinds || ODF_STATE.test(name)) {
+      if (scope) {
         if (closing) inMasterStyles.pop();
         else if (!selfClosing) inMasterStyles.push(name === 'master-styles');
       }
@@ -665,7 +658,7 @@ function enforceOdfXmlLimits(source: string, expandedText = 0, isContent = true)
     }
   }
   finishRow();
-  return expandedText;
+  return { expandedText, sourceRead };
 }
 
 export function assertWorkbookFormat(
@@ -944,7 +937,7 @@ function encodedTextLength(text: string): number {
  * base formula into every referencing cell. Tags are grouped by sorting on
  * purpose: a `Map` keyed by `si` goes quadratic on values picked to collide.
  */
-function enforceOoxmlSharedFormulaLimit(xml: string): void {
+function enforceOoxmlSharedFormulaLimit(xml: string): number {
   const formulaOpen = /<(?:[A-Za-z_][\w.-]*:)?f(?=[\s>/])([^<>]*)>/g;
   const formulas: Array<{ si: number; length: number }> = [];
   let bodyEnd = 0;
@@ -985,6 +978,7 @@ function enforceOoxmlSharedFormulaLimit(xml: string): void {
       throw new ImportArchiveTooLargeError(expanded);
     }
   }
+  return expanded;
 }
 
 /** The value SheetJS's `parsexmltag` files under the lower-case attribute `name` of a tag. */
@@ -1051,10 +1045,6 @@ function sheetJsFormula(content: string): string {
   return (formula + unescapeXml(text.slice(at))).replace(/_xlfn\./g, '');
 }
 
-/** The addresses SheetJS rewrites when it copies a shared formula (its `crefregex`). */
-const SHIFTED_ADDRESS =
-  /(?:^|[^._A-Z0-9])(\$?)([A-Z]{1,2}|[A-W][A-Z]{2}|X[A-E][A-Z]|XF[A-D])(\$?)(10[0-3]\d{4}|104[0-7]\d{3}|1048[0-4]\d{2}|10485[0-6]\d|104857[0-6]|[1-9]\d{0,5})(?![_.(A-Za-z0-9])/g;
-
 /** XFD, the last column an OOXML worksheet has, as a zero-based index. */
 const MAX_OOXML_COLUMN = 16_383;
 
@@ -1113,7 +1103,7 @@ function chargeXmlSharedFormulaCopies(xml: string, charged: number): number {
         throw new ImportColumnOutOfRangeError(`shared-formula:c=${to.c}`, to.c + 1);
       }
       let length = base.formula.length;
-      for (const [, fixedColumn, letters, fixedRow, digits] of base.formula.matchAll(SHIFTED_ADDRESS)) {
+      for (const [, , fixedColumn, letters, fixedRow, digits] of base.formula.matchAll(FORMULA_CELL_REFERENCE)) {
         if (!fixedColumn) {
           length += encodeColumn(XLSX.utils.decode_col(letters!) + to.c - base.c).length - letters!.length;
         }
@@ -1580,7 +1570,7 @@ export const DEFAULT_WORKBOOK_READ_LIMITS: WorkbookReadLimits = {
  * it, and throws as soon as a total goes over its limit. The patterns are
  * stateful and so belong to the one read.
  */
-function workbookMarkupBudget(limits: WorkbookReadLimits): (text: string) => void {
+function workbookMarkupBudget(limits: WorkbookReadLimits) {
   const sheets = { limit: limits.maxSheets, unit: 'sheets', total: 0 };
   const markup = { limit: limits.maxMarkup, unit: 'markup units', total: 0 };
   const charges = [
@@ -1592,15 +1582,30 @@ function workbookMarkupBudget(limits: WorkbookReadLimits): (text: string) => voi
     [/[<&]|_x/gi, markup, 2],
     [/=/g, markup, 1],
   ] as const;
-  return (text) => {
+  // Record just five costs. Replaying them in order preserves the first
+  // over-limit token, including partial groups with a weight above one.
+  return (text: string) => {
+    const costs: number[] = [];
     for (const [token, budget, weight] of charges) {
+      const start = budget.total;
       while (token.test(text)) {
         budget.total += weight;
         if (budget.total > budget.limit) {
           throw new ImportArchiveTooLargeError(budget.total, budget.limit, budget.unit);
         }
       }
+      costs.push(budget.total - start);
     }
+    return () => {
+      for (const [index, [, budget, weight]] of charges.entries()) {
+        const next = budget.total + costs[index]!;
+        if (next > budget.limit) {
+          const fits = Math.floor((budget.limit - budget.total) / weight);
+          throw new ImportArchiveTooLargeError(budget.total + (fits + 1) * weight, budget.limit, budget.unit);
+        }
+        budget.total = next;
+      }
+    };
   };
 }
 
@@ -1778,8 +1783,21 @@ function readWithinByteBudget(
       const lookupLimit = Math.min(MAX_WORKBOOK_LOOKUP_CHARS, limits.maxLookupChars ?? MAX_WORKBOOK_LOOKUP_CHARS);
       if (!(readLimit >= 0 && lookupLimit >= 0)) throw new RangeError('Invalid workbook budget');
       let reads = 0;
+      const chargeRead = (amount: number) => {
+        reads += amount;
+        if (reads > readLimit) throw new ImportArchiveTooLargeError(reads, readLimit);
+      };
       let lookups = 0;
       let copied = 0;
+      // Only retain one decoded part. Repeated sheet references can reuse
+      // immutable XML, but each reference still pays the entire read cost.
+      let recent: {
+        index: number;
+        recharge: () => void;
+        result: string;
+        shared: string | undefined;
+        steps: number;
+      } | undefined;
       let lastRead: string | undefined;
       let cells = -1;
       let probed = false;
@@ -1824,20 +1842,25 @@ function readWithinByteBudget(
           }
           // Each read counts twice, for the member's bytes and for its text;
           // the limit allows for both.
-          reads += size + raw.length;
-          if (reads > readLimit) {
-            throw new ImportArchiveTooLargeError(reads, readLimit);
+          chargeRead(size + raw.length);
+          if (recent && recent.index === index) {
+            recent.recharge();
+            chargeRead(recent.steps);
+          } else {
+            recent = undefined;
+            const text = sheetJsText(raw);
+            const recharge = chargeMarkup(text);
+            const parsed = odf && name === 'content.xml' ? importedOdf(text) : importedOoxml(name, text);
+            const steps = odf ? 0 : countChartCacheSteps(parsed);
+            chargeRead(steps);
+            recent = {
+              index, recharge, steps,
+              shared: parsed.includes('t="shared"') ? parsed : undefined,
+              result: odf ? parsed : markSharedFormulas(parsed),
+            };
           }
-          const text = sheetJsText(raw);
-          chargeMarkup(text);
-          const parsed = odf && name === 'content.xml' ? importedOdf(text) : importedOoxml(name, text);
-          if (parsed.includes('t="shared"')) lastRead = parsed;
-          if (!odf) {
-            reads += countChartCacheSteps(parsed);
-            if (reads > readLimit) throw new ImportArchiveTooLargeError(reads, readLimit);
-            return markSharedFormulas(parsed);
-          }
-          return parsed;
+          lastRead = recent.shared;
+          return recent.result;
         });
       }
       // SheetJS reads `cellNF` once before it starts and then once for each
@@ -2509,4 +2532,8 @@ export function xlsxToLoadClipboardCommands(
 // Stryker restore all
 
 /** @internal XML adapters: test their contracts separately from SheetJS parser versions. */
-export { chargeXmlSharedFormulaCopies, sheetJsText, boundXmlAttribute, ooxmlReadBytes };
+export {
+  importedOdf, countChartCacheSteps, measureOdfXml, odfReadText, normalizeOdfXml, flatOdfDocument,
+  sheetJsAttribute, sheetJsAttributes, sheetJsFormula, countRereadOoxmlText,
+  enforceOoxmlSharedFormulaLimit, importedOoxml, markSharedFormulas, expandSharedFormulas,
+  enforceOdfXmlLimits, chargeXmlSharedFormulaCopies, sheetJsText, boundXmlAttribute, ooxmlReadBytes };
