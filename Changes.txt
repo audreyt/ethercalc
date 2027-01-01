@@ -13,6 +13,27 @@ EtherCalc bundles SocialCalc from the audreyt/socialcalc fork; see
 Unreleased
 ==============================================================================
 
+Security
+- CLI (`bin/ethercalc`) now launches standalone `workerd` directly instead of
+  `wrangler dev` / Miniflare, removing the V8 inspector proxy, Local Explorer
+  D1 SQL routes, unauthenticated Miniflare control port, and WebSocket
+  permessage-deflate negotiation from the CLI launch path (ANT-2026-H36YT1WT,
+  ANT-2026-3ZZ63ODR, ANT-2026-XGKSMVP1). Operators who previously ran
+  `bin/ethercalc` on a reachable address should rotate `ETHERCALC_KEY`,
+  `ETHERCALC_MIGRATE_TOKEN`, and AuthDO's session-signing secret.
+- CLI (`packages/cli`) now honours inherited `ETHERCALC_HOST`, `ETHERCALC_PORT`,
+  and `ETHERCALC_DATA_DIR` with flag > env > default precedence (proved in
+  `packages/cli/b2r/kernel.bend`) and rejects malformed host/port values
+  instead of widening to `0.0.0.0`.
+- Protected rooms (private rooms, workbook children with `meta:parent`, and
+  ACL-bearing rooms) never call `storage.deleteAll()` during `DELETE`,
+  `stopHuddle`, or `ETHERCALC_EXPIRE` TTL expiry (proved in
+  `packages/worker/b2r/kernel.bend`). Non-tombstone keys are deleted in bounded
+  pages while tombstone keys remain durably stored throughout, and
+  `meta:updated_at` is stamped only after cleanup finishes so an interrupted
+  expiry retries safely without declassifying surviving sheets
+  (ANT-2026-VPNE3KL1).
+
 ==============================================================================
 0.20261227.0 — 2026-12-27
 ==============================================================================

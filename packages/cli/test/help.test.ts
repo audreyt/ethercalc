@@ -4,8 +4,6 @@ import { HELP_TEXT } from '../src/help.ts';
 
 describe('HELP_TEXT', () => {
   it('documents every legacy flag by name', () => {
-    // This list is the §13 Q6 preservation contract. If a flag is dropped
-    // from help.ts without a release note, this test breaks.
     const requiredFlags = [
       '--key',
       '--cors',
@@ -13,6 +11,7 @@ describe('HELP_TEXT', () => {
       '--host',
       '--expire',
       '--basepath',
+      '--persist-to',
       '--keyfile',
       '--certfile',
       '--help',
@@ -26,11 +25,19 @@ describe('HELP_TEXT', () => {
     expect(HELP_TEXT).toContain('DEFERRED');
   });
 
-  it('mentions the env-var translations so users can skip the CLI', () => {
+  it('mentions the env-var translations so users can skip the CLI flags', () => {
+    expect(HELP_TEXT).toContain('ETHERCALC_PORT');
+    expect(HELP_TEXT).toContain('ETHERCALC_HOST');
     expect(HELP_TEXT).toContain('ETHERCALC_KEY');
     expect(HELP_TEXT).toContain('ETHERCALC_CORS');
     expect(HELP_TEXT).toContain('ETHERCALC_BASEPATH');
     expect(HELP_TEXT).toContain('ETHERCALC_EXPIRE');
+    expect(HELP_TEXT).toContain('ETHERCALC_DATA_DIR');
+  });
+
+  it('describes standalone workerd rather than wrangler dev', () => {
+    expect(HELP_TEXT).toContain('workerd');
+    expect(HELP_TEXT).not.toContain('wrangler dev');
   });
 
   it('starts with the "ethercalc" program banner', () => {

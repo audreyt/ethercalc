@@ -1,0 +1,35 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "ignore inherited env (ANT-2026-3ZZ63ODR)",
+      "find": "choose(Nat.is_ge(hasEnv, 1n), 1n, 0n)",
+      "replace": "choose(Nat.is_ge(hasEnv, 1n), 0n, 0n)",
+      "expect": { "law": "env_overrides_default" }
+    },
+    {
+      "name": "env overrides explicit flag",
+      "find": "choose(Nat.is_ge(hasFlag, 1n), 2n,\n    choose(Nat.is_ge(hasEnv, 1n), 1n, 0n))",
+      "replace": "choose(Nat.is_ge(hasEnv, 1n), 1n,\n    choose(Nat.is_ge(hasFlag, 1n), 2n, 0n))",
+      "expect": { "law": "flag_overrides_env" }
+    },
+    {
+      "name": "accept out-of-range port 65536",
+      "find": "Nat.is_le(port, 65535n)",
+      "replace": "Nat.is_le(port, 65536n)",
+      "expect": { "law": "port_above_u16_rejected" }
+    },
+    {
+      "name": "drop keyless public warning",
+      "find": "choose(Bool.and(Nat.is_eq(hasKey, 0n), Nat.is_eq(isLoopback, 0n)), 1n, 0n)",
+      "replace": "choose(Bool.and(Nat.is_eq(hasKey, 1n), Nat.is_eq(isLoopback, 0n)), 1n, 0n)",
+      "expect": { "law": "keyless_public_warns" }
+    },
+    {
+      "name": "leave room index open by default",
+      "find": "choose(Bool.and(Nat.is_eq(hasDisableEnv, 0n), Nat.is_eq(hasCors, 0n)), 1n, 0n)",
+      "replace": "choose(Bool.and(Nat.is_eq(hasDisableEnv, 1n), Nat.is_eq(hasCors, 0n)), 1n, 0n)",
+      "expect": { "law": "room_index_closed_by_default" }
+    }
+  ]
+}

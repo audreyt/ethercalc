@@ -5,8 +5,8 @@
  */
 export { parseFlags, CliError } from './parse.ts';
 export type { ParsedFlags } from './parse.ts';
-export { buildLaunchPlan } from './map.ts';
-export type { LaunchPlan } from './map.ts';
+export { buildLaunchPlan, formatSocketAddr } from './map.ts';
+export type { InheritedEnv, LaunchPlan } from './map.ts';
 export { HELP_TEXT } from './help.ts';
 export { main } from './run.ts';
 export type { MainDeps } from './run.ts';
