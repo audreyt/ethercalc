@@ -20,6 +20,7 @@
  */
 import { csvToSocialCalc, decodeDoubleEncoded } from '../lib/csv.ts';
 import { enforceTextImportLimits } from '../lib/multi-sheet-import.ts';
+import { dropSheetReferences } from '../lib/xlsx-import.ts';
 
 /** The two types of payload this layer understands. */
 export type DecodedBody =
@@ -44,6 +45,8 @@ const XLSX_MIMES: readonly string[] = [
 export function classifyRequestBody(
   contentType: string,
   bytes: Uint8Array,
+  isPrivate = false,
+  ownRoom?: string,
 ): DecodedBody {
   const ct = contentType.split(';')[0]!.trim().toLowerCase();
   if (XLSX_MIMES.includes(ct)) {
@@ -60,9 +63,10 @@ export function classifyRequestBody(
         'snapshot' in (parsed as Record<string, unknown>) &&
         typeof (parsed as Record<string, unknown>).snapshot === 'string'
       ) {
+        const rawSnapshot = (parsed as { snapshot: string }).snapshot;
         return {
           kind: 'save',
-          snapshot: (parsed as { snapshot: string }).snapshot,
+          snapshot: isPrivate ? dropSheetReferences(rawSnapshot, ownRoom) : rawSnapshot,
         };
       }
     } catch {
@@ -73,12 +77,12 @@ export function classifyRequestBody(
   if (ct === 'text/x-ethercalc-csv-double-encoded') {
     const csv = decodeDoubleEncoded(bytes);
     enforceTextImportLimits(new TextEncoder().encode(csv), 'csv');
-    return { kind: 'save', snapshot: csvToSocialCalc(csv) };
+    return { kind: 'save', snapshot: csvToSocialCalc(csv, isPrivate) };
   }
   if (ct === 'text/csv') {
     enforceTextImportLimits(bytes, 'csv');
     const csv = new TextDecoder('utf-8').decode(bytes);
-    return { kind: 'save', snapshot: csvToSocialCalc(csv) };
+    return { kind: 'save', snapshot: csvToSocialCalc(csv, isPrivate) };
   }
   // `text/x-socialcalc`, `text/plain`, and anything else — treat as raw
   // SocialCalc save text. The legacy server also falls back to
@@ -86,9 +90,10 @@ export function classifyRequestBody(
   // to_socialcalc path, but for Phase 5 we mirror only the well-known
   // content-types. Future phases can add more fallback paths.
   if (bytes.byteLength === 0) return { kind: 'empty' };
+  const rawSave = new TextDecoder('utf-8').decode(bytes);
   return {
     kind: 'save',
-    snapshot: new TextDecoder('utf-8').decode(bytes),
+    snapshot: isPrivate ? dropSheetReferences(rawSave, ownRoom) : rawSave,
   };
 }
 

@@ -615,6 +615,28 @@ describe('SocialCalc runtime boundaries', () => {
     expect(ss.findCrossSheetRefs(1)).toEqual(['bare.room-1']);
   });
 
+  it('finds a cross-sheet reference only where `!` is the sheet operator', () => {
+    const refs = (formula: string): string[] => {
+      const ss = createSpreadsheet();
+      ss.executeCommand(`set A1 formula ${formula}`);
+      return ss.findCrossSheetRefs();
+    };
+    expect(refs('IF(B1,"Well done!",\'try again!\')')).toEqual([]);
+    expect(refs('"say ""hi""!"&"it\'\'s \'\'a\'\'!"')).toEqual([]);
+    expect(refs('"open x!B2')).toEqual([]);
+    expect(refs('ISERROR(#REF!+#DIV/0!+#"a"!+#\'b\'!+#c d!)')).toEqual([]);
+    expect(refs('#N/A!B2')).toEqual([]);
+    expect(refs('""!B2')).toEqual([]);
+    // The scan picks up again behind a string or a special value.
+    expect(refs('"x!"&a!B2+#REF!+"b"!B2')).toEqual(['a', 'b']);
+    expect(refs('#n/a+a!B2+#Name?+b!B2')).toEqual(['a', 'b']);
+    // A quoted name is the string as SocialCalc reads it: a quote of either
+    // kind ends it, and a doubled quote stands for its second character.
+    expect(refs('"a\'!B2&"!"')).toEqual(['a']);
+    expect(refs('\'O\'\'Brien\'!B2+"a"\'b\'"c"!B2')).toEqual(["O'Brien", 'a\'b"c']);
+    expect(refs('"a"&"b"!B2+"c"!"d"!B2')).toEqual(['b', 'c', 'd']);
+  });
+
   it('scans long names and special values in linear time', () => {
     const ss = createSpreadsheet();
     const name = 'a'.repeat(50_000);

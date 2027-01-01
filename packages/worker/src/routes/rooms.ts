@@ -144,6 +144,28 @@ async function allowsWorkbookParentMutation(
     'kind' in result && result.kind === 'multi';
 }
 
+/**
+ * Whether an upload must be sanitized as for a private room. Only the
+ * RoomDO's explicit word that `room` is public turns this off; any other
+ * answer counts as private. Anonymous requests do not ask because RoomDO
+ * refuses anonymous writes to private rooms anyway.
+ */
+async function isPrivateUpload(
+  c: Context<EtherCalcHonoEnv>,
+  room: string,
+  principal: SessionPrincipal | null,
+): Promise<boolean> {
+  if (!principal) return false;
+  const res = await doFetch(c.env, room, '/_do/access', {}, principal, false);
+  const access: unknown = res.ok ? await res.json().catch(() => null) : null;
+  return (
+    access === null ||
+    typeof access !== 'object' ||
+    !('isPrivate' in access) ||
+    access.isPrivate !== false
+  );
+}
+
 async function redirectToPublicCopy(
   c: Context<EtherCalcHonoEnv>,
   room: string,
@@ -471,9 +493,10 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     if (userRoom && !(await allowsHttpMutation(c, room, principal))) {
       return sizedResponse('Forbidden', 403, TEXT_CT);
     }
+    const isPrivate = userRoom !== undefined && (await isPrivateUpload(c, room, principal));
     let decoded: ReturnType<typeof classifyRequestBody>;
     try {
-      decoded = classifyRequestBody(ct, bytes);
+      decoded = classifyRequestBody(ct, bytes, isPrivate, room);
     } catch (err) {
       if (err instanceof ImportArchiveTooLargeError || err instanceof ImportDimensionsTooLargeError) {
         return sizedResponse(err.message, 413, TEXT_CT);
@@ -533,9 +556,10 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     }
     const bytes = await readBodyBytes(c.req.raw);
     const ct = c.req.header('content-type') ?? '';
+    const isPrivate = await isPrivateUpload(c, room, principal);
     let decoded: ReturnType<typeof classifyRequestBody>;
     try {
-      decoded = classifyRequestBody(ct, bytes);
+      decoded = classifyRequestBody(ct, bytes, isPrivate, room);
     } catch (err) {
       if (err instanceof ImportArchiveTooLargeError || err instanceof ImportDimensionsTooLargeError) {
         return sizedResponse(err.message, 413, TEXT_CT);
@@ -1053,10 +1077,15 @@ export function registerRoomRoutes(app: Hono<EtherCalcHonoEnv>): void {
     let command: string | readonly string[];
 
     if (classified.kind === 'csv-deferred') {
+      const isPrivate = await isPrivateUpload(c, room, principal);
       let csvCommand: string | null;
       try {
         enforceTextImportLimits(bytes, 'csv');
-        csvCommand = csvToLoadClipboardCommand(new TextDecoder('utf-8').decode(bytes));
+        csvCommand = csvToLoadClipboardCommand(
+          new TextDecoder('utf-8').decode(bytes),
+          undefined,
+          isPrivate,
+        );
       } catch (err) {
         if (err instanceof ImportDimensionsTooLargeError && err.columns > MAX_SOCIALCALC_COL) {
           return sizedResponse(new ImportColumnOutOfRangeError('AAA1', err.columns).message, 400, TEXT_CT);

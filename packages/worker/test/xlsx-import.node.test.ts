@@ -16,6 +16,7 @@ import {
   countWorksheetMergedCells,
   countWorksheetText,
   csvToLoadClipboardCommand,
+  dropSheetReferences,
   enforceImportArchiveLimit,
   enforceActualImportArchiveLimit,
   enforceImportLimit,
@@ -359,9 +360,87 @@ describe('sheetReferences', () => {
     expect(sheetReferences('!B2')).toEqual([null]);
   });
 
+  it('answers null where the reference has another operand beside it', () => {
+    // SocialCalc hands `!` the two operands that are on top of its stack.
+    expect(sheetReferences(`CHOOSE(2,'a'!"b" C1)`)).toEqual([null]);
+    expect(sheetReferences(`CHOOSE(2,'a'!B1 C1)`)).toEqual([null]);
+    expect(sheetReferences(`CHOOSE(2,'a'!B1 (C1))`)).toEqual([null]);
+    expect(sheetReferences(`CHOOSE(2,'a'!("b" C1))`)).toEqual([null]);
+    expect(sheetReferences(`CHOOSE 1 "b" 'a'!C1`)).toEqual([null]);
+    expect(sheetReferences(`CHOOSE 1 LOWER("b") 'a'!C1`)).toEqual([null]);
+    expect(sheetReferences(`1% 'a'!C1`)).toEqual([null]);
+    expect(sheetReferences(`'a'!"b"`)).toEqual([null]);
+    expect(sheetReferences(`'a'!`)).toEqual([null]);
+    expect(sheetReferences(`SUM('a'!B1:C2, 'b'!$A:$B, 'c'!Total)*'d'!A1%`)).toEqual([
+      'a',
+      'b',
+      'c',
+      'd',
+    ]);
+  });
+
+  it('answers null for a token that a row or column edit would split', () => {
+    expect(sheetReferences('ISERROR(#"b"!)')).toEqual([null]);
+    expect(sheetReferences(`'a'!#b!`)).toEqual(['a', null]);
+    // Upper-casing U+1E9A gives `A` plus one more character, so the token
+    // would stop at `#N/A`.
+    expect(sheetReferences(`1+#N/\u1e9a+'b'!C1`)).toEqual([null]);
+    expect(sheetReferences(`CHOOSE(1,'a'!B${'9'.repeat(23)})`)).toEqual([null]);
+    expect(sheetReferences(`'a'!B1048576`)).toEqual(['a']);
+  });
+
   it('does not count a `!` that is not the sheet operator', () => {
     expect(sheetReferences('"see Tax!B2"&A1')).toEqual([]);
     expect(sheetReferences('IF(A1=#REF!,1,2)')).toEqual([]);
+    expect(sheetReferences('IF(A1=#div/0!,#N/A,"#1!")')).toEqual([]);
+    expect(sheetReferences(`TEXT('a'!B1,"#,##0")&'b'!#REF!`)).toEqual(['a', 'b']);
+  });
+});
+
+describe('dropSheetReferences', () => {
+  it.each([
+    ["cell:A1:vtf:n:7:'book.1'!B2", 'cell:A1:vt:n:7'],
+    ['cell:A1:vtf:n$:7:C1!B2:f:1', 'cell:A1:vt:n$:7:f:1'],
+    ["cell:A1:vtf:t:a\\cb:'rates'!X", 'cell:A1:vt:t:a\\cb'],
+    ["cell:A1:vtf:n:7:'own'!A2+SUM('book.1'!B1\\cB2)", 'cell:A1:vt:n:7'],
+    ["cell:A1:vtf:n:7:IF 1 C1 'own'!B2", 'cell:A1:vt:n:7'],
+    ["cell:A1:vtc:n:7:='book.1'!B2", 'cell:A1:vt:n:7'],
+    ['cell:A1:vtf:n:7:INDIRECT("book.1"&"!"&"B2")', 'cell:A1:vt:n:7'],
+    ['cell:A1:t:vt:vtf:n:7:C1!B2', 'cell:A1:t:vt:vt:n:7'],
+    ['cell:A1:vt:t:t:vtf:n:7:C1!B2', 'cell:A1:vt:t:t:vt:n:7'],
+    ['cell:A1:b:1:1:1:b:vtf:n:7:C1!B2', 'cell:A1:b:1:1:1:b:vt:n:7'],
+    ['cell:A1:vtf:n:1:t:vtf:n:7:C1!B2', 'cell:A1:vtf:n:1:t:vt:n:7'],
+    ['cell:A1:vtc:n:1:t:vtf:n:7:C1!B2', 'cell:A1:vtc:n:1:t:vt:n:7'],
+    ['cell:A1:vtf:n:1:C1!B2:vtf:n:7:C1!B2', 'cell:A1:vt:n:1:vt:n:7'],
+    ['cell:A1:t:ok::vtf:n:7:C1!B2', 'cell:A1:t:ok::vtf:n:7:C1!B2'],
+    ["name:X:note:='book.1'!B2", 'name:X:note:=#REF!'],
+    ['name:X::B2!book.1', 'name:X::=#REF!'],
+    ['name:X::"B1!book.1\\cB2', 'name:X::=#REF!'],
+    ['name:X::=INDIRECT("book.1!B2")', 'name:X::=#REF!'],
+    ["condfmt:A1:formula:'book.1'!B2>0:1", ''],
+  ])('replaces %s', (line, expected) => {
+    expect(dropSheetReferences(line, 'own')).toBe(expected);
+  });
+
+  it.each([
+    "cell:A1:vtf:n:7:SUM('own'!B1\\cB2)",
+    'cell:A1:vtf:t:hi!:"hi!"',
+    'cell:A1:vtc:e#REF!:0:#REF!',
+    "cell:A1:t:see 'book.1'!B2",
+    "cell:A1:v:1:comment:'book.1'!B2",
+    'cell:A1:vtf:n:7:B1+1',
+    "name:X::='own'!B2",
+    'name:X:mind!:A1\\cB2',
+    'font:1:x\rcell:A1:vtf:n:7:C1!B2',
+  ])('keeps %s', (line) => {
+    const save = `version:1.5\r\n${line}\r\nsheet:c:1:r:1\n`;
+    expect(dropSheetReferences(save, 'own')).toBe(save);
+  });
+
+  it('turns the formula of a save made from a CSV into text', () => {
+    expect(dropSheetReferences("cell:A1:vtf:e#N/A:0:SUM('x'!A1\\cA2)")).toBe(
+      "cell:A1:t:=SUM('x'!A1\\cA2)",
+    );
   });
 });
 
@@ -1188,6 +1267,20 @@ describe('csvToLoadClipboardCommand', () => {
 
     expect(csvToLoadClipboardCommand('TABLE,x\n')).toContain('cell\\cA1\\ct\\cTABLE');
     expect(csvToLoadClipboardCommand('<b>,x\n')).toContain('cell\\cA1\\ct\\c<b>');
+  });
+
+  it('pastes a formula that names another sheet as text when the room is private', () => {
+    const paste = (isPrivate?: boolean) => {
+      const ss = createSpreadsheet();
+      ss.executeCommand(csvToLoadClipboardCommand('=B1!A1,=1+1\n', undefined, isPrivate)!);
+      ss.executeCommand('paste A1 all');
+      return ss.exportCells();
+    };
+    expect(paste(true)).toMatchObject({
+      A1: { datatype: 't', datavalue: '=B1!A1', formula: '' },
+      B1: { datatype: 'f', datavalue: 2 },
+    });
+    expect(paste()).toMatchObject({ A1: { datatype: 'f', formula: 'B1!A1' } });
   });
 
   it('returns null when the CSV has no cells to paste', () => {

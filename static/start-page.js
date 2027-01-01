@@ -101,9 +101,17 @@ var sheet_to_socialcalc = (function() {
         // (Sheet1!A1, 'My Sheet'!A1). Returns null when any other `!` is left:
         // a link to another file ('[1]Prices'!B2), a sheet that is gone, a `!`
         // in a string. SocialCalc closes a string at either kind of quote, so
-        // what is one to the file's author need not be one to it. The caller
-        // then keeps the cell's value.
+        // what is one to the file's author need not be one to it. Null as well
+        // unless every reference stands by itself, with an operator or nothing
+        // on either side (SocialCalc gives `!` the last two operands, so in
+        // Sheet1!"b" C1 it reads sheet b), and lies outside whatever SocialCalc
+        // takes for a string or for a `#` value, which goes on to the next `!`.
+        // `loneref` also bounds the length of the cell address: a longer row
+        // number is printed with an exponent once SocialCalc rewrites the
+        // formula, and no longer reads as one cell. The caller then keeps the
+        // cell's value.
         var sheetref = /"[^"]*"|'((?:[^']|'')*)'(!?)|([\w.\[\]\u0080-\uffff]+)(!?)/g;
+        var loneref = /(?:^|[&(*+,\-\/:<=>^]) *('[^'"!]*'!) *[a-z_$][\w$]{0,15} *(?=$|[%&)*+,\-\/:<=>^])|["'][^"']*["']|#(?:N\/A|NAME\?|[^!]*)/gi;
         var rewriterefs = function(f, refs) {
                 if (!refs) return f;
                 var written = 0;
@@ -113,7 +121,9 @@ var sheet_to_socialcalc = (function() {
                         if(refs[name]) written++;
                         return refs[name];
                 });
-                return out.split('!').length - 1 === written ? out : null;
+                var alone = 0;
+                out.replace(loneref, function(match, ref) { if(ref) alone++; });
+                return out.split('!').length - 1 === written && alone === written ? out : null;
         };
 
         var scsave = function scsave(ws, refs) {

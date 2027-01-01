@@ -455,6 +455,10 @@ describe('buildMultiSheetImport', () => {
       'Gone!B2',
       'A2!B2',
       '!B2',
+      'CHOOSE(2,Rates!"other" B2)',
+      'CHOOSE 1 "other" Rates!B2',
+      'ISERROR(#"other"!)',
+      'ISERROR(#N/\u1e9a+Rates!B2)',
     ];
     const summary: XLSX.WorkSheet = XLSX.utils.aoa_to_sheet([[0]]);
     outside.forEach((f, row) => {
@@ -465,7 +469,7 @@ describe('buildMultiSheetImport', () => {
     summary.B3 = { t: 's', v: 'see Rates!B2' };
     summary.B4 = { t: 's', v: 'Widget', f: "'[1]Price List'!A2" };
     summary.B5 = { t: 'e', v: 0x17, f: "'[1]Price List'!A3" };
-    summary['!ref'] = 'A1:B9';
+    summary['!ref'] = 'A1:B13';
     const mockRead = (() => ({
       SheetNames: ['Summary', 'Rates', 'Other Data'],
       Sheets: {
@@ -493,6 +497,12 @@ describe('buildMultiSheetImport', () => {
       expect(save).toMatch(/^cell:B2:vtf:[^\n]*:"Rates up!"&A1/m);
       expect(save).toContain('\ncell:B3:t:see Rates!B2\n');
       expect(save).not.toContain('Price List');
+      // No room outside the file is loaded for the new sheet, neither as
+      // imported nor after an edit has written its formulas out again.
+      const ss = createSpreadsheet({ snapshot: save });
+      expect(ss.findCrossSheetRefs()).toEqual(['demo.6', 'demo.7']);
+      ss.executeCommand('insertrow A1');
+      expect(ss.findCrossSheetRefs()).toEqual(['demo.6', 'demo.7']);
     }
   });
 
@@ -970,6 +980,29 @@ describe('prepareAppendImportPlan', () => {
     expect(seven[6]).toContain('cell:A1:vtf:e#NUM!:');
     // The budget belongs to one import.
     expect(plan(1).materializeSaves('loops', 1)[0]).toContain('cell:A1:vtf:n$:');
+  });
+
+  it.each(['csv', 'tsv', 'txt'])(
+    'keeps a %s formula that names another sheet as text in a private workbook',
+    (format) => {
+      const text = new TextEncoder().encode("='book.1'!B2\n=LEN(A1)\n");
+      const plan = prepareAppendImportPlan(text, format);
+      const [save] = plan.materializeSaves('book', 3, true);
+      expect(save).toContain("\ncell:A1:t:='book.1'!B2\n");
+      expect(save).toContain('\ncell:A2:vtf:n:12:LEN(A1)\n');
+      expect(plan.materializeSaves('book', 3)[0]).toMatch(/\ncell:A1:vtf:.*:"book\.1"!B2/);
+    },
+  );
+
+  it('leaves a socialcalc upload only its references to itself in a private workbook', () => {
+    const upload = "cell:A1:vtf:n:1:Own!B1\ncell:A2:vtf:n:2:'book.1'!B2\n";
+    const plan = prepareAppendImportPlan(new TextEncoder().encode(upload), 'socialcalc', 'Own');
+    expect(plan.materializeSaves('book', 3, true)).toEqual([
+      "cell:A1:vtf:n:1:'book.3'!B1\ncell:A2:vt:n:2\n",
+    ]);
+    expect(plan.materializeSaves('book', 3)).toEqual([
+      "cell:A1:vtf:n:1:'book.3'!B1\ncell:A2:vtf:n:2:'book.1'!B2\n",
+    ]);
   });
 });
 
