@@ -327,3 +327,25 @@ describe('installComputedImagePolicy', () => {
     expect(host.FormatValueForDisplay).toBeUndefined();
   });
 });
+
+it('weighs template content and returns source on an over-budget renderer result', () => {
+  const host: SecurityPolicyHost = {};
+  const purify = realPurify();
+  installSecurityPolicy(host, purify);
+  const show = host.sanitizeHTML!;
+  expect(show('<p>text</p><template><span>item</span></template>')).toContain('text');
+  expect(show('<b>tail')).toContain('tail');
+  const original = purify.sanitize;
+  purify.sanitize = () => 'z'.repeat(8 * MAX_TEXT_HTML_LENGTH);
+  expect(show('<b>title</b>')).toBe('&lt;b&gt;title&lt;/b&gt;');
+  purify.sanitize = original;
+});
+
+it('measures long sequences of separately styled output before rendering', () => {
+  const host: SecurityPolicyHost = {};
+  const purify = realPurify();
+  installSecurityPolicy(host, purify);
+  const formatted = Array.from({length:400}, (_,i) => `<b title="${i}"><i>cell</i></b>`).join('');
+  purify.sanitize = () => formatted;
+  expect(host.sanitizeHTML!('cell')).toBe(formatted);
+});

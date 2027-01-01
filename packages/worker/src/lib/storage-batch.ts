@@ -1,3 +1,9 @@
+import {
+  padSeq,
+  SEQ_PAD_WIDTH,
+  STORAGE_KEYS,
+} from '@ethercalc/shared/storage-keys';
+
 /** Cloudflare's asynchronous Durable Object storage multi-key ceiling. */
 export const DO_STORAGE_BATCH_KEYS = 128;
 
@@ -54,18 +60,69 @@ export async function deleteStorageKeysBatched(
   }
 }
 
+/** Key families named `<prefix><padSeq(n)>`; they hold a room's large rows. */
+const SEQUENCE_PREFIXES: readonly string[] = [
+  STORAGE_KEYS.logPrefix,
+  STORAGE_KEYS.auditPrefix,
+  STORAGE_KEYS.chatPrefix,
+  STORAGE_KEYS.snapshotChunkPrefix,
+];
+
+/** Sorts just after all `ecell:<user>` keys: `;` is the byte after `:`. */
+const AFTER_ECELL_KEYS = `${STORAGE_KEYS.ecellPrefix.slice(0, -1)};`;
+
+/** `size` names: `key`, then its successors when `key` is a sequence row. */
+function keyBatchFrom(key: string, size: number): string[] {
+  const prefix = key.slice(0, -SEQ_PAD_WIDTH);
+  const seq = key.slice(-SEQ_PAD_WIDTH);
+  if (!SEQUENCE_PREFIXES.includes(prefix) || !/^\d+$/.test(seq)) return [key];
+  const keys = [key];
+  while (keys.length < size) {
+    keys.push(prefix + padSeq(Number(seq) + keys.length));
+  }
+  return keys;
+}
+
 /**
  * Atomically replace a Durable Object's complete key-value state.
  *
  * `deleteAll()` followed by batched writes can expose data loss if a later
  * batch fails. Listing and deleting inside one explicit transaction keeps the
  * old room intact unless every replacement batch commits.
+ *
+ * Only the old key names are needed, but `list()` cannot return names alone:
+ * each key comes with its value, so one unbounded call would pull the room's
+ * entire retained history into memory. The keys are therefore visited one row
+ * per `list()`, and the sequence rows after a visited row are deleted by name
+ * without being read. Deleting a name that is absent is harmless yet still a
+ * lookup, so the batch grows (doubling, up to the platform ceiling) only while
+ * every name in it existed and drops back to one otherwise; a sparse tail
+ * then costs about as many lookups as it has rows.
+ *
+ * `ecell:` rows are jumped over in a single step and removed by the final
+ * `list()`. Their values are short cell coordinates, so reading them together
+ * is cheap, and their names are chosen by clients and may not come back from
+ * storage as written (a lone surrogate is listed as U+FFFD), which makes a
+ * listed `ecell:` name unusable as a cursor position.
  */
 export async function replaceStorageEntriesBatched(
   storage: DurableObjectStorage,
   entries: Readonly<Record<string, unknown>>,
 ): Promise<void> {
   await storage.transaction(async (txn) => {
+    let startAfter = '';
+    let size = 1;
+    for (;;) {
+      const [first] = (await txn.list({ startAfter, limit: 1 })).keys();
+      if (first === undefined) break;
+      if (first.startsWith(STORAGE_KEYS.ecellPrefix)) {
+        startAfter = AFTER_ECELL_KEYS;
+      } else {
+        const deleted = await txn.delete(keyBatchFrom(first, size));
+        size = deleted === size ? Math.min(size * 2, DO_STORAGE_BATCH_KEYS) : 1;
+        startAfter = first;
+      }
+    }
     const oldKeys = [...(await txn.list()).keys()];
     await deleteStorageKeysBatched(txn, oldKeys);
     await putStorageEntriesBatched(txn, entries);

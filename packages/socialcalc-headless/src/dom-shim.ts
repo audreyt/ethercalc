@@ -24,6 +24,21 @@ function escapeText(v: string): string {
 }
 
 /**
+ * How long `escapeAttr(v)` would be, or `escapeText(v)` when `quotes` is
+ * off, counted in place so that the escaped copy never has to exist.
+ */
+export function escapedLength(v: string, quotes = true): number {
+  let length = v.length;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i];
+    if (c === '&') length += 4;
+    else if (c === '<' || c === '>') length += 3;
+    else if (c === '"' && quotes) length += 5;
+  }
+  return length;
+}
+
+/**
  * `classList.add` facade backing `RenderCell`'s `result.classList.add(cell.cssc)`
  * call. Tokens live in `node.attrs.class` (same single source of truth as
  * `className`/`setAttribute('class', …)`) — this wrapper never stores its
@@ -33,9 +48,14 @@ class ShimClassList {
   constructor(private readonly node: ShimNode) {}
 
   add(...tokens: string[]): void {
-    const current = new Set((this.node.attrs.class ?? '').split(/\s+/).filter(Boolean));
-    for (const t of tokens) if (t) current.add(t);
-    this.node.attrs.class = Array.from(current).join(' ');
+    // An array rather than a `Set`: V8 interns every string a `Set` is asked
+    // for, in a single table per isolate, and a cell's `cssc` can be picked
+    // to collide there.
+    const current: string[] = [];
+    for (const t of [...(this.node.attrs.class ?? '').split(/\s+/), ...tokens]) {
+      if (t && !current.includes(t)) current.push(t);
+    }
+    this.node.attrs.class = current.join(' ');
   }
 
   contains(token: string): boolean {
@@ -43,7 +63,7 @@ class ShimClassList {
   }
 }
 
-/** Thrown by `outerHTML` once a `withHtmlLimit` render has used up its allowance. */
+/** Thrown as soon as a size-limited HTML render runs out of allowance. */
 export class HtmlSizeError extends Error {
   constructor() {
     super('HTML export exceeds resource limits');
@@ -51,9 +71,11 @@ export class HtmlSizeError extends Error {
   }
 }
 
-// Serialization is synchronous, so one module-level allowance is enough: it
-// is set for the duration of a single `withHtmlLimit` call and unlimited
-// outside of it.
+// A render is synchronous, so module-level allowances are enough: both are
+// set for the duration of a single `withHtmlLimit` call and unlimited outside
+// of it. Every node is charged twice, once against each: `treeCharsLeft` when
+// it joins the tree, `htmlCharsLeft` when it is serialized.
+let treeCharsLeft = Infinity;
 let htmlCharsLeft: number | undefined;
 let confineRaw: ((html: string) => string) | undefined;
 
@@ -77,11 +99,13 @@ export function withHtmlLimit<T>(
 ): T {
   const previous = htmlCharsLeft;
   const previousConfine = confineRaw;
-  htmlCharsLeft = limit;
+  const previousTree = treeCharsLeft;
+  treeCharsLeft = htmlCharsLeft = limit;
   confineRaw = confine;
   try {
     return render();
   } finally {
+    treeCharsLeft = previousTree;
     htmlCharsLeft = previous;
     confineRaw = previousConfine;
   }
@@ -129,8 +153,10 @@ export class ShimNode {
     if (this.raw) return confineRaw ? confineRaw(this.raw) : this.raw;
     return this.elems.map((e) => e.outerHTML).join('\n');
   }
+  // The content setters coerce as well: SocialCalc hands over the bare number
+  // of a `forcetext` or `text-html` cell, and a number has no `length` for the
+  // allowance to be charged with.
   set innerHTML(v: string) {
-    // SocialCalc's `RenderCell` assigns a number for a `text-html` constant.
     this.raw = String(v);
     this.text = undefined;
   }
@@ -139,7 +165,7 @@ export class ShimNode {
     return this.text ?? '';
   }
   set textContent(v: string) {
-    this.text = v;
+    this.text = String(v);
     this.raw = '';
     this.elems = [];
   }
@@ -149,7 +175,11 @@ export class ShimNode {
     return this.#classList;
   }
 
-  get outerHTML(): string {
+  /**
+   * Size of this node's own markup: tags, escaped attributes and own content,
+   * children left out. Also brings `attrs.style` up to date with `style`.
+   */
+  #ownLength(): number {
     const css =
       this.style.cssText ??
       Object.entries(this.style)
@@ -158,19 +188,29 @@ export class ShimNode {
         .join(';');
     if (css) this.attrs.style = css;
     else delete this.attrs.style;
+    let length = 2 * this.tag.length + 5;
+    for (const [k, v] of Object.entries(this.attrs)) length += k.length + 4 + escapedLength(v);
+    return length + (this.text === undefined ? this.raw.length : escapedLength(this.text, false));
+  }
+
+  get outerHTML(): string {
+    // Charge this node ahead of escaping its attributes and of serializing
+    // its children: an over-size render then stops at the first node past
+    // the allowance, and that node's markup is never built.
+    const length = this.#ownLength();
+    if (htmlCharsLeft !== undefined && (htmlCharsLeft -= length) < 0) throw new HtmlSizeError();
     const attrStr = Object.entries(this.attrs)
       .map(([k, v]) => ` ${k}="${escapeAttr(v)}"`)
       .join('');
-    // Charge this node before its children are serialized, so an over-size
-    // render stops at the first node past the allowance.
-    if (htmlCharsLeft !== undefined) {
-      htmlCharsLeft -= 2 * this.tag.length + 5 + attrStr.length + (this.text ?? this.raw).length;
-      if (htmlCharsLeft < 0) throw new HtmlSizeError();
-    }
     return `<${this.tag}${attrStr}>${this.innerHTML}</${this.tag}>`;
   }
 
   appendChild(n: ShimNode): ShimNode {
+    // SocialCalc renders every cell, each with display and style strings of
+    // its own, before it serializes the first one. The node is therefore
+    // charged here too, the moment the tree is about to keep it.
+    if (treeCharsLeft !== Infinity) treeCharsLeft -= n.#ownLength();
+    if (treeCharsLeft < 0) throw new HtmlSizeError();
     this.text = undefined;
     this.elems.push(n);
     return n;

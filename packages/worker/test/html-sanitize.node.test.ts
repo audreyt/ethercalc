@@ -465,11 +465,33 @@ describe('exceedsHtmlExportElementLimit', () => {
     expect(exceeds('<hr>', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(true);
   });
 
-  it('counts start tags in either case, and nothing else', () => {
-    expect(exceeds('<HR>', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(true);
-    // End tags, comments and a `<` that opens no tag reach no element handler.
-    expect(exceeds('</b><!----><1< <', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(false);
+  // Keep each full-size boundary independent under Stryker instrumentation.
+  it.each(['<HR>', '<', '<1', 'a<!>', 'a<?>', 'a</x>', 'a</>'])(
+    'counts every `<` in %s, since each cuts the text into another chunk',
+    (markup) => {
+      expect(exceeds(markup, MAX_HTML_EXPORT_ELEMENTS)).toBe(false);
+      expect(exceeds(markup, MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(true);
+    },
+  );
+
+  it('does not count a closing bracket alone', () => {
     expect(exceeds('b> ', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(false);
+  });
+
+  it('allows an element both of its tags', () => {
+    expect(exceeds('<b></b>', MAX_HTML_EXPORT_ELEMENTS)).toBe(false);
+    expect(exceeds('<b></b>', MAX_HTML_EXPORT_ELEMENTS + 1)).toBe(true);
+  });
+
+  it('counts `]` from the first CDATA section on', () => {
+    const brackets = (count: number): string => ']'.repeat(count);
+    // The `<` of `<svg>` and of `<![CDATA[` already used up two of the count.
+    const room = MAX_HTML_EXPORT_ELEMENTS - 2;
+    expect(exceedsHtmlExportElementLimit(`<svg><![CDATA[${brackets(room)}`)).toBe(false);
+    expect(exceedsHtmlExportElementLimit(`<svg><![CDATA[${brackets(room + 1)}`)).toBe(true);
+    const many = brackets(MAX_HTML_EXPORT_ELEMENTS + 1);
+    expect(exceedsHtmlExportElementLimit(many)).toBe(false);
+    expect(exceedsHtmlExportElementLimit(`${many}<svg><![CDATA[a]]></svg>`)).toBe(false);
   });
 
   it('leaves room for the grid of any sheet within the cell cap', () => {

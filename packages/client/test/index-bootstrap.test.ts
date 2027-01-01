@@ -13,6 +13,7 @@ const source = readFileSync(new URL('../../../static/index-bootstrap.js', import
 interface BootWindow {
   window?: BootWindow;
   location: unknown;
+  replaced: string[];
   document: { title: string };
   EtherCalc?: { _room: string };
   SocialCalc?: { _room: string };
@@ -21,8 +22,11 @@ interface BootWindow {
 
 function boot(href: string): BootWindow {
   const url = new URL(href);
+  const replaced: string[] = [];
+  const { pathname, search, hash } = url;
   const win: BootWindow = {
-    location: { href: url.href, pathname: url.pathname, hash: url.hash },
+    location: { href: url.href, pathname, search, hash, replace: (to: string) => replaced.push(to) },
+    replaced,
     document: { title: '' },
     addEventListener: () => {},
   };
@@ -42,15 +46,29 @@ describe('index-bootstrap room selection', () => {
 
   it('never lets a fragment override the room in the path', () => {
     expect(boot('https://calc.example/private#private/').EtherCalc?._room).toBe('private');
+    expect(boot('https://calc.example/private#private/').replaced).toEqual([]);
     expect(boot('https://calc.example/private?auth=private#other').EtherCalc?._room).toBe('private');
     // An empty fragment is not part of the name either.
     expect(boot('https://calc.example/private#').EtherCalc?._room).toBe('private');
   });
 
-  it('leaves the legacy `/#room` fragment to the client when the path names no room', () => {
-    const win = boot('https://calc.example/#legacy');
+  it.each([
+    ['/#legacy', './legacy'],
+    ['/?auth=1#__legacy?x=1', './legacy?auth=1'],
+    ['/#caf%C3%A9', './caf%C3%A9'],
+    ['/#a$b*c', './a%24b%2ac'],
+    // The server serves these addresses for `book`, not for a room so named.
+    ['/#=book', './=book'],
+    ['/_x#_=book', './=book'],
+    ['/#book.html', './book.html'],
+    // Always a single segment: no other route, and no fragment left over.
+    ['/#book/edit/', './book%2fedit%2f'],
+    ['/#x\\..\\book', './x%5c..%5cbook'],
+    ['/##=book', './%23=book'],
+  ])('loads the address of the room a legacy %s link names', (link, address) => {
+    const win = boot(`https://calc.example${link}`);
     expect(win.EtherCalc).toBeUndefined();
-    expect(win.location).not.toBe('./_start');
+    expect(win.replaced).toEqual([address]);
   });
 
   it('sends a page with neither to the start page', () => {

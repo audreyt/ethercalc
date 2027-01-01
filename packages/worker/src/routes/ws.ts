@@ -19,11 +19,12 @@ import {
   MAX_WS_USER_CHARS,
 } from '@ethercalc/shared/messages';
 
-import { verifyAuth } from '../lib/auth.ts';
 import { roomStub } from '../lib/do-dispatch.ts';
 import { isViewerRequest } from '../lib/live-rooms.ts';
+import { sandstormCanModify } from '../lib/sandstorm-access.ts';
 import { getSessionPrincipal } from '../lib/session-middleware.ts';
 import { parseSessionCookie } from '../lib/session.ts';
+import { forwardUpgrade } from '../lib/ws-lifeline.ts';
 import { isAllowedWebSocketOrigin } from '../lib/ws-origin.ts';
 import { encodeRoom, isValidRoomName } from '../lib/room-name.ts';
 import type { EtherCalcHonoEnv } from '../env.ts';
@@ -31,7 +32,8 @@ import type { EtherCalcHonoEnv } from '../env.ts';
 /**
  * Build the DO-internal URL that corresponds to the inbound WS request.
  * Preserves `user`, `auth`, and `room` query params end-to-end so the DO
- * handshake handler can seed its attachment payload correctly.
+ * handshake handler can seed its attachment payload correctly, along with
+ * the `edits` flag a client sets when it connects with edits to deliver.
  */
 function buildDoUrl(room: string, url: URL): string {
   const encoded = encodeRoom(room);
@@ -40,6 +42,7 @@ function buildDoUrl(room: string, url: URL): string {
   const auth = url.searchParams.get('auth');
   if (user !== null) params.set('user', user);
   if (auth !== null) params.set('auth', auth);
+  if (url.searchParams.has('edits')) params.set('edits', '1');
   params.set('room', encoded);
   return `https://do.local/_do/ws?${params.toString()}`;
 }
@@ -70,13 +73,7 @@ export function registerWs(app: Hono<EtherCalcHonoEnv>): void {
       return c.text('Forbidden', 403);
     }
     const principal = await getSessionPrincipal(c);
-    const hasKeyAuth = Boolean(
-      c.env.ETHERCALC_KEY &&
-      auth.length > 0 &&
-      (await verifyAuth(c.env.ETHERCALC_KEY, room, auth)),
-    );
-    const viewer =
-      isViewerRequest(c.env, c.req.raw.headers, principal) && !hasKeyAuth;
+    const viewer = await isViewerRequest(c.env, c.req.raw, principal, room);
     const stub = roomStub(c.env, room, viewer);
     const doUrl = buildDoUrl(room, url);
     // The forwarded header set is built from scratch — inbound
@@ -84,9 +81,10 @@ export function registerWs(app: Hono<EtherCalcHonoEnv>): void {
     // (P9 WS identity), so it is stamped exclusively from the verified
     // session principal.
     const fwd = new Headers({ Upgrade: 'websocket' });
-    const sandstormPerms = c.req.header('X-Sandstorm-Permissions');
-    if (sandstormPerms) {
-      fwd.set('X-Sandstorm-Permissions', sandstormPerms);
+    // Forward the verdict and not what the client sent: workerd writes a
+    // non-ASCII header value to the log unescaped.
+    if (sandstormCanModify(c.req.raw.headers)) {
+      fwd.set('X-Sandstorm-Permissions', 'modify');
     }
     if (principal) {
       fwd.set('X-EC-Uid', principal.uid);
@@ -97,6 +95,6 @@ export function registerWs(app: Hono<EtherCalcHonoEnv>): void {
       method: 'GET',
       headers: fwd,
     });
-    return stub.fetch(req);
+    return forwardUpgrade(c, stub, req);
   });
 }

@@ -1,14 +1,30 @@
 import { describe, it, expect, vi } from 'vite-plus/test';
 
-vi.mock('@ethercalc/socialcalc-headless', () => ({
-  csvToSave: (csv: string) => `WRAPPED:${csv}`,
-}));
+vi.mock('@ethercalc/socialcalc-headless', () => {
+  class FormulaTextLimitError extends Error {}
+  return {
+    FormulaTextLimitError,
+    MAX_SHEET_FORMULA_CHARS: 4,
+    csvToSave: (csv: string) => {
+      if (csv.startsWith('=')) throw new FormulaTextLimitError();
+      if (csv === 'broken') throw new TypeError(csv);
+      return `WRAPPED:${csv}`;
+    },
+  };
+});
 
 import { csvToSocialCalc, decodeDoubleEncoded } from '../src/lib/csv.ts';
+import { ImportArchiveTooLargeError } from '../src/lib/xlsx-import.ts';
 
 describe('csvToSocialCalc', () => {
   it('delegates to csvToSave', () => {
     expect(csvToSocialCalc('a,b\n1,2')).toBe('WRAPPED:a,b\n1,2');
+  });
+
+  it('answers too much formula text like any oversized import', () => {
+    expect(() => csvToSocialCalc('=1+2+3')).toThrow(ImportArchiveTooLargeError);
+    expect(() => csvToSocialCalc('=1+2+3')).toThrow('6 bytes (limit 4)');
+    expect(() => csvToSocialCalc('broken')).toThrow(TypeError);
   });
 
   it('ends records at a lone CR like the import size preflight does', () => {

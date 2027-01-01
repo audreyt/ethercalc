@@ -17,7 +17,8 @@ Recorded while porting `multi/` (React 0.12 + LiveScript + Stylus) to
   a frame is only created when its tab is first shown, and only the
   `MAX_MOUNTED_SHEETS` most recently shown ones are kept: TOC rows are
   writable by anyone who can edit the workbook, and each frame is a full
-  editor with its own WebSocket.
+  editor with its own WebSocket. The panels are kept in link order in the
+  DOM, not in TOC order, since moving an iframe makes it load again.
 - Radix doesn't ship CSS, so the Stylus port in `src/styles.module.css` is
   the only visual source. See "Pixel-perfect preservation" below.
 

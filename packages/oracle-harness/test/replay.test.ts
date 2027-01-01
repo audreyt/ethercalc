@@ -636,3 +636,22 @@ describe('replayAll', () => {
     expect(logs.some((l) => l.includes('FAIL static/bad'))).toBe(true);
   });
 });
+
+it('drops legacy cell display caches without modifying the recording', () => {
+  const encode = (value: unknown) => encodeBase64(new TextEncoder().encode(JSON.stringify(value)));
+  const original = encode({
+    A1: { datavalue: '文字', displaystring: 'formatted' },
+    B1: { datavalue: 42 },
+  });
+  const scenario = mkRecording({
+    name: 'exports/get-cells',
+    expect: { status: 200, headers: {}, bodyMatcher: 'exact', bodyBase64: original },
+  });
+  const adjusted = applyWorkerDivergences(scenario);
+  expect(adjusted.expect?.bodyBase64).toBe(
+    encode({ A1: { datavalue: '文字' }, B1: { datavalue: 42 } }),
+  );
+  expect(scenario.expect?.bodyBase64).toBe(original);
+  const empty = { kind: 'http', name: 'exports/get-cell', request: scenario.request } satisfies HttpScenario;
+  expect(applyWorkerDivergences(empty)).toBe(empty);
+});

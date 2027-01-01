@@ -46,6 +46,7 @@ services:
       ETHERCALC_CORS: "${ETHERCALC_CORS:-}"
       ETHERCALC_BASEPATH: "${ETHERCALC_BASEPATH:-}"
       ETHERCALC_EXPIRE: "${ETHERCALC_EXPIRE:-}"
+      ETHERCALC_TRUST_CF_CONNECTING_IP: "${ETHERCALC_TRUST_CF_CONNECTING_IP:-}"
       # Phase A — passkey auth (all four required to enable; see
       # docs/SELFHOST_HARDENING.md). RP ID / origin must match the URL
       # users visit, e.g. sheets.example.com / https://sheets.example.com.

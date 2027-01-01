@@ -5,6 +5,7 @@
  * mutate rooms (HTTP writes + WS execute/ecell/stopHuddle).
  */
 
+import { isTemplateFormPath } from './clone-navigation.ts';
 import { flagEnabled } from './room-index-access.ts';
 
 export interface SandstormEnv {
@@ -37,7 +38,7 @@ export function isSandstormMutationRoute(
   if (method === 'GET' || method === 'HEAD') {
     if (pathname === '/_new' || pathname === '/=_new') return true;
     if (pathname.startsWith('/_from/')) return true;
-    if (/^\/[^/]+\/form$/.test(pathname)) return true;
+    if (isTemplateFormPath(pathname)) return true;
   }
   return false;
 }

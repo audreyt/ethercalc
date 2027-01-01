@@ -2,13 +2,20 @@
  * Optional per-source request rate limiting for self-host deployments.
  *
  * token bucket keyed on the platform-provided `CF-Connecting-IP`, or the
- * rightmost `X-Forwarded-For` hop supplied by the mandatory self-host proxy.
+ * rightmost `X-Forwarded-For` hop supplied by the mandatory self-host proxy
+ * (`clientIpFromHeaders` decides which of the two a deployment may use).
  * Hosted Cloudflare deploys leave the flag unset and rely on the platform
  * edge instead (AGENTS.md §13 Q7).
  */
 
+import { flagEnabled } from './room-index-access.ts';
+
 export interface RateLimitEnv {
   readonly ETHERCALC_RATELIMIT?: string | null;
+}
+
+export interface ClientIpEnv {
+  readonly ETHERCALC_TRUST_CF_CONNECTING_IP?: string | null;
 }
 
 export interface RateLimitConfig {
@@ -30,7 +37,7 @@ export type RateLimitResult =
       readonly retryAfterSec: number;
     };
 
-interface BucketState {
+export interface BucketState {
   tokens: number;
   lastRefillMs: number;
 }
@@ -129,10 +136,33 @@ function validClientIp(value: string | undefined): string | null {
   return candidate;
 }
 
-export function clientIpFromHeaders(headers: Headers): string {
-  const cf = validClientIp(headers.get('CF-Connecting-IP') ?? undefined);
-  if (cf) return cf;
+/**
+ * The address a per-IP limiter keys on. `CF-Connecting-IP` can be believed
+ * only where something the client does not control wrote it, and
+ * `ETHERCALC_TRUST_CF_CONNECTING_IP` is how a deployment says so:
+ *
+ * - `undefined` (no such binding: Cloudflare, unit tests) or truthy (the
+ *   operator vouches that the edge overwrites it) → preferred, with the
+ *   rightmost `X-Forwarded-For` hop as the second choice.
+ * - `null` / false-like (what standalone workerd gets when the variable is
+ *   not set) → never read. workerd does not strip the header and a proxy
+ *   passes a client's copy along like any header it has no opinion on.
+ * - `fallback` (set by `bin/ethercalc`) → read only when the request has
+ *   no `X-Forwarded-For` at all, since Miniflare records the socket peer
+ *   there for clients that connect without a proxy.
+ *
+ * `null` and `undefined` are told apart on purpose, as for
+ * `ETHERCALC_LIVE_ROOM_LIMIT`.
+ */
+export function clientIpFromHeaders(headers: Headers, env: ClientIpEnv): string {
+  const trust = env.ETHERCALC_TRUST_CF_CONNECTING_IP;
   const forwarded = headers.get('X-Forwarded-For')?.split(',');
+  if (
+    trust === 'fallback' ? !forwarded : trust === undefined || flagEnabled(trust)
+  ) {
+    const cf = validClientIp(headers.get('CF-Connecting-IP') ?? undefined);
+    if (cf) return cf;
+  }
   const last = validClientIp(forwarded?.at(-1));
   return last ?? 'unknown';
 }
@@ -166,6 +196,35 @@ export function rateLimitKey(ip: string): string {
   return key === '0:0:0:0' ? ip : `${key}::/64`;
 }
 
+/**
+ * Bring `bucket` up to date for `nowMs`, then take one token out of it. The
+ * bucket is updated in place, so a caller that stores its buckets outside a
+ * `RateLimitStore` can persist it afterwards.
+ */
+export function consumeToken(
+  bucket: BucketState,
+  config: RateLimitConfig,
+  nowMs: number,
+): RateLimitResult {
+  const elapsedSec = Math.max(0, (nowMs - bucket.lastRefillMs) / 1000);
+  if (elapsedSec > 0) {
+    bucket.tokens = Math.min(
+      config.capacity,
+      bucket.tokens + elapsedSec * config.refillPerSec,
+    );
+    bucket.lastRefillMs = nowMs;
+  }
+
+  if (bucket.tokens >= 1) {
+    bucket.tokens -= 1;
+    return { allowed: true };
+  }
+
+  const deficit = 1 - bucket.tokens;
+  const retryAfterSec = Math.max(1, Math.ceil(deficit / config.refillPerSec));
+  return { allowed: false, retryAfterSec };
+}
+
 export interface RateLimitStore {
   consume(ip: string, config: RateLimitConfig, nowMs?: number): RateLimitResult;
   /** Test hook — drop all per-IP state. */
@@ -188,27 +247,7 @@ export function createRateLimitStore(
         bucket = { tokens: config.capacity, lastRefillMs: nowMs };
         buckets.set(ip, bucket);
       }
-
-      const elapsedSec = Math.max(0, (nowMs - bucket.lastRefillMs) / 1000);
-      if (elapsedSec > 0) {
-        bucket.tokens = Math.min(
-          config.capacity,
-          bucket.tokens + elapsedSec * config.refillPerSec,
-        );
-        bucket.lastRefillMs = nowMs;
-      }
-
-      if (bucket.tokens >= 1) {
-        bucket.tokens -= 1;
-        return { allowed: true };
-      }
-
-      const deficit = 1 - bucket.tokens;
-      const retryAfterSec = Math.max(
-        1,
-        Math.ceil(deficit / config.refillPerSec),
-      );
-      return { allowed: false, retryAfterSec };
+      return consumeToken(bucket, config, nowMs);
     },
     reset() {
       buckets.clear();

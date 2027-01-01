@@ -1,3 +1,4 @@
+import { ANONYMOUS_QUERY_PARAM } from '@ethercalc/shared';
 import type { Context } from 'hono';
 
 import type { Env, EtherCalcHonoEnv } from '../env.ts';
@@ -23,6 +24,17 @@ export type AuthSessionVerifier = (
 export const SESSION_REVERIFY_TTL_MS = 3_000;
 
 /**
+ * The Cookie header a request's identity may be read from. It is withheld
+ * when the page says a foreign origin has framed it (shared `framing.ts`).
+ * Sending the marker can only give authority up, so forging it is pointless
+ * and it is honoured from anyone, whatever its value.
+ */
+export function identityCookie(context: Context<EtherCalcHonoEnv>): string | null {
+  if (context.req.query(ANONYMOUS_QUERY_PARAM) !== undefined) return null;
+  return context.req.header('Cookie') ?? null;
+}
+
+/**
  * Resolve and memoize a request principal only when a room route needs it.
  * Static assets, health checks, and other public glue never touch AuthDO.
  */
@@ -32,7 +44,7 @@ export async function getSessionPrincipal(
 ): Promise<SessionPrincipal | null> {
   const cached = context.get('principal');
   if (cached !== undefined) return cached;
-  const cookie = context.req.header('Cookie') ?? null;
+  const cookie = identityCookie(context);
   context.set('principalVerifiedAt', Date.now());
   const principal = await verifySessionCookie(cookie, (session) =>
     verifier(context.env, session),

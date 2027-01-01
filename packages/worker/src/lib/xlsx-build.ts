@@ -11,7 +11,7 @@
  * Single-sheet pipeline:
  *   csvText  →  parseCSV  →  string[][]  →  XLSX.utils.aoa_to_sheet
  *   →  XLSX.utils.book_new + book_append_sheet (name: "Sheet1")
- *   →  XLSX.write({ bookType, type: 'array' }) → Uint8Array.
+ *   →  XLSX.write({ bookType, type: 'buffer' }) → Uint8Array.
  *
  * The CSV intermediate is the same one SocialCalc emits for `exportCSV`, so
  * every value that survived SocialCalc survives here. Purely numeric cells
@@ -314,10 +314,24 @@ export function setWorkbookTextLimit(limit: number): number {
   return previous;
 }
 
-/** Thrown instead of writing a workbook over {@link MAX_WORKBOOK_TEXT_CHARS}. */
+/**
+ * Ceiling on the XML one workbook is written as: UTF-8 bytes, markup included.
+ * SheetJS keeps the whole document in memory, more than once, so this figure is
+ * what limits the memory and time a single export takes. It leaves room for
+ * {@link MAX_WORKBOOK_TEXT_CHARS} of ASCII text spread over a column of
+ * `MAX_SHEET_CELLS` cells, whichever the format.
+ */
+export const MAX_WORKBOOK_XML_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Thrown instead of writing a workbook over {@link MAX_WORKBOOK_TEXT_CHARS} or
+ * {@link MAX_WORKBOOK_XML_BYTES}.
+ */
 export class WorkbookTooLargeError extends Error {
   constructor() {
-    super(`workbook export exceeds ${MAX_WORKBOOK_TEXT_CHARS} characters of text`);
+    super(
+      `workbook export exceeds ${MAX_WORKBOOK_TEXT_CHARS} characters of text or ${MAX_WORKBOOK_XML_BYTES} bytes of XML`,
+    );
     this.name = 'WorkbookTooLargeError';
   }
 }
@@ -339,8 +353,9 @@ export class ExportMergeWorkTooLargeError extends Error {
 
 /**
  * Length of `text` once SheetJS has written it, without building the result.
+ * The unit is the UTF-16 code unit, or the byte when `utf8` is set.
  */
-export function writtenTextChars(text: string, odsParagraph = false): number {
+export function writtenTextChars(text: string, odsParagraph = false, utf8 = false): number {
   let chars = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -365,8 +380,13 @@ export function writtenTextChars(text: string, odsParagraph = false): number {
         chars += i === 0 || end === text.length ? 9 : 1; // <text:s/>
       }
       i = end - 1;
-    } else {
+    } else if (code < 0x80 || !utf8) {
       chars += 1;
+    } else if (text.codePointAt(i)! > 0xffff) {
+      chars += 4; // both halves of a pair; an unpaired half comes out as U+FFFD
+      i++;
+    } else {
+      chars += code < 0x800 ? 2 : 3;
     }
   }
   return chars;
@@ -377,21 +397,135 @@ const ODS_FORMULA_REFERENCE = /[A-Z]\$?\d/g;
 function writtenCellChars(
   cell: { readonly v?: unknown; readonly f?: unknown; readonly c?: ReadonlyArray<{ readonly t?: unknown }> },
   format: BinaryFormat,
+  utf8 = false,
 ): number {
   const ods = format !== 'xlsx';
   let chars = 0;
-  if (typeof cell.v === 'string') chars += writtenTextChars(cell.v, ods);
+  if (typeof cell.v === 'string') chars += writtenTextChars(cell.v, ods, utf8);
   if (typeof cell.f === 'string') {
-    chars += writtenTextChars(cell.f);
+    chars += writtenTextChars(cell.f, false, utf8);
     if (ods) {
       ODS_FORMULA_REFERENCE.lastIndex = 0;
       while (ODS_FORMULA_REFERENCE.test(cell.f)) chars += 3;
     }
   }
   for (const comment of cell.c ?? []) {
-    chars += writtenTextChars(String(comment.t), ods);
+    chars += writtenTextChars(String(comment.t), ods, utf8);
   }
   return chars;
+}
+
+/**
+ * Ceiling on what the ods/fods writer emits for one distinct number format,
+ * i.e. its `<number:…-style>` and the `ce…` cell style that points at it. The
+ * 256 pays for both wrappers and for fixed-size elements of short formats
+ * (`$0` comes closest); the 60 per character is there because a single `m`
+ * turns into a 59-character `<number:month …/>`. Only a bound for formats
+ * that {@link odsWriterFinishes} accepts.
+ */
+export function writtenOdsStyleChars(numberFormat: string): number {
+  return 256 + 60 * numberFormat.length;
+}
+
+const ODS_LEADING_LITERAL = /^"(?:[^"]|"")*"(?!")\*?/;
+const ODS_UNCLOSED_LITERAL = /^"(?:[^"]|"")*$/;
+const ODS_DATE_PART = /^(?:\\[^]?|"(?:[^"]|"")*"(?!")|[mM](?![^ydhs]*[hs])|[^"hHmMsS])*/;
+const ODS_NUMBER_PART = /^[^#0]*[#0][0#,]*(?:\.[0#]*)?(?:E\+?0*)?/i;
+
+/**
+ * Whether the ods/fods writer reaches the end of `numberFormat`. When it reads
+ * a quote as the opening of a string literal and no closing quote follows, it
+ * keeps appending beyond the end of the format until the heap is exhausted.
+ * This retraces the writer's own steps rather than the format grammar, so it
+ * also rejects valid formats the writer misreads (`0";"`, `ss\"`,
+ * `[Red]"#"0`). The writer's early exits for fractions and percentages are
+ * not retraced, so a few formats it would finish are rejected as well.
+ */
+export function odsWriterFinishes(numberFormat: string): boolean {
+  const [section] = numberFormat.replace(/"[$]"/g, '$').split(';') as [string];
+  let rest = section.replace(ODS_LEADING_LITERAL, '');
+  if (/^[ymd]/.test(rest)) rest = rest.replace(ODS_DATE_PART, '');
+  // No escapes in the time part: it ends iff its quotes come in pairs.
+  if (/^\[?[hms]/.test(rest)) return rest.split('"').length % 2 === 1;
+  rest = rest.replace(/^\$/, '').replace(ODS_LEADING_LITERAL, '');
+  return (
+    !ODS_UNCLOSED_LITERAL.test(rest) &&
+    !ODS_UNCLOSED_LITERAL.test(rest.replace(ODS_NUMBER_PART, ''))
+  );
+}
+
+/**
+ * The most markup, in bytes, that each writer puts around a cell. ods/fods
+ * emits every position of the grid, adds a stored cell to its position, and
+ * repeats a number or logical as an attribute (`value`). `space` stands for
+ * ` xml:space="preserve"`, written for text that matches `spaced`: xlsx puts it
+ * on the cell as well, and once on the row, which `row` already includes.
+ */
+const XLSX_MARKUP = {
+  row: 44, position: 0, cell: 37, value: 0, formula: 7, format: 8, comment: 750, merge: 64,
+  space: 42, spaced: /^\s|\s$|\n/,
+};
+const ODS_MARKUP = {
+  row: 53, position: 38, cell: 54, value: 25, formula: 21, format: 28, comment: 78, merge: 110,
+  space: 21, spaced: /^\s|\s$/,
+};
+
+/**
+ * A cell is copied by each escaping pass and each element wrapped around it.
+ * Above this size those copies are still alive when the next one is made, so
+ * the cell is counted three times.
+ */
+const LARGE_CELL_BYTES = 2 * 1024 * 1024;
+
+const ODS_FORMAT_ELEMENT = /y+|m+|d+|h+|s+|[ae"\\/:$]/gi;
+
+/**
+ * Styles ods/fods writes for number format `z`. Only its first section is
+ * used: some fixed elements, the literals (a leading one may be written
+ * twice), and one element for each date or time part.
+ */
+function writtenOdsStyleBytes(z: string): number {
+  const section = z.split(';', 1)[0] as string;
+  // A quoted literal is a single element; with a backslash its end is unsure.
+  const parts = section.includes('\\') ? section : section.replace(/"[^"]*"/g, '"');
+  const elements = parts.match(ODS_FORMAT_ELEMENT)?.length ?? 0;
+  return 350 + 2 * writtenTextChars(section, false, true) + 64 * elements;
+}
+
+/**
+ * Upper bound on the bytes of XML `book` is written as. What a sheet or a
+ * workbook carries only once is left out (xlsx holds some 330 number formats
+ * at most).
+ */
+export function writtenXmlBytes(book: any, format: BinaryFormat): number {
+  const ods = format !== 'xlsx';
+  const markup = ods ? ODS_MARKUP : XLSX_MARKUP;
+  const odsStyles = new Set<string>();
+  let bytes = 0;
+  for (const name of book.SheetNames as string[]) {
+    const ws = book.Sheets[name];
+    let cells = 0;
+    for (const [ref, cell] of Object.entries(ws as Record<string, any>)) {
+      if (ref.startsWith('!')) continue;
+      cells++;
+      let size = markup.cell + writtenCellChars(cell, format, true);
+      if (typeof cell.v !== 'string') size += markup.value + String(cell.v).length * (ods ? 2 : 1);
+      else if (markup.spaced.test(cell.v)) size += markup.space;
+      if (cell.f) size += markup.formula + (markup.spaced.test(cell.f) ? markup.space : 0);
+      if (cell.c) size += markup.comment;
+      if (cell.z) size += markup.format;
+      if (cell.z && ods) odsStyles.add(cell.z);
+      bytes += size > LARGE_CELL_BYTES ? size * 3 : size;
+    }
+    const { s, e } = (XLSX as any).utils.decode_range(ws['!ref']);
+    const rows = e.r - s.r + 1;
+    // ods/fods writes from the first row and column on; xlsx leaves empty rows out.
+    bytes += markup.row * (ods ? e.r + 1 : Math.min(rows, cells));
+    bytes += markup.position * rows * (e.c + 1);
+    bytes += markup.merge * (ws['!merges']?.length ?? 0);
+  }
+  for (const z of odsStyles) bytes += writtenOdsStyleBytes(z);
+  return bytes;
 }
 
 function assertOdsMergeWork(book: any, format: BinaryFormat): void {
@@ -407,32 +541,56 @@ function assertOdsMergeWork(book: any, format: BinaryFormat): void {
   if (work > MAX_ODS_MERGE_WORK) throw new ExportMergeWorkTooLargeError(work);
 }
 
+/** Call `work` while SheetJS's console diagnostics, which quote the workbook, are muted. */
+export function withoutSheetJsDiagnostics<T>(work: () => T): T {
+  const consoleError = console.error;
+  console.error = () => {};
+  try {
+    return work();
+  } finally {
+    console.error = consoleError;
+  }
+}
+
 /**
- * Enforce export text & merge bounds, suppress SheetJS ODS format console
- * diagnostics, and serialize `book` into `format`.
+ * Enforce export size & merge bounds, strip number formats the ODS writer
+ * would never finish, suppress its format console diagnostics, and serialize
+ * `book` into `format`.
  */
 function writeWorkbook(book: any, format: BinaryFormat, maxTextChars: number): Uint8Array {
   let chars = 0;
+  // The writer keeps one pair of styles per distinct format for the whole book.
+  const odsStyles = new Map<string, boolean>();
   for (const name of book.SheetNames as string[]) {
     for (const [ref, cell] of Object.entries(book.Sheets[name] as Record<string, any>)) {
       if (ref.startsWith('!')) continue;
+      // Excel cannot store an overlong cached string. Clear the cache,
+      // never shorten the formula, a literal value, or the source sheet.
+      if (format === 'xlsx' && cell.f && typeof cell.v === 'string' && cell.v.length > 32_767) {
+        cell.v = ''; // SheetJS omits the formula too when v is undefined.
+      }
       chars += writtenCellChars(cell, format);
+      if (format !== 'xlsx' && cell.z) {
+        if (!odsStyles.has(cell.z)) {
+          odsStyles.set(cell.z, odsWriterFinishes(cell.z));
+          chars += writtenOdsStyleChars(cell.z);
+        }
+        if (!odsStyles.get(cell.z)) delete cell.z;
+      }
       if (chars > maxTextChars) throw new WorkbookTooLargeError();
     }
   }
   assertOdsMergeWork(book, format);
-  const consoleError = console.error;
-  console.error = () => {};
-  try {
-    const out = (XLSX as any).write(book, {
+  if (writtenXmlBytes(book, format) > MAX_WORKBOOK_XML_BYTES) throw new WorkbookTooLargeError();
+  const out = withoutSheetJsDiagnostics(() =>
+    (XLSX as any).write(book, {
       bookType: format,
-      type: 'array',
+      // 'array' is built from a JS array holding one entry for each archive byte.
+      type: 'buffer',
       compression: true,
-    });
-    return new Uint8Array(out as ArrayBufferLike);
-  } finally {
-    console.error = consoleError;
-  }
+    }) as Uint8Array,
+  );
+  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
 }
 
 /**
@@ -452,7 +610,7 @@ export function sheetViewToBinaryWorkbook(
 
 /** Multi-sheet high-fidelity exporter. Parallels `buildMultiSheetWorkbook`. */
 export function buildMultiSheetWorkbookFromSheets(
-  sheets: ReadonlyArray<{ readonly name: string; readonly view: SocialCalcSheetView }>,
+  sheets: ReadonlyArray<{ readonly name: string; readonly subroom?: string; readonly view: SocialCalcSheetView }>,
   format: BinaryFormat,
   maxTextChars: number = workbookTextLimit,
 ): Uint8Array {
@@ -462,11 +620,34 @@ export function buildMultiSheetWorkbookFromSheets(
     const blank = (XLSX as any).utils.aoa_to_sheet([['']]);
     (XLSX as any).utils.book_append_sheet(book, blank, 'Sheet1');
   }
+  // Resolve forward references against the final sanitized, deduplicated names.
+  // Only map sheets that passed the caller's read checks. Never edit a cached view.
+  const local = new Map<string, string>();
   for (const s of sheets) {
-    const ws = sheetViewToWorksheet(s.view);
     const name = sanitizeSheetName(s.name, used);
     used.push(name);
-    (XLSX as any).utils.book_append_sheet(book, ws, name);
+    if (s.subroom && !local.has(s.subroom)) local.set(s.subroom, `'${name.replaceAll("'", "''")}'!`);
+  }
+  let growth = 0;
+  for (const [index, s] of sheets.entries()) {
+    const ws = sheetViewToWorksheet(s.view);
+    if (local.size) {
+      for (const item of Object.values(ws)) {
+        const cell = item as { f?: string };
+        if (!cell.f) continue;
+        // Match *whole* quoted tokens, including strings that merely contain
+        // a reference. Doubled delimiters are part of a single token.
+        cell.f = cell.f.replace(/'(?:[^']|'')*'!?|"(?:[^"]|"")*"!?/g, token => {
+          if (!token.endsWith('!')) return token;
+          const replacement = local.get(token.slice(1, -2));
+          if (!replacement) return token;
+          growth += Math.max(0, replacement.length - token.length);
+          if (growth > maxTextChars) throw new WorkbookTooLargeError();
+          return replacement;
+        });
+      }
+    }
+    (XLSX as any).utils.book_append_sheet(book, ws, used[index]);
   }
   return writeWorkbook(book, format, maxTextChars);
 }

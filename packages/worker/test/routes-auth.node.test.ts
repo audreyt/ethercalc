@@ -353,9 +353,8 @@ describe('auth routes', () => {
   });
 
   it('does not claim logout succeeded when server-side revocation fails', async () => {
-    const { env } = makeAuthEnv(
-      () => new Response('unavailable', { status: 503 }),
-    );
+    const refusal = new Response('unavailable', { status: 503 });
+    const { env } = makeAuthEnv(() => refusal);
     const response = await buildApp().fetch(
       new Request('https://t.test/_auth/logout', {
         method: 'POST',
@@ -368,6 +367,7 @@ describe('auth routes', () => {
     );
     expect(response.status).toBe(503);
     expect(response.headers.get('Set-Cookie')).toBeNull();
+    expect(refusal.bodyUsed).toBe(true);
   });
 
   it.each([undefined, 'https://evil.test'])(

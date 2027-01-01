@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { MAX_SHEET_FORMULA_CHARS, createSpreadsheet, csvToSave } from '../src/index.js';
+import {
+  FormulaTextLimitError,
+  MAX_SHEET_FORMULA_CHARS,
+  countFormulaChars,
+  createSpreadsheet,
+  csvToSave,
+} from '../src/index.js';
 
 type Cell = { datavalue?: unknown; formula?: string };
 
@@ -78,10 +84,17 @@ describe('formula text limits', () => {
     expect(cells(sheet)[`A${FITTING_ROWS + 1}`]?.datavalue).toBe(LONG_VALUE);
   });
 
+  it('holds a CSV import to the same limit', () => {
+    const line = `"=${LONG_FORMULA.replaceAll('"', '""')}"\n`;
+    expect(() => csvToSave(line.repeat(FITTING_ROWS + 1))).toThrow(FormulaTextLimitError);
+    const sheet = createSpreadsheet({ snapshot: csvToSave(line.repeat(FITTING_ROWS)) });
+    expect(cells(sheet)[`A${FITTING_ROWS}`]?.datavalue).toBe(LONG_VALUE);
+    expect(countFormulaChars(cells(sheet))).toBe(FITTING_ROWS * LONG_FORMULA.length);
+  });
+
   it('lets an already oversized sheet be edited and shrunk but not grown', () => {
     const rows = FITTING_ROWS + 10;
-    const field = `"=${LONG_FORMULA.replaceAll('"', '""')}"`;
-    const snapshot = csvToSave(Array.from({ length: rows }, () => field).join('\n'));
+    const snapshot = csvToSave('=PI()\n'.repeat(rows)).replaceAll('PI()', LONG_FORMULA);
     const sheet = createSpreadsheet({ snapshot });
     expect(cells(sheet)[`A${rows}`]?.formula).toBe(LONG_FORMULA);
     expect(sheet.executeCommand('set B1 text t edited')).toBe(true);
@@ -91,4 +104,13 @@ describe('formula text limits', () => {
     expect(cells(sheet).A2?.datavalue).toBe(2);
     expect(sheet.executeCommand(`set C1:C20 formula ${LONG_FORMULA}`)).toBe(false);
   });
+});
+
+it('can save again after the serialized cell budget is exhausted', () => {
+  const sheet = createSpreadsheet({ snapshot: csvToSave('hello,臺北\n') });
+  expect(sheet.createSpreadsheetSave(1)).toBeNull();
+  const saved = sheet.createSpreadsheetSave(4096);
+  expect(saved).toContain('hello');
+  expect(saved).toContain('臺北');
+  expect(sheet.createSpreadsheetSave()).toContain('hello');
 });

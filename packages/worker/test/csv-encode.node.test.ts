@@ -1,12 +1,17 @@
 import { describe, it, expect } from 'vite-plus/test';
 
-import {
-  encodeCSV,
-  encodeCSVField,
-  neutralizeCSVDocument,
-  neutralizeCSVFormula,
-} from '../src/lib/csv-encode.ts';
+import { ExportSizeError } from '@ethercalc/socialcalc-headless';
+
+import { encodeSafeCSV } from '../src/lib/csv-encode.ts';
 import { parseCSV } from '../src/lib/csv-parse.ts';
+import { ExportWriter } from '../src/lib/export-writer.ts';
+
+const encodeCSV = (rows: string[][], out?: ExportWriter): string =>
+  Buffer.concat(encodeSafeCSV(rows, out)).toString();
+/** A field in the second column, where no `sep=` rule applies: as written, and as parsed. */
+const encodeCSVField = (field: string): string => encodeCSV([['', field]]).slice(1, -1);
+const neutralizeCSVFormula = (field: string): string => parseCSV(encodeCSV([['', field]]))[0]![1]!;
+const neutralizeCSVDocument = (csv: string): string => encodeCSV(parseCSV(csv));
 
 /**
  * Pure tests for the minimal CSV encoder. Exercises the field-level quoting
@@ -66,6 +71,12 @@ describe('encodeCSV', () => {
       ['/r.4', 'with\nnewline'],
     ];
     expect(parseCSV(encodeCSV(rows))).toEqual(rows);
+  });
+
+  it('charges doubled quotes and inner guards to the escape budget', () => {
+    const rows = [['a""b', 'x;"=1;-5']];
+    expect(encodeCSV(rows, new ExportWriter(4))).toBe('"a""""b","x;""\'=1;-5"\n');
+    expect(() => encodeCSV(rows, new ExportWriter(3))).toThrow(ExportSizeError);
   });
 });
 

@@ -15,9 +15,10 @@
 import type { Hono } from 'hono';
 
 import { refreshAuthSession } from '../lib/auth-session.ts';
+import { bufferedResponse } from '../lib/do-dispatch.ts';
 import { clientIpFromHeaders } from '../lib/rate-limit.ts';
 import { flagEnabled } from '../lib/room-index-access.ts';
-import { getSessionPrincipal } from '../lib/session-middleware.ts';
+import { getSessionPrincipal, identityCookie } from '../lib/session-middleware.ts';
 import {
   SESSION_COOKIE_NAME,
   createSessionCookie,
@@ -61,7 +62,7 @@ async function dispatchCeremony(
       'X-EC-Client-IP': clientIp,
     },
     body,
-  });
+  }).then(bufferedResponse);
 }
 
 export function registerAuth(app: Hono<EtherCalcHonoEnv>): void {
@@ -90,7 +91,7 @@ export function registerAuth(app: Hono<EtherCalcHonoEnv>): void {
         c.env,
         `/_auth/${step}`,
         await c.req.text(),
-        clientIpFromHeaders(c.req.raw.headers),
+        clientIpFromHeaders(c.req.raw.headers, c.env),
       );
       return new Response(res.body, res);
     });
@@ -105,7 +106,7 @@ export function registerAuth(app: Hono<EtherCalcHonoEnv>): void {
         c.env,
         `/_auth/${step}`,
         await c.req.text(),
-        clientIpFromHeaders(c.req.raw.headers),
+        clientIpFromHeaders(c.req.raw.headers, c.env),
       );
       if (!res.ok) return new Response(res.body, res);
       const body: unknown = await res.json();
@@ -138,7 +139,7 @@ export function registerAuth(app: Hono<EtherCalcHonoEnv>): void {
     // the passkey ceremony). An AuthDO that cannot refresh — e.g. an older
     // version during a gradual rollout — falls back to plain verification,
     // so a signed-in visitor is never reported as anonymous.
-    const session = parseSessionCookie(c.req.header('Cookie') ?? null);
+    const session = parseSessionCookie(identityCookie(c));
     const refreshed = session === null ? null : await refreshAuthSession(c.env, session);
     const principal = refreshed ?? (session === null ? null : await getSessionPrincipal(c));
     if (principal === null) return c.json({ uid: null, enabled });
@@ -167,7 +168,7 @@ export function registerAuth(app: Hono<EtherCalcHonoEnv>): void {
             c.env,
             '/_auth/revoke-session',
             JSON.stringify({ session }),
-            clientIpFromHeaders(c.req.raw.headers),
+            clientIpFromHeaders(c.req.raw.headers, c.env),
           );
           if (!response.ok) return c.text('Logout unavailable', 503);
         } catch {

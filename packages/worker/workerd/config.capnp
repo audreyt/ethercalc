@@ -21,6 +21,15 @@ using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
   services = .services,
   sockets = .sockets,
+  # One isolate serves every room, and V8 keeps a single string table for it;
+  # names that collide there turn its lookups quadratic. sandstorm.capnp
+  # repeats both flags.
+  #   - Seed the hashes anew in each process. With the seed that ships inside
+  #     workerd, property keys that collide in SheetJS or SocialCalc can be
+  #     worked out in advance.
+  #   - Keep the string values JSON parsing yields (sheet titles, cell text)
+  #     out of the table: a decimal one hashes to its value under any seed.
+  v8Flags = ["--expose-gc", "--rehash-snapshot", "--json-parse-max-heuristically-internalized-strings=0"],
 );
 
 # Shared with sandstorm.capnp, which serves the same worker with the V8
@@ -109,11 +118,18 @@ const mainWorker :Workerd.Worker = (
     (name = "ETHERCALC_EXPIRE", fromEnvironment = "ETHERCALC_EXPIRE"),
     (name = "ETHERCALC_RATELIMIT", fromEnvironment = "ETHERCALC_RATELIMIT"),
     (name = "ETHERCALC_ROOM_CREATE_LIMIT", fromEnvironment = "ETHERCALC_ROOM_CREATE_LIMIT"),
+    # Must stay bound: left unset it reaches the Worker as `null`, and the
+    # per-IP limiters then ignore `CF-Connecting-IP`, a header that nothing
+    # in this config stops a client from sending (src/lib/rate-limit.ts).
+    (name = "ETHERCALC_TRUST_CF_CONNECTING_IP", fromEnvironment = "ETHERCALC_TRUST_CF_CONNECTING_IP"),
     (name = "ETHERCALC_SANDSTORM", fromEnvironment = "ETHERCALC_SANDSTORM"),
     # Most rooms awake at once; see `durableObjectStorage` below. The
     # launchers (bin/workerd-entrypoint.sh, run_grain.sh) derive it from
-    # `ulimit -n`. Unset, the Worker allows 300, which fits 1024 descriptors.
+    # `ulimit -n`. Unset, the Worker allows 282, which fits 1024 descriptors.
     (name = "ETHERCALC_LIVE_ROOM_LIMIT", fromEnvironment = "ETHERCALC_LIVE_ROOM_LIMIT"),
+    # Every client connection is a descriptor of this process. This tells the
+    # Worker to cut those a room no longer counts (src/lib/ws-lifeline.ts).
+    (name = "ETHERCALC_SELF_HOSTED", text = "1"),
     (name = "DEVMODE", fromEnvironment = "DEVMODE"),
 
     # Phase A — passkey auth. All four must be set for `/_auth/*` to
@@ -156,6 +172,8 @@ const mainWorker :Workerd.Worker = (
   # `-shm`) until it has been idle for ten seconds, and workerd exits when
   # `accept()` finds none left. The Worker therefore wakes at most
   # ETHERCALC_LIVE_ROOM_LIMIT rooms at a time (src/lib/live-rooms.ts); keep
-  # three times that number well below the process's `ulimit -n`.
+  # three times that number well below the process's `ulimit -n`. Rooms set
+  # no alarm of their own here, because workerd starts alarms without asking
+  # the Worker (src/lib/housekeeping.ts).
   durableObjectStorage = (localDisk = "do"),
 );

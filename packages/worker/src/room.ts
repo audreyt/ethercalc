@@ -12,14 +12,15 @@
  *   - `audit:<seq>`            → string (never truncated)
  *   - `chat:<seq>`             → string (room chat message)
  *   - `ecell:<user>`           → string (cell coordinate)
+ *   - `unsaved:<seq>`          → string (state of the live sheet that its save omits)
  *
  * Sequence counters (`nextLogSeq`, `nextAuditSeq`, `nextChatSeq`) are lazily
  * initialized from `storage.list({prefix})` on first write — cheap because
  * DO storage keeps the SQLite index in memory for warm instances.
  *
  * The in-memory SocialCalc `HeadlessSpreadsheet` is hydrated lazily from the
- * stored snapshot (if any) on first use and cached for the lifetime of the
- * isolate. Mutations that would drift cache vs storage are wrapped in
+ * stored snapshot (if any) on first use and cached until the shared heap
+ * needs it. Mutations that would drift cache vs storage are wrapped in
  * `state.blockConcurrencyWhile` to keep the DO serialized.
  */
 import {
@@ -27,6 +28,7 @@ import {
   MAX_WS_FRAME_CHARS,
   isStorageSafeCommand,
   parseClientMessage,
+  type ClientMessage,
   type ServerMessage,
 } from "@ethercalc/shared/messages";
 import {
@@ -44,17 +46,25 @@ import {
   STORAGE_KEYS,
   snapshotChunkKey,
 } from "@ethercalc/shared/storage-keys";
-import { createSpreadsheet, type HeadlessSpreadsheet, HtmlSizeError } from "@ethercalc/socialcalc-headless";
+import {
+  createSpreadsheet,
+  ExportSizeError,
+  type HeadlessSpreadsheet,
+  type HeadlessSpreadsheetOptions,
+  HtmlSizeError,
+} from "@ethercalc/socialcalc-headless";
 import type { Env } from "./env.ts";
 import { buildEmailSender, deleteCronTriggers } from "./handlers/cron.ts";
 import { parseSeedPayload } from "./handlers/migrate.ts";
 import { verifyAuth } from "./lib/auth.ts";
 import { verifyAuthSession } from "./lib/auth-session.ts";
 import { authorize as authorizeRoom } from "./lib/authorize.ts";
+import { cellsJson, cellsJsonLimit } from "./lib/cells-json.ts";
 import {
   applySiblingSaves,
+  extractSheetSave,
   fetchSiblingSaves,
-  hydrateCrossSheetRefs,
+  MAX_CROSS_SHEET_NAME_CHARS,
   MAX_CROSS_SHEET_REFS,
   readBoundedResponseText,
   type SiblingSaves,
@@ -62,22 +72,40 @@ import {
 import {
   isCommandBatchWithinLimits,
   isSaveAreaWithinLimits,
+  isSnapshotWithinFormulaLimit,
   isSnapshotWithinSheetLimits,
   storedSnapshotAreaLimit,
   storedSnapshotEntries,
 } from "./lib/command-limits.ts";
-import { PARENT_READ_HEADER, roomStubForId } from "./lib/do-dispatch.ts";
-import { noteRoomAwake } from "./lib/live-rooms.ts";
-import { neutralizeCSVDocument } from "./lib/csv-encode.ts";
-import { parseCSV } from "./lib/csv-parse.ts";
+import {
+  errandOf, RoomBusyError, shareRefusedResponse, LOAD_MS_HEADER, ACCESS_UNAVAILABLE_HEADER,
+  paceRoomVisit,
+  PARENT_READ_HEADER,
+  roomStubForId,
+} from "./lib/do-dispatch.ts";
+import { EXPORT_HOLD_HEADER, chargeExport, exportBusyResponse } from "./lib/export-budget.ts";
+import { alarmSlot, asErrand, currentErrand, type Errand, lightestClient, noteRoomClients, LIVE_ROOM_MS, admitSocket, collectSockets, liveRoomLimit, noteRoomSockets, endHousekeepingLoan, isRoomOnLoan, noteRoomAwake } from "./lib/live-rooms.ts";
+import { enrichLoadClipboard } from "./lib/loadclipboard.ts";
+import { encodeSafeCSV } from "./lib/csv-encode.ts";
+import {
+  ALARM_INTERVAL_MS,
+  HousekeepingQueue,
+  isHousekeepingQueue,
+  queueHousekeeping,
+  queuesHousekeeping,
+} from "./lib/housekeeping.ts";
+import { APPROVALS, type Approval, mailEntries, proposedMail } from "./lib/mail-approval.ts";
 import { parseSendemail } from "./lib/email.ts";
+import { encodeGridJSON } from "./lib/export-writer.ts";
 import { formdataSiblingRoom } from "./lib/formdata-sibling.ts";
-import { createCellHtmlConfine } from "./lib/html-sanitize.ts";
+import { createCellHtmlConfine, MAX_HTML_EXPORT_BYTES } from "./lib/html-sanitize.ts";
+import { InputQueue } from "./lib/input-queue.ts";
+import { logText, withLoggableErrors } from "./lib/log-text.ts";
 import { verifyMigrateToken } from "./lib/migrate-auth.ts";
-import { csvToMarkdown } from "./lib/md.ts";
+import { renderMarkdownTable } from "./lib/md.ts";
 import { getMaxSubsheetIndex } from "./lib/multi-sheet-import.ts";
 import { textRowsToLoadClipboardCommand } from "./lib/xlsx-import.ts";
-import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from "@ethercalc/shared";
+import { holdsLiteral, MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from "@ethercalc/shared";
 import { bookmarkStorage, isPitrUnavailableError, parsePitrRequest } from "./lib/pitr.ts";
 import { decodeRoom, encodeRoom, isValidRoomName } from "./lib/room-name.ts";
 import { deleteRoomFromD1, mirrorRoomToD1 } from "./lib/rooms-index.ts";
@@ -96,16 +124,24 @@ import {
   deleteChatRows,
   type SeqRow,
 } from "./lib/seq-store.ts";
-import { withSnapshotBody } from "./lib/snapshot-budget.ts";
+import { SheetHold } from "./lib/sheet-cache.ts";
+import { SiblingBusyError, SiblingTurn, withSnapshotBody } from "./lib/snapshot-budget.ts";
 import {
+  fitSnapshotToSizeLimit,
   hasSnapshot,
+  isCellTextWithinSizeLimit,
   isSnapshotWithinSizeLimit,
   SNAPSHOT_CHUNK_BYTES,
   MAX_SNAPSHOT_CHUNKS,
+  MAX_UNSAVED_CHARS,
   readSnapshot,
   readSnapshotMeta,
   type SnapshotMeta,
   snapshotEntries,
+  utf8Bytes,
+  snapshotSizeLimit,
+  UNSAVED_PREFIX,
+  unsavedEntries,
 } from "./lib/snapshot-storage.ts";
 import { core as sheetCore } from "./lib/sheet-core.ts";
 import {
@@ -123,7 +159,13 @@ import {
   type WsSiblingDO,
   type WsStorage,
 } from "./lib/ws-handlers.ts";
-import { upgradeLegacySocketIo, upgradeWebSocket, type WsAttachment } from "./lib/ws-upgrade.ts";
+import { DROP_CONNECTION, lifelineTag, PEER_TAG, SOCKET_ID_HEADER } from "./lib/ws-lifeline.ts";
+import {
+  upgradeLegacySocketIo,
+  upgradeLifeline,
+  upgradeWebSocket,
+  type WsAttachment,
+} from "./lib/ws-upgrade.ts";
 import {
   BINARY_CONTENT_TYPES,
   type BinaryFormat,
@@ -131,6 +173,19 @@ import {
   WorkbookTooLargeError,
   sheetViewToBinaryWorkbook,
 } from "./lib/xlsx-build.ts";
+
+type ParentDecision = {
+  isPrivate: boolean;
+  canRead: boolean;
+  canWrite: boolean;
+  parented: true;
+  unavailable: boolean;
+};
+
+type ParentRound = {
+  running: Promise<ParentDecision>;
+  pending?: Promise<ParentDecision>;
+};
 
 /** Shape returned from `GET /_do/log`. */
 export interface RoomLogSnapshot {
@@ -197,9 +252,22 @@ function subrequestDeadline(): { signal: AbortSignal; cancel: () => void } {
  * the snapshot, and any client that has fallen further behind than this
  * window resets to the snapshot instead of replaying. `#appendCommand`
  * deletes `log:<seq - LOG_RING>` as it writes `log:<seq>`, so the live
- * log never holds more than `LOG_RING` entries. `audit:` is NEVER trimmed
- * here (it is the append-only record).
+ * log never holds more than `LOG_RING` entries. The same write evicts
+ * `audit:<seq - AUDIT_HISTORY_KEEP>`, which keeps `audit:` bounded too.
  */
+// Evidence of a committed .1, never inferred from an uncommitted reservation.
+const LINKED_SOURCES = 'meta:linked-public-sources';
+// A public input is data, never a second calculation context. Rebuild only
+// literal value records from the sheet section, including cached results.
+function linkedValues(save: string): string {
+  const values = ['version:1.5'];
+  for (const line of extractSheetSave(save).split('\n')) {
+    const match = /^cell:([A-Z]{1,3}[1-9]\d{0,6}):(?:(v|t):|vt[fc]?:([ntbe][^:\r\n]*):)([^:\r\n]*)/.exec(line);
+    if (match) values.push(`cell:${match[1]}:${match[2] || 'vt:' + match[3]}:${match[4]}`);
+  }
+  return values.join('\n') + '\n';
+}
+const FIRST_CHILD = "meta:committed-first-child";
 const MULTI_RESERVATION_PREFIX = "meta:multi-reservation:";
 const MAX_MULTI_RESERVATIONS = 16;
 /**
@@ -222,16 +290,30 @@ const ECELL_CAP = 256;
 /**
  * Maximum concurrent WebSocket connections accepted per room. Past this we
  * reject the upgrade — a coarse DoS backstop complementing the CF platform
- * layer (AGENTS.md §13 Q7 keeps real rate limiting at the edge).
+ * layer (AGENTS.md §13 Q7 keeps real rate limiting at the edge). Sockets
+ * whose handshake was view-only are left out of the count for a handshake
+ * that can write, so a room holds up to this many of each handshake class.
  */
 const MAX_CONN = 128;
+
+/**
+ * How many hydrates a room may have in flight at once (see
+ * `#getSpreadsheet`). Each one holds on to the save it read and to the
+ * sibling saves that have come back so far. Two rather than one, so that
+ * the read following a single write during a read is not made to wait.
+ */
+const MAX_PENDING_HYDRATES = 2;
 
 /** Hibernation-safe per-socket message-rate window. */
 const WS_RATE_WINDOW_MS = 10_000;
 const MAX_WS_MESSAGES_PER_WINDOW = 300;
 const MAX_ROOM_WS_MESSAGES_PER_WINDOW = 1_500;
+/** One room-wide rate window; once expired it is replaced, not reset. */
+type RoomRateWindow = { startedAt: number; count: number };
 /** `WebSocket.readyState` once either side has started the close handshake. */
 const WS_READY_STATE_CLOSING = 2;
+/** How long a socket that has just ended may flush before it is counted again. */
+const WS_RELEASE_DELAY_MS = 250;
 
 /**
  * Largest frame fanned out to a room's sockets; the same bound a socket's
@@ -251,6 +333,21 @@ const MAX_WS_BROADCAST_FRAME_CHARS = MAX_WS_FRAME_CHARS;
  * stalling peer can accumulate.
  */
 const WS_OUT_WINDOW_MS = 60_000;
+const MAX_WS_OUT_BYTES_PER_WINDOW = 2 * 1024 * 1024;
+
+/**
+ * What a text frame costs against the frame caps and the outbound window.
+ * workerd holds a queued frame as UTF-8, where one UTF-16 unit can take
+ * three bytes, so `.length` is too small a number for a memory bound. A
+ * frame with more units than the whole window already fails every bound,
+ * and is returned by `.length` rather than copied only to be measured.
+ */
+function frameBytes(frame: string): number {
+  // Stryker disable next-line ConditionalExpression,EqualityOperator : above
+  // the window both sizes lead to the same verdict at every caller
+  if (frame.length > MAX_WS_OUT_BYTES_PER_WINDOW) return frame.length;
+  return utf8Bytes(frame);
+}
 
 /**
  * Marks a `POST /_do/commands` as one `execute` frame that a legacy
@@ -261,12 +358,87 @@ const WS_OUT_WINDOW_MS = 60_000;
  */
 const LEGACY_FRAME_HEADER = "X-EC-Legacy-Frame";
 
+const SIBLING_CHARS_PER_MS = 100_000;
 /**
  * Give the accepted restore response time to cross the DO boundary before
  * aborting the instance that produced it. The exact delay is not semantic.
  */
 // Stryker disable next-line all : any short positive delay has the same contract
 const PITR_ABORT_DELAY_MS = 100;
+
+/** Add one frame to a room-wide window; true when that puts it over budget. */
+function chargeRoomFrame(roomRate: RoomRateWindow): boolean {
+  roomRate.count += 1;
+  return roomRate.count > MAX_ROOM_WS_MESSAGES_PER_WINDOW;
+}
+
+/**
+ * The one place a hibernatable socket is closed. It leaves a `closed` mark
+ * in the socket's attachment and does not close a marked socket again.
+ * `readyState` cannot serve as that record, because workerd shows a closed
+ * socket as OPEN again once it has hibernated twice; from then on anything
+ * written to it, another Close included, is accepted but never delivered
+ * and pins the room in memory. The mark is read from and written to the
+ * socket here, never from a caller's copy, and the client-chosen handshake
+ * strings are blanked so that an attachment they have filled still has
+ * room for it.
+ */
+function closeSocket(ws: WebSocket, code: number, reason: string): void {
+  try {
+    const attachment = ws.deserializeAttachment() as WsAttachment | null;
+    if (attachment?.closed) return;
+    ws.serializeAttachment({
+      ...attachment,
+      user: "",
+      room: "",
+      auth: "",
+      closed: true,
+    } satisfies WsAttachment);
+  } catch {
+    // The attachment cannot be read or written; the socket is closed anyway.
+  }
+  ws.close(code, reason);
+}
+
+/** True when `closeSocket` has marked `ws`; reads the attachment anew each call. */
+function isMarkedClosed(ws: WebSocket): boolean {
+  try {
+    return (ws.deserializeAttachment() as WsAttachment | null)?.closed === true;
+  } catch {
+    // Not readable: let the reply path find that out and close the socket.
+    return false;
+  }
+}
+
+/** Flags a denial that was given only because no verdict could be had. */
+function markUnavailable(response: Response, access: { unavailable?: boolean }): Response {
+  if (access.unavailable) response.headers.set(ACCESS_UNAVAILABLE_HEADER, "1");
+  return response;
+}
+
+/**
+ * Close a socket after a frame that could be neither allowed nor refused.
+ * 1013 (Try Again Later) lets the client know the frame was thrown away:
+ * dropping it quietly would look like a save, and `Session invalid` would
+ * send a signed-in user to sign in again.
+ */
+function closeUnavailable(ws: WebSocket): void {
+  try {
+    closeSocket(ws, 1013, "Service temporarily unavailable");
+  } catch {
+    // The peer may already be gone.
+  }
+}
+
+/** What `build` returns, or null if it ran into a limit of the text exports. */
+function withinExportLimits<T>(build: () => T): T | null {
+  try {
+    return build();
+  } catch (error) {
+    if (!(error instanceof ExportSizeError)) throw error;
+    return null;
+  }
+}
 
 function plainResponse(body: string, status = 200): Response {
   return new Response(body, {
@@ -283,25 +455,17 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 /**
- * JSON for SocialCalc's live cell objects, minus `parseinfo` and the default
- * `unlocked: false`. The engine caches every formula's parsed tokens as
- * `parseinfo` on recalc — one `{text,type,opcode}` object (~34 bytes of JSON)
- * per token, and a token can be a single character — so emitting it makes
- * the response a large multiple of the save that the command/sheet/snapshot
- * limits bound. It is recalculation state, not cell data: never saved,
- * absent until this instance recalculates, and rebuilt from `formula` on
- * demand. SocialCalc 3.3.3 stamps `unlocked: false` on every cell; legacy
- * JSON omitted that default, so keep emitting the flag only when a cell is
- * actually unlocked.
+ * The `csv.json` grid as a reader of a workbook's table of contents sees it.
+ * That grid is display text: a formula or a number format can write the
+ * sheet's own values into a link, and whichever room a link names then gets
+ * joined, exported or numbered in a way outsiders can observe. So in a
+ * private room column A survives only where the link was typed. A public
+ * room's values are readable by anyone and its grid is returned untouched.
  */
-function cellsJsonResponse(body: unknown): Response {
-  return new Response(
-    JSON.stringify(body, (key, value: unknown) => {
-      if (key === "parseinfo") return undefined;
-      if (key === "unlocked" && value === false) return undefined;
-      return value;
-    }),
-    { headers: { "Content-Type": APP_JSON } },
+function tocGrid(ss: HeadlessSpreadsheet, isPrivate: boolean, grid = ss.exportGrid()): string[][] {
+  if (!isPrivate) return grid;
+  return grid.map((row, index) =>
+    holdsLiteral(ss.exportCell(`A${index + 1}`), row[0]!) ? row : ["", ...row.slice(1)],
   );
 }
 
@@ -309,18 +473,32 @@ function notFound(): Response {
   return plainResponse("", 404);
 }
 
-function textResponse(body: string, contentType: string, status = 200): Response {
-  return new Response(body, { status, headers: { "Content-Type": contentType } });
-}
-
-function binaryResponse(bytes: Uint8Array, contentType: string, status = 200): Response {
+/** The rendered export as a response, or 503 if the export budget is full. */
+function exportResponse(
+  hold: string | null,
+  body: string | Uint8Array,
+  contentType: string,
+): Response {
+  if (!chargeExport(hold, body.length)) return exportBusyResponse();
   // workerd accepts a `Uint8Array` as a `BodyInit` at runtime; the cast
   // satisfies the stricter `Uint8Array<ArrayBufferLike>` lib typing that
   // doesn't structurally match `BodyInit` (the DO → worker hop streams it).
-  return new Response(bytes as unknown as BodyInit, {
-    status,
+  return new Response(body as unknown as BodyInit, {
     headers: { "Content-Type": contentType },
   });
+}
+
+/** What `ws` has attached; `undefined` if reading it throws. */
+function readAttachment(ws: WebSocket): WsAttachment | null | undefined {
+  try {
+    return ws.deserializeAttachment() as WsAttachment | null;
+  } catch {
+    return undefined;
+  }
+}
+
+function frameErrand(client: string | undefined): Errand | undefined {
+  return client === undefined ? undefined : { client, kind: "frame" };
 }
 
 /**
@@ -335,6 +513,11 @@ function binaryResponse(bytes: Uint8Array, contentType: string, status = 200): R
 function foldSnapshot(snapshot: string, log: readonly string[]): string {
   const ss = createSpreadsheet(snapshot ? { snapshot, log } : { log });
   return ss.createSpreadsheetSave();
+}
+
+/** Names of the other sheets that `ss` has formulas on, as far as they are fetchable. */
+function crossSheetRefs(ss: HeadlessSpreadsheet | null): string[] {
+  return ss?.findCrossSheetRefs(MAX_CROSS_SHEET_REFS, MAX_CROSS_SHEET_NAME_CHARS) ?? [];
 }
 
 /**
@@ -363,19 +546,62 @@ function classifyWipeKey(key: string, protectedKeys: ReadonlySet<string>): numbe
   if (key === STORAGE_KEYS.metaUpdatedAt) return 2;
   return 0;
 }
+/** Thrown to a reader whose read access went away while it was queued. */
+class ReadAccessLostError extends Error {}
+interface AppliedCommand {
+  auditSeq: number;
+  ts: number;
+  auditBody: string;
+}
+
+/** The room was written to after a read passed the access check but before it had its sheet. */
+class HydrateOvertakenError extends Error {}
 
 export class RoomDO implements DurableObject {
   readonly #state: DurableObjectState;
   readonly #env: Env;
   readonly #instanceNonce = crypto.randomUUID();
 
+  readonly #sheet = new SheetHold<HeadlessSpreadsheet>();
+  #loading: Promise<HeadlessSpreadsheet> | null = null;
+  /** True while the stored `unsaved:` pieces, added to the snapshot, give today's sheet. */
+  #hasUnsaved = false;
+  readonly #parked = new SheetHold<HeadlessSpreadsheet>();
   /**
    * The hydrated sheet, or the hydrate in flight that concurrent readers
-   * share (see `#getSpreadsheet`). Assigning `null` drops either.
+   * share (see `#getSpreadsheet`). Assigning `null` drops either, and with
+   * it the claim that storage holds the state the snapshot leaves out. Apart
+   * from that, the collector may take the sheet while other rooms are at
+   * work (`lib/sheet-cache.ts`); the next use rebuilds it unchanged.
    */
-  #ss: HeadlessSpreadsheet | Promise<HeadlessSpreadsheet> | null = null;
+  get #ss(): HeadlessSpreadsheet | Promise<HeadlessSpreadsheet> | null {
+    return this.#loading ?? this.#sheet.get();
+  }
+  set #ss(value: HeadlessSpreadsheet | Promise<HeadlessSpreadsheet> | null) {
+    this.#loading = value instanceof Promise ? value : null;
+    this.#sheet.set(value instanceof Promise ? null : value);
+    this.#parked.set(null);
+    if (value === null) this.#hasUnsaved = false;
+  }
+  /** One end marker per hydrate in flight, including those no longer in `#ss`. */
+  #hydrates = new Set<Promise<void>>();
+  /** The hydrate that starts once one of `#hydrates` ends — see `#queueHydrate`. */
+  #queuedHydrate: {
+    readers: Set<string | null>;
+    load: Promise<HeadlessSpreadsheet>;
+  } | null = null;
+  /** Parsed-only sheets a time trigger cached — see `#getTriggerSpreadsheet`. */
+  #unhydrated = new WeakSet<object>();
+  /** Milliseconds of work `#loadSpreadsheet` has done in this instance; only ever added to. */
+  #loadMs = 0;
   /** Tail of the command queue — see `#withSiblingSaves`. */
   #commandQueue: Promise<unknown> = Promise.resolve();
+  #pendingCommands = 0;
+  #waitingReaders = 0;
+  /** Tail of the queue reply-only frames wait on — see `#dispatchFrame`. */
+  #replyQueue: Promise<void> = Promise.resolve();
+  /** The turn of whichever command is first in that queue. */
+  readonly #commandTurn = new SiblingTurn();
   #nextLogSeq: number | null = null;
   #nextAuditSeq: number | null = null;
   #nextChatSeq: number | null = null;
@@ -389,12 +615,23 @@ export class RoomDO implements DurableObject {
   #ecellOrder: string[] | null = null;
   /** Whether the housekeeping alarm is known to be armed (cheap dedupe). */
   #alarmArmed = false;
+  /** The last registration sent to the housekeeping queue; never rejects. */
+  #queueing: Promise<void> = Promise.resolve();
+  /** Whether a housekeeping visit that has yet to run woke this instance. */
+  #wokenOnLoan: boolean;
+  /** Only the queue's own object makes use of it. */
+  readonly #queue: HousekeepingQueue;
   /**
    * Room-wide rate windows, one per handshake capability class, so sockets
    * that cannot write never spend the budget of the sockets that can.
    */
-  #roomRate = { startedAt: 0, count: 0 };
-  #viewOnlyRoomRate = { startedAt: 0, count: 0 };
+  #roomRate: RoomRateWindow = { startedAt: 0, count: 0 };
+  #viewOnlyRoomRate: RoomRateWindow = { startedAt: 0, count: 0 };
+  /** Frames taken in but not handled yet, one queue per rate-window class. */
+  readonly #frames = new InputQueue();
+  readonly #viewOnlyFrames = new InputQueue();
+  /** Kept apart from the frames: one may be waiting for a command it sent here. */
+  readonly #postedCommands = new InputQueue();
   /**
    * Cached room name — set from `?name=…` on each request and retained
    * for cross-sheet formula resolution (so sibling DO lookups can skip
@@ -423,17 +660,36 @@ export class RoomDO implements DurableObject {
    */
   #sessionVerifications = new Map<string, SessionVerification>();
   /**
-   * Sockets the connection-cap re-check found closed for lost access. They
-   * stay listed until the peer lets go but are dead for good, so later
-   * upgrades skip them without repeating the access lookups.
+   * Sockets a peer re-check closed because they lost access. The runtime
+   * keeps listing them until the peer lets go, but they are dead for good,
+   * so later upgrades and fan-outs pass over them with no access lookup.
    */
   #revokedSockets = new WeakSet<WebSocket>();
+  /** Settles when the most recent `#closeUnauthorizedPeers` round has. */
+  #lastPeerRound: Promise<unknown> = Promise.resolve();
+  /** The round still collecting peers because it has not started, if any. */
+  #openPeerRound: { peers: Set<WebSocket>; done: Promise<unknown> } | null = null;
+  /**
+   * Per socket, the one access check whose frames are not charged to the room
+   * yet; frames arriving meanwhile wait on its verdict (`#refuseFrame`).
+   */
+  #frameChecks = new WeakMap<WebSocket, Promise<boolean>>();
+  /**
+   * Sockets that closed or failed while their connection may still be open.
+   * workerd no longer lists them, yet it keeps the descriptor (and this
+   * object awake) for as long as frames are queued for a peer that has
+   * stopped reading. The references are weak, so that a socket with nothing
+   * left to send can be collected, which is what frees its descriptor.
+   */
+  #endedSockets = new Set<WeakRef<WebSocket>>();
 
   constructor(state: DurableObjectState, env: Env) {
     this.#state = state;
     this.#env = env;
+    this.#queue = new HousekeepingQueue(state.storage, env);
     // Awake from here on, whoever woke it (see `lib/live-rooms.ts`).
-    noteRoomAwake(env, state.id);
+    this.#wokenOnLoan = isRoomOnLoan(state.id);
+    if (!this.#wokenOnLoan) { noteRoomAwake(env, state.id); this.#countSockets(true); this.#noteSockets(); }
     // Deliberately no `setWebSocketAutoResponse`: it is DO-wide (native
     // `/_ws/:room` sockets included), the runtime answers a match before
     // `webSocketMessage` runs — outside the frame-size and rate limits —
@@ -441,9 +697,100 @@ export class RoomDO implements DurableObject {
     // same peer is still in flight.
   }
 
-  async fetch(request: Request): Promise<Response> {
+  // An exception passes from this class to the runtime through the handlers
+  // and the locked sections, and SocialCalc's and SheetJS's quote the sheet.
+  fetch(request: Request): Promise<Response> {
+    return withLoggableErrors(() => this.#fetch(request));
+  }
+
+  #blockConcurrencyWhile<T>(section: () => Promise<T>): Promise<T> {
+    return this.#state.blockConcurrencyWhile(() => withLoggableErrors(section));
+  }
+
+  async #fetch(request: Request): Promise<Response> {
+    let response: Response;
+    try {
+      // Yield standalone reads before the access check and before acquiring
+      // any sheet lock. A chain of hot cache hits must not starve other rooms.
+      if (request.method === 'GET' && liveRoomLimit(this.#env) !== null && !request.headers.has('Upgrade')) {
+        // Wait only for writes already in this object's queue. A sibling
+        // fetch must read committed state immediately (A -> B -> A), never
+        // join a second object's promise. Access is checked after the wait.
+        const url = new URL(request.url);
+        if (this.#pendingCommands && !url.searchParams.has('sibling') &&
+            !['/_do/access', '/_do/ping'].includes(url.pathname)) {
+          if (this.#waitingReaders >= 16) return plainResponse('Room read queue busy', 503);
+          this.#waitingReaders++;
+          try { await this.#commandQueue.catch(() => undefined); }
+          finally { this.#waitingReaders--; }
+        }
+        await paceRoomVisit();
+      }
+      response = await this.#serve(request);
+    } catch (error) {
+      if (error instanceof SiblingBusyError) {
+        return new Response("Linked sheet temporarily unavailable", { status: 503, headers: { "Retry-After": "1" } });
+      }
+      if (error instanceof HydrateOvertakenError && !request.bodyUsed) return this.fetch(request);
+      if (!(error instanceof ReadAccessLostError)) throw error;
+      return plainResponse("Forbidden", 403);
+    }
+    await this.#queueing;
+    return response;
+  }
+
+  async #serve(request: Request): Promise<Response> {
+    const errand = errandOf(request);
+    if (errand === undefined) return this.#route(request);
+    const upgrade = request.headers.has("Upgrade");
+    try {
+      const response = await asErrand(errand, () => this.#route(request));
+      // Callers further in read a room refused on the client's share as a
+      // missing sheet or a denying parent, so the answer cannot be trusted.
+      // It is kept only where it cannot be taken back: a write that was
+      // stored, or a socket that was accepted.
+      const stands =
+        response.status < 400 &&
+        (upgrade || (request.method !== "GET" && request.method !== "DELETE"));
+      if (!errand.refused || stands) return response;
+      await response.body?.cancel();
+    } catch (error) {
+      if (!(error instanceof RoomBusyError)) throw error;
+    } finally {
+      if (upgrade) this.#noteSockets();
+    }
+    return shareRefusedResponse();
+  }
+
+  /** All current and legacy client connections, excluding auxiliary lines. */
+  #peers(): WebSocket[] {
+    // Existing untagged sockets predate PEER_TAG. Exclude auxiliary sockets only.
+    return this.#state.getWebSockets().filter(ws => {
+      try {
+        const tags = this.#state.getTags?.(ws) ?? [];
+        return tags.includes(PEER_TAG) || !tags.some(tag => tag.startsWith("lifeline:"));
+      } catch { return false; }
+    });
+  }
+
+  #noteSockets(closing?: WebSocket): void {
+    if (liveRoomLimit(this.#env) === null) return;
+    const open = this.#peers().filter((ws) => ws !== closing);
+    noteRoomClients(this.#state.id, open.map((ws) => readAttachment(ws)?.client));
+  }
+
+  async #route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    // The socket count the constructor took stays final across a ping, and
+    // only a ping; any other request may change what this room holds (see
+    // `lib/live-rooms.ts`).
+    if (path !== "/_do/ping" && path !== "/_do/housekeep") {
+      noteRoomAwake(this.#env, this.#state.id);
+    } else if (path === "/_do/ping") {
+      collectSockets(this.#env, Date.now() - LIVE_ROOM_MS);
+      this.#countSockets();
+    }
     // Every `doFetch` caller now threads the room name through as
     // `?name=…` so the DO can mirror to D1 without re-deriving it from
     // its opaque id. `/_do/ping` already used the same param.
@@ -452,8 +799,14 @@ export class RoomDO implements DurableObject {
     const uid = request.headers.get("X-EC-Uid");
     // Worker-internal capability and operator paths bypass the generic ACL
     // gate. None serve sheet content: access returns only a verdict, PITR is
-    // operator-authenticated, and fire-trigger is reached only by the Worker
-    // scheduler (the public compatibility route requires the operator token).
+    // operator-authenticated, fire-trigger is reached only by the Worker
+    // scheduler (the public compatibility route requires the operator token),
+    // and nothing but `lib/housekeeping.ts` sends the housekeeping paths.
+    if (path === '/_do/source' && request.method === 'GET' && request.headers.has('X-EC-Link-Check')) {
+      const source = url.searchParams.get('source');
+      const {access} = await this.#getAccessMeta();
+      return plainResponse('', access === 'private' && source && (await this.#state.storage.get<string[]>(LINKED_SOURCES))?.includes(source) ? 200 : 403);
+    }
     const isGateExemptPath =
       path === "/_do/access" ||
       path === "/_do/ping" ||
@@ -461,15 +814,34 @@ export class RoomDO implements DurableObject {
       path === "/_do/set-parent" ||
       path === "/_do/pitr-restore" ||
       path === "/_do/pitr-touch" ||
+      path === "/_do/housekeep" ||
+      path === "/_do/housekeeping-queue" ||
       path === "/_do/fire-trigger";
     const trustedParentRead = await this.#isTrustedParentRead(request, path);
     if (!isGateExemptPath && !trustedParentRead) {
-      const purpose = request.method === "GET" ? "read" : "write";
-      if (!(await this.#isAuthorized(request, purpose))) {
-        return plainResponse("Forbidden", 403);
+      const forWrite = request.method !== "GET";
+      const access = await this.#effectiveAccess(uid, forWrite);
+      if (!(forWrite ? access.canWrite : access.canRead)) {
+        return markUnavailable(plainResponse("Forbidden", 403), access);
       }
     }
 
+    if (path === '/_do/source') {
+      const source = url.searchParams.get('source');
+      if (!isValidRoomName(source) || source.length > 256) return plainResponse('Invalid source', 400);
+      const { access, acl } = await this.#getAccessMeta();
+      if (access !== 'private') return plainResponse('Private workbook required', 403);
+      if (request.method !== 'POST' && request.method !== 'DELETE') return notFound();
+      if (!uid || (acl as {owner:string}).owner !== uid) return plainResponse('Owner required', 403);
+      return this.#exclusive(async () => {
+        const links = new Set(await this.#state.storage.get<string[]>(LINKED_SOURCES));
+        if (request.method === 'POST') links.add(source);
+        else links.delete(source);
+        if (links.size > 32) return plainResponse('Too many linked sources', 409);
+        await this.#state.storage.put(LINKED_SOURCES, [...links]);
+        return plainResponse('OK');
+      });
+    }
     if (path === "/_do/access" && request.method === "GET") {
       return this.#getAccessVerdict(
         request,
@@ -490,7 +862,17 @@ export class RoomDO implements DurableObject {
     if (path === "/_do/pitr-touch" && request.method === "POST") {
       return this.#postPitrTouch(roomName);
     }
+    if (path === "/_do/housekeep" && request.method === "POST") {
+      return this.#postHousekeep();
+    }
+    if (path === "/_do/housekeeping-queue" && request.method === "POST") {
+      await this.#queue.add(await request.text());
+      return new Response(null, { status: 204 });
+    }
     if (path === "/_do/snapshot") {
+      const expected = request.headers.get('X-EC-Expected-Parent');
+      if (expected && encodeRoom(String((await this.#getAccessMeta()).parent)) !== expected) return notFound();
+      if (request.headers.has('X-EC-Require-Parent')) return plainResponse('Parent required', 403);
       if (request.method === "GET") return this.#getSnapshot(uid, trustedParentRead);
       if (request.method === "PUT") return this.#putSnapshot(request, roomName);
     }
@@ -503,11 +885,14 @@ export class RoomDO implements DurableObject {
       // above has already passed it as a write.
       if (
         request.headers.has(LEGACY_FRAME_HEADER) &&
-        this.#chargeRoomFrame(Date.now(), false)
+        chargeRoomFrame(this.#roomWindow(Date.now(), false))
       ) {
         return plainResponse("Room message rate exceeded", 429);
       }
       return this.#postCommands(request, roomName);
+    }
+    if (path === "/_do/append-rows" && request.method === "POST") {
+      return this.#postCommands(request, roomName, true);
     }
     if (path === "/_do/child-snapshot" && request.method === "POST") {
       return this.#postChildSnapshot(request, roomName);
@@ -530,45 +915,46 @@ export class RoomDO implements DurableObject {
     if (path === "/_do/workbook-kind" && request.method === "GET") {
       return this.#getWorkbookKind(uid);
     }
+    const hold = request.headers.get(EXPORT_HOLD_HEADER);
     if (path === "/_do/cells" && request.method === "GET") {
-      return this.#getCells(uid);
+      return this.#getCells(uid, hold);
     }
     const cellMatch = path.match(/^\/_do\/cells\/(.+)$/);
     if (cellMatch && request.method === "GET") {
       try {
-        return this.#getCell(decodeURIComponent(cellMatch[1]!), uid);
+        return this.#getCell(decodeURIComponent(cellMatch[1]!), uid, hold);
       } catch {
         return plainResponse("Bad Request", 400);
       }
     }
     // ─── Phase 8: export routes ────────────────────────────────────────
     if (path === "/_do/html" && request.method === "GET") {
-      return this.#getHtml(uid);
+      return this.#getHtml(uid, hold);
     }
     if (path === "/_do/csv" && request.method === "GET") {
-      return this.#getCsv(uid);
+      return this.#getCsv(uid, hold);
     }
     if (path === "/_do/csv.json" && request.method === "GET") {
-      return this.#getCsvJson(uid);
+      return this.#getCsvJson(uid, hold, url.searchParams.get("since"), url.searchParams.get("toc") === "1");
     }
     if (path === "/_do/md" && request.method === "GET") {
-      return this.#getMd(uid);
+      return this.#getMd(uid, hold);
     }
     if (path === "/_do/xlsx" && request.method === "GET") {
-      return this.#getBinary("xlsx", uid);
+      return this.#getBinary("xlsx", uid, hold);
     }
     if (path === "/_do/ods" && request.method === "GET") {
-      return this.#getBinary("ods", uid);
+      return this.#getBinary("ods", uid, hold);
     }
     if (path === "/_do/fods" && request.method === "GET") {
-      return this.#getBinary("fods", uid);
+      return this.#getBinary("fods", uid, hold);
     }
     // ─── Phase 8.1: sheet-data for multi-sheet export ────────────────
     // Returns the structural SheetData (cells + valueformats + cellformats
     // + attribs) as JSON, for the top-level `/_/=:room/*` route to walk
     // cross-DO and build a multi-sheet workbook with formula fidelity.
     if (path === "/_do/sheet-data" && request.method === "GET") {
-      return this.#getSheetData(uid);
+      return this.#getSheetData(uid, hold, request.headers.get("If-None-Match"));
     }
     // ─── Phase 6: cross-DO rename primitives ─────────────────────────
     // `set A\d+:B\d+ empty multi-cascade` in the HTTP command layer
@@ -620,6 +1006,9 @@ export class RoomDO implements DurableObject {
     if (path === "/_do/legacy-ws" && request.method === "GET") {
       return this.#acceptLegacyWebSocket(request);
     }
+    if (path === "/_do/ws-lifeline" && request.method === "GET") {
+      return this.#acceptLifeline(request);
+    }
     // ─── Phase 9: cron fire-trigger hook ───────────────────────────────
     // `POST /_do/fire-trigger?cell=<coord>` — called from the
     // `scheduled()` handler (and from the backwards-compat
@@ -629,18 +1018,12 @@ export class RoomDO implements DurableObject {
     // broadcasts the legacy `confirmemailsent` WS event to this
     // room's peers.
     if (path === "/_do/fire-trigger" && request.method === "POST") {
-      return this.#fireTrigger(url.searchParams.get("cell") ?? "");
+      return this.#fireTrigger(url.searchParams.get("cell") ?? "", url.searchParams.get("minute"));
     }
     return new Response("Not implemented", { status: 501 });
   }
 
   // ─── Handlers ──────────────────────────────────────────────────────────
-
-  async #isAuthorized(request: Request, purpose: "read" | "write"): Promise<boolean> {
-    const uid = request.headers.get("X-EC-Uid");
-    const access = await this.#effectiveAccess(uid, purpose === "write");
-    return purpose === "read" ? access.canRead : access.canWrite;
-  }
 
   async #getAccessVerdict(
     request: Request,
@@ -654,13 +1037,19 @@ export class RoomDO implements DurableObject {
     // does not exist yet (its dotted parent decides on writes).
     const access = await this.#effectiveAccess(uid, forWrite, Number(depth ?? 0));
     const meta = await this.#getAccessMeta();
-    return jsonResponse({
+    const response = jsonResponse({
       isPrivate: access.isPrivate,
       canRead: access.canRead,
       canWrite: access.canWrite,
       parented: access.parented,
       parent: meta.hasParent && typeof meta.parent === "string" ? meta.parent : null,
     });
+    return markUnavailable(response, access);
+  }
+
+  /** The client chose the room name, so the log gets it escaped. */
+  #loggedName(): string | null {
+    return this.#ownName === undefined ? null : logText(this.#ownName);
   }
 
   async #isTrustedParentRead(request: Request, path: string): Promise<boolean> {
@@ -671,11 +1060,8 @@ export class RoomDO implements DurableObject {
       meta.hasParent &&
       !meta.hasAccess &&
       !meta.hasAcl &&
-      // Stryker disable next-line ConditionalExpression : equality to the
-      // string-valued header below independently proves that the stored
-      // parent is a string; this guard exists only for type clarity.
-      typeof meta.parent === "string" &&
-      meta.parent === claimedParent
+      isValidRoomName(meta.parent) &&
+      encodeRoom(meta.parent) === claimedParent
     );
   }
 
@@ -687,6 +1073,8 @@ export class RoomDO implements DurableObject {
    * Parent verdicts are intentionally uncached so revocation is immediate.
    * `depth` counts the parent markers already followed to reach this room;
    * the chain stops, denied, at `MAX_PARENT_ACCESS_DEPTH`.
+   * When the parent cannot be asked the verdict denies too, but it carries
+   * `unavailable`: nobody refused the caller, who should try again.
    */
   /**
    * Security regression proof (see matching names in `test/room.node.test.ts`):
@@ -707,12 +1095,13 @@ export class RoomDO implements DurableObject {
     canRead: boolean;
     canWrite: boolean;
     parented: boolean;
+    unavailable?: boolean;
   }> {
     const meta = await this.#getAccessMeta();
     if (meta.hasParent) {
       if (meta.hasAccess || meta.hasAcl) {
         console.error("room-access-metadata-conflict", {
-          room: this.#ownName ?? null,
+          room: this.#loggedName(),
         });
         return {
           isPrivate: true,
@@ -730,7 +1119,7 @@ export class RoomDO implements DurableObject {
         meta.parent === this.#ownName
       ) {
         console.error("room-parent-metadata-invalid", {
-          room: this.#ownName ?? null,
+          room: this.#loggedName(),
         });
         return {
           isPrivate: true,
@@ -745,7 +1134,7 @@ export class RoomDO implements DurableObject {
       // Negated so that a malformed depth fails closed as well.
       if (!(depth >= 0 && depth < MAX_PARENT_ACCESS_DEPTH)) {
         console.error("room-parent-depth-exceeded", {
-          room: this.#ownName ?? null,
+          room: this.#loggedName(),
         });
         return {
           isPrivate: true,
@@ -778,7 +1167,8 @@ export class RoomDO implements DurableObject {
         // does not exist yet.
         const parentAccess = await this.#fetchParentAccess(parent, uid, true, depth);
         if (parentAccess.isPrivate || !parentAccess.canRead) {
-          return { isPrivate: true, canRead: false, canWrite: false, parented: true };
+          const { unavailable } = parentAccess;
+          return { isPrivate: true, canRead: false, canWrite: false, parented: true, unavailable };
         }
       }
     }
@@ -792,17 +1182,45 @@ export class RoomDO implements DurableObject {
     };
   }
 
-  async #fetchParentAccess(
+  // Never cache a verdict. Requests arriving during a lookup share the
+  // following lookup, which starts after the last member joined its batch.
+  readonly #parentRounds = new Map<string, ParentRound>();
+
+  #fetchParentAccess(parent: string, uid: string | null, forWrite: boolean, depth: number): Promise<ParentDecision> {
+    const errand = currentErrand();
+    const key = JSON.stringify([parent, uid, forWrite, depth, errand?.client, errand?.kind]);
+    const round = this.#parentRounds.get(key);
+    if (round?.pending) return round.pending;
+    const start = (): Promise<ParentDecision> => {
+      const running = this.#queryParentAccess(parent, uid, forWrite, depth);
+      const entry: ParentRound = { running };
+      this.#parentRounds.set(key, entry);
+      const clear = (): void => {
+        if (!entry.pending) this.#parentRounds.delete(key);
+      };
+      void running.then(clear, clear);
+      return running;
+    };
+    if (!round) {
+      // Distinct identities cannot share a verdict. Bound their combined
+      // outstanding parent calls; callers can retry on temporary refusal.
+      if (this.#parentRounds.size >= 32) return Promise.resolve({
+        isPrivate: true, canRead: false, canWrite: false, parented: true, unavailable: true,
+      });
+      return start();
+    }
+    // Keep the entry until the next query starts, including the microtask
+    // between settlement and dispatch.
+    round.pending = round.running.then(start, start);
+    return round.pending;
+  }
+
+  async #queryParentAccess(
     parent: string,
     uid: string | null,
     forWrite: boolean,
     depth: number,
-  ): Promise<{
-    isPrivate: boolean;
-    canRead: boolean;
-    canWrite: boolean;
-    parented: true;
-  }> {
+  ): Promise<ParentDecision> {
     const deadline = subrequestDeadline();
     try {
       const stub = roomStubForId(this.#env, this.#env.ROOM.idFromName(encodeRoom(parent)));
@@ -838,12 +1256,13 @@ export class RoomDO implements DurableObject {
         canRead: verdict.canRead,
         canWrite: verdict.canWrite,
         parented: true,
+        unavailable: response.headers.has(ACCESS_UNAVAILABLE_HEADER),
       };
     } catch (error) {
       console.error("room-parent-access-failed", {
-        room: this.#ownName ?? null,
-        parent,
-        reason: error instanceof Error ? error.message : "unknown",
+        room: this.#loggedName(),
+        parent: logText(parent),
+        reason: error instanceof Error ? logText(error.message) : "unknown",
       });
       return {
         isPrivate: true,
@@ -853,6 +1272,7 @@ export class RoomDO implements DurableObject {
         // read and write, so the rename gate rejects independently of this
         // redundant classification flag.
         parented: true,
+        unavailable: true,
       };
     } finally {
       deadline.cancel();
@@ -890,6 +1310,7 @@ export class RoomDO implements DurableObject {
 
   async #readAccessEntries(): Promise<Record<string, unknown>> {
     const keys = [
+      LINKED_SOURCES,
       STORAGE_KEYS.metaAccess,
       STORAGE_KEYS.metaAcl,
       STORAGE_KEYS.metaParent,
@@ -905,12 +1326,22 @@ export class RoomDO implements DurableObject {
   }
   async #postChildSnapshot(request: Request, roomName: string | null): Promise<Response> {
     if (!roomName) return plainResponse("room name required", 400);
+    if (request.headers.get('Content-Type') === 'application/x-ethercalc-sheet') {
+      const parent = decodeRoom(request.headers.get('X-EC-Child-Parent') ?? '');
+      const mode = request.headers.get('X-EC-Child-Mode');
+      return withSnapshotBody(request, snapshot =>
+        this.#applyChildSnapshot(request, roomName, {parent, mode, snapshot}));
+    }
     let raw: unknown;
     try {
       raw = await request.json();
     } catch {
       return plainResponse("child-snapshot body must be valid JSON", 400);
     }
+    return this.#applyChildSnapshot(request, roomName, raw);
+  }
+
+  async #applyChildSnapshot(request: Request, roomName: string, raw: unknown): Promise<Response> {
     if (raw === null || typeof raw !== "object") {
       return plainResponse("child-snapshot body must be an object", 400);
     }
@@ -927,15 +1358,25 @@ export class RoomDO implements DurableObject {
     if (!this.#isManagedChildName(parent, roomName)) {
       return plainResponse("child room is outside parent namespace", 400);
     }
-    if (!isSnapshotWithinSheetLimits(snapshot)) {
+    if (
+      !isSnapshotWithinSizeLimit(snapshot, null) ||
+      !isSnapshotWithinSheetLimits(snapshot) ||
+      !isSnapshotWithinFormulaLimit(snapshot)
+    ) {
       return plainResponse("child snapshot exceeds sheet limits", 413);
     }
     const uid = request.headers.get("X-EC-Uid");
     // The marker this request would write is itself one step of the chain.
-    if (!(await this.#fetchParentAccess(parent, uid, true, 1)).canWrite) {
-      return plainResponse("Forbidden", 403);
+    const access = await this.#fetchParentAccess(parent, uid, true, 1);
+    if (!access.canWrite) {
+      return markUnavailable(plainResponse("Forbidden", 403), access);
     }
 
+    // The immutable child parent is not an allocation identity: a child
+    // left behind by a prior workbook can have exactly the same parent.
+    const allocation = request.headers.get("X-EC-Allocation");
+    const owner = JSON.stringify([uid, allocation]);
+    const allocationKey = 'meta:child-allocation';
     type ChildSnapshotOutcome =
       | "created"
       | "idempotent"
@@ -945,11 +1386,12 @@ export class RoomDO implements DurableObject {
       | "unparented"
       | "local-access"
       | "different-parent";
-    const outcome = await this.#state.blockConcurrencyWhile(
+    const outcome = await this.#withSheetLock(
       async (): Promise<ChildSnapshotOutcome> => {
         const stored = await this.#state.storage.get<unknown>([
           STORAGE_KEYS.metaAccess,
           STORAGE_KEYS.metaAcl,
+          allocationKey,
           STORAGE_KEYS.metaParent,
         ]);
         if (stored.has(STORAGE_KEYS.metaAccess) || stored.has(STORAGE_KEYS.metaAcl)) {
@@ -959,20 +1401,24 @@ export class RoomDO implements DurableObject {
           if (stored.get(STORAGE_KEYS.metaParent) !== parent) {
             return "different-parent";
           }
+          if (allocation && stored.get(allocationKey) !== owner) return "occupied";
           if (mode === "probe") return "available";
           return mode === "replace" ? "replace" : "idempotent";
         }
         if (mode === "verify") return "unparented";
-        // Stryker disable next-line ObjectLiteral : removing `limit: 1` reads
+        // The child counter can outlive a wipe of this room; alone it is not
+        // content, but any key listed beside it is.
+        // Stryker disable next-line ObjectLiteral : removing `limit: 2` reads
         // more keys but cannot change the only observed predicate, `size > 0`.
-        if ((await this.#state.storage.list({ limit: 1 })).size > 0) {
-          return "occupied";
-        }
+        const present = await this.#state.storage.list({ limit: 2 });
+        present.delete(STORAGE_KEYS.metaNextChildIndex);
+        if (present.size > 0) return "occupied";
         if (mode === "probe") return "available";
         await this.#state.storage.transaction(async (txn) => {
           await putStorageEntriesBatched(txn, {
             ...snapshotEntries(snapshot),
             [STORAGE_KEYS.metaParent]: parent,
+            ...(allocation ? { [allocationKey]: owner } : {}),
             [STORAGE_KEYS.metaUpdatedAt]: Date.now(),
           });
         });
@@ -981,6 +1427,9 @@ export class RoomDO implements DurableObject {
         // `#getSpreadsheet` rehydrates from the save stored above instead of
         // `#appendCommand` folding the first edit onto the empty one.
         this.#ss = null;
+        // While the id was still public anyone could connect as a viewer and
+        // run that window down; the sheet's own viewers get a fresh one.
+        this.#viewOnlyRoomRate = { startedAt: Date.now(), count: 0 };
         return "created";
       },
     );
@@ -1085,7 +1534,7 @@ export class RoomDO implements DurableObject {
       deadline.cancel();
     }
 
-    const outcome = await this.#state.blockConcurrencyWhile(async () => {
+    const outcome = await this.#exclusive(async () => {
       return this.#state.storage.transaction(async (txn) => {
         const stored = await txn.get<unknown>([
           STORAGE_KEYS.metaAccess,
@@ -1113,6 +1562,9 @@ export class RoomDO implements DurableObject {
     }
     if (outcome === "set") {
       this.#resetVolatile();
+      // Same as for a newly added child: frames sent while the room was
+      // public do not count against the parent's viewers.
+      this.#viewOnlyRoomRate = { startedAt: Date.now(), count: 0 };
       await this.#deleteIndex(roomName);
     }
     return jsonResponse({
@@ -1166,8 +1618,10 @@ export class RoomDO implements DurableObject {
     }
 
     const ss = await this.#getSpreadsheet(uid);
+    const toc = withinExportLimits(() => ss.exportGrid());
+    if (toc === null) return plainResponse("workbook TOC exceeds resource limits", 413);
     const tocLinks = new Set(
-      parseCSV(ss.exportCSV())
+      tocGrid(ss, true, toc)
         .slice(1)
         .map((row) => row[0])
         .filter((link): link is string => typeof link === "string"),
@@ -1351,16 +1805,32 @@ export class RoomDO implements DurableObject {
   }
 
   async #putSnapshot(request: Request, roomName: string | null): Promise<Response> {
-    return withSnapshotBody(request, (body) => this.#storeSnapshot(body, roomName));
+    const nextChild = Number(request.headers.get("X-EC-Next-Child"));
+    const first = request.headers.get('X-EC-First-Child') === '1';
+    return withSnapshotBody(request, (body) => this.#storeSnapshot(body, roomName, nextChild, first));
   }
 
-  async #storeSnapshot(body: string, roomName: string | null): Promise<Response> {
+  async #storeSnapshot(body: string, roomName: string | null, nextChild = 0, first = false): Promise<Response> {
     let updatedAt = 0;
-    if (!isSnapshotWithinSheetLimits(body)) {
+    if (
+      !isSnapshotWithinSizeLimit(body, null) ||
+      !isSnapshotWithinSheetLimits(body) ||
+      !isSnapshotWithinFormulaLimit(body)
+    ) {
       return plainResponse("snapshot exceeds sheet limits", 413);
     }
-    await this.#state.blockConcurrencyWhile(async () => {
+    await this.#withSheetLock(async () => {
       const accessEntries = await this.#readAccessEntries();
+      // Commit the replacement TOC and its allocation watermark together.
+      // A shorter replacement must not recycle a still-live child name.
+      if (Number.isSafeInteger(nextChild) && nextChild > 1) {
+        if (first) accessEntries[FIRST_CHILD] = true;
+        const key = STORAGE_KEYS.metaNextChildIndex;
+        const prior = accessEntries[key];
+        if (typeof prior !== "number" || !Number.isSafeInteger(prior) || prior < nextChild) {
+          accessEntries[key] = nextChild;
+        }
+      }
       updatedAt = Date.now();
       await replaceStorageEntriesBatched(this.#state.storage, {
         ...accessEntries,
@@ -1373,10 +1843,11 @@ export class RoomDO implements DurableObject {
       this.#nextChatSeq = 0;
       this.#resetVolatile();
     });
-    await this.#mirrorIndex(roomName, updatedAt);
     // Keep housekeeping active so a room created/replaced via PUT and never
-    // subsequently edited still gets TTL expiry.
+    // subsequently edited still gets TTL expiry. Armed ahead of the index
+    // mirror, so that a D1 error thrown there cannot skip it.
     await this.#armAlarm();
+    await this.#tryMirrorIndex(roomName, updatedAt);
     return plainResponse("OK", 201);
   }
 
@@ -1388,13 +1859,44 @@ export class RoomDO implements DurableObject {
     return jsonResponse({ log, chat });
   }
 
-  async #postCommands(request: Request, roomName: string | null): Promise<Response> {
+  /**
+   * `append` is set for `POST /_do/append-rows`: the body is then a bare
+   * `loadclipboard` that goes below the sheet's last row, and the reply
+   * carries the `paste` line that was run. That row is only chosen once the
+   * command lock is held, from the very save the batch then replaces; a row
+   * chosen sooner lets two appends land on top of each other.
+   */
+  async #postCommands(
+    request: Request,
+    roomName: string | null,
+    append = false,
+  ): Promise<Response> {
     const body = await request.text();
     if (!body) return plainResponse("", 202);
+    const uid = request.headers.get("X-EC-Uid");
+    return (
+      this.#postedCommands.admit(body.length, () => this.#runPostedCommands(roomName, body, uid, append, request.headers.get("X-EC-Schedule") === "operator")) ??
+      plainResponse("Too many pending commands", 429)
+    );
+  }
+
+  async #runPostedCommands(
+    roomName: string | null,
+    body: string,
+    uid: string | null,
+    append: boolean,
+    operator: boolean,
+  ): Promise<Response> {
+    let batch = [body];
+    const pasteBelowLastRow = (snapshot: string): string => {
+      batch = enrichLoadClipboard(body, { rowQueryParam: null, snapshot });
+      return batch.join("\n");
+    };
     const applied = await this.#applyCommandAndMirror(
       roomName,
-      body,
-      request.headers.get("X-EC-Uid"),
+      append ? pasteBelowLastRow : body,
+      uid,
+      operator,
     );
     if (!applied) return plainResponse("command exceeds sheet limits", 413);
     // HTTP commands have no originating socket to exclude. Fan out only
@@ -1404,12 +1906,15 @@ export class RoomDO implements DurableObject {
     if (broadcastRoom) {
       await this.#broadcastAll({
         type: "execute",
-        room: broadcastRoom,
+        // Sockets know the room by its encoded label (see `routes/ws.ts`).
+        // Plain `encodeURI` rather than `encodeRoom`, whose length check a
+        // `_formdata` sibling name can fail.
+        room: encodeURI(broadcastRoom),
         user: "",
-        cmdstr: body,
+        cmdstr: batch.join("\n"),
       });
     }
-    return plainResponse("", 202);
+    return plainResponse(batch[1] ?? "", 202);
   }
 
   /**
@@ -1445,12 +1950,14 @@ export class RoomDO implements DurableObject {
       uid: string | null;
       createdAt: number;
       firstIndex: number;
+      recover?: boolean;
       requestedTitles: string[];
       tocStartRow?: number;
       committedAt?: number;
       sheets: ReservedSheet[];
     };
 
+    const expired = (item: Reservation) => item.committedAt === undefined && Date.now() - item.createdAt >= 600_000;
     if (phase === "reserve") {
       const requested = "sheets" in raw && Array.isArray(raw.sheets) ? raw.sheets : null;
       if (requested === null || requested.length === 0) {
@@ -1471,13 +1978,15 @@ export class RoomDO implements DurableObject {
       if (titles.length > MAX_MULTI_SHEETS) {
         return plainResponse(`workbook exceeds ${MAX_MULTI_SHEETS} sheets (${titles.length})`, 413);
       }
-      const reserved = await this.#state.blockConcurrencyWhile(
+      const { isPrivate } = await this.#effectiveAccess(uid);
+      const reserved = await this.#withSheetLock(
         async (): Promise<
           { ok: true; reservation: Reservation } | { ok: false; status: number; message: string }
         > => {
           const existing = await this.#state.storage.get<Reservation>(reservationKey);
-          if (existing) {
+          if (existing && !expired(existing)) {
             if (
+              (existing.recover && !('seed' in raw && raw.seed === true)) ||
               existing.uid !== uid ||
               existing.requestedTitles.length !== titles.length ||
               existing.requestedTitles.some((title, index) => title !== titles[index])
@@ -1513,14 +2022,19 @@ export class RoomDO implements DurableObject {
           }
 
           const ss = await this.#getSpreadsheet(uid, true);
-          const grid = parseCSV(ss.exportCSV());
+          const grid = withinExportLimits(() => tocGrid(ss, isPrivate));
+          if (grid === null) {
+            return { ok: false, status: 413, message: "workbook TOC exceeds resource limits" };
+          }
           const existingLinks: string[] = [];
           const currentTitles: string[] = [];
           for (const row of grid.slice(1)) {
             const link = row[0];
             if (!link) continue;
             existingLinks.push(link);
-            currentTitles.push(row[1] ?? "");
+            // A TOC cell can hold text of any length, so only the part within
+            // the shared title limit is compared, just as the client's tabs show it.
+            currentTitles.push((row[1] ?? "").slice(0, MAX_MULTI_SHEET_TITLE_LENGTH));
           }
           const pendingCount = live.reduce(
             (sum, reservation) => sum + reservation.sheets.length,
@@ -1539,10 +2053,16 @@ export class RoomDO implements DurableObject {
           const inferredNext =
             getMaxSubsheetIndex([...existingLinks, ...pendingLinks], roomName) + 1;
           const storedNext = await this.#state.storage.get<number>(STORAGE_KEYS.metaNextChildIndex);
-          const firstIndex =
+          // Only the empty-sheet bootstrap can recover a previously listed
+          // first child. Imports always allocate new names above the watermark.
+          const recover = 'seed' in raw && raw.seed === true && titles.length === 1 &&
+            titles[0] === 'Sheet1' && !live.length && !(await hasSnapshot(this.#state.storage)) &&
+            await this.#state.storage.get(FIRST_CHILD) === true;
+          const nextIndex =
             typeof storedNext === "number" && Number.isSafeInteger(storedNext) && storedNext > 0
               ? Math.max(storedNext, inferredNext)
               : inferredNext;
+          const firstIndex = recover ? 1 : nextIndex;
           const lastIndex = firstIndex + titles.length - 1;
           if (!Number.isSafeInteger(lastIndex) || !isValidRoomName(`${roomName}.${lastIndex}`)) {
             return {
@@ -1554,19 +2074,16 @@ export class RoomDO implements DurableObject {
           for (const reservation of live) {
             currentTitles.push(...reservation.sheets.map((sheet) => sheet.title));
           }
+          const taken = new Set(currentTitles.map((candidate) => candidate.toLowerCase()));
           const sheets: ReservedSheet[] = [];
           for (let index = 0; index < titles.length; index++) {
             const childIndex = firstIndex + index;
             const preferred = titles[index]!.trim() || `Sheet${childIndex}`;
             let title = preferred;
-            if (
-              currentTitles
-                .map((candidate) => candidate.toLowerCase())
-                .includes(title.toLowerCase())
-            ) {
+            if (taken.has(title.toLowerCase())) {
               title = `${title}_${childIndex}`;
             }
-            currentTitles.push(title);
+            taken.add(title.toLowerCase());
             const subroom = `${roomName}.${childIndex}`;
             sheets.push({ subroom, link: `/${subroom}`, title });
           }
@@ -1574,13 +2091,16 @@ export class RoomDO implements DurableObject {
             uid,
             createdAt: now,
             firstIndex,
+            ...(recover ? { recover } : {}),
             requestedTitles: titles,
             sheets,
           };
           await this.#state.storage.put({
             [reservationKey]: reservation,
-            [STORAGE_KEYS.metaNextChildIndex]: firstIndex + titles.length,
+            [STORAGE_KEYS.metaNextChildIndex]: Math.max(nextIndex, firstIndex + titles.length),
           });
+          // No commit is guaranteed to follow, so this write has to arm the TTL.
+          await this.#armAlarm();
           return { ok: true, reservation };
         },
       );
@@ -1591,6 +2111,7 @@ export class RoomDO implements DurableObject {
         {
           requestId,
           firstIndex: reserved.reservation.firstIndex,
+          recover: reserved.reservation.recover,
           sheets: reserved.reservation.sheets,
         },
         201,
@@ -1599,12 +2120,14 @@ export class RoomDO implements DurableObject {
 
     if (phase !== "commit") return plainResponse("invalid phase", 400);
     const reserved = await this.#state.storage.get<Reservation>(reservationKey);
-    if (!reserved) return plainResponse("reservation not found", 409);
+    if (!reserved || expired(reserved)) return plainResponse("reservation not found", 409);
     if (reserved.uid !== uid) return plainResponse("Forbidden", 403);
 
     const verifyHeaders = new Headers({ "Content-Type": "application/json" });
+    if (!reserved.recover) verifyHeaders.set("X-EC-Allocation", requestId);
     if (uid !== null) verifyHeaders.set("X-EC-Uid", uid);
     for (const sheet of reserved.sheets) {
+      await paceRoomVisit();
       const child = roomStubForId(this.#env, this.#env.ROOM.idFromName(encodeRoom(sheet.subroom)));
       let verified: Response;
       const deadline = subrequestDeadline();
@@ -1642,14 +2165,16 @@ export class RoomDO implements DurableObject {
 
     const committed = await this.#withSiblingSaves(uid, async (siblings, mayDefer) => {
       const reservation = await this.#state.storage.get<Reservation>(reservationKey);
-      if (!reservation) return { kind: "missing" } as const;
+      if (!reservation || expired(reservation) || reservation.firstIndex !== reserved.firstIndex || reservation.createdAt !== reserved.createdAt) return { kind: "missing" } as const;
       if (reservation.uid !== uid) return { kind: "forbidden" } as const;
       if (reservation.committedAt !== undefined) {
         return { kind: "already", reservation } as const;
       }
       const ss = await this.#getSpreadsheet(uid, true);
-      const grid = parseCSV(ss.exportCSV());
-      const hasTocContent = grid.some((row) => row.some((cell) => cell !== ""));
+      const grid = withinExportLimits(() => ss.exportGrid());
+      if (grid === null) return { kind: "too-large" } as const;
+      // Stored cells, not the grid: a formula or a value shown as blank still occupies the sheet.
+      const hasTocContent = Object.values(ss.exportCells()).some((cell) => !holdsLiteral(cell, ""));
       const tocStartRow = hasTocContent ? grid.length + 1 : 2;
       // Links and titles are pasted as text cells. A CSV reader would type
       // them, and a title that starts with `=` would become a formula.
@@ -1657,8 +2182,9 @@ export class RoomDO implements DurableObject {
       if (!hasTocContent) tocRows.unshift(["#url", "#title"]);
       const loadcmd = textRowsToLoadClipboardCommand(tocRows);
       if (!loadcmd) return { kind: "too-large" } as const;
-      const commandText = `${loadcmd}\npaste A${hasTocContent ? grid.length + 1 : 1} all`;
+      const commandText = `${loadcmd}\npaste A${hasTocContent ? tocStartRow : 1} all`;
       const applied = await this.#appendCommand(commandText, uid, siblings, mayDefer, {
+        ...(reservation.firstIndex === 1 ? { [FIRST_CHILD]: true } : {}),
         [reservationKey]: {
           ...reservation,
           committedAt: Date.now(),
@@ -1677,7 +2203,7 @@ export class RoomDO implements DurableObject {
       return plainResponse("command exceeds sheet limits", 413);
     }
     if (committed.kind === "applied") {
-      await this.#mirrorIndex(roomName, committed.applied.ts);
+      await this.#tryMirrorIndex(roomName, committed.applied.ts);
       await this.#mirrorAudit(roomName, [
         {
           seq: committed.applied.auditSeq,
@@ -1724,14 +2250,15 @@ export class RoomDO implements DurableObject {
    */
   async #applyCommandAndMirror(
     roomName: string | null,
-    cmdstr: string,
+    cmdstr: string | ((snapshot: string) => string),
     uid: string | null,
+    operator = false,
   ): Promise<boolean> {
     const applied = await this.#withSiblingSaves(uid, (siblings, mayDefer) =>
-      this.#appendCommand(cmdstr, uid, siblings, mayDefer),
+      this.#appendCommand(cmdstr, uid, siblings, mayDefer, undefined, operator),
     );
     if (applied === null) return false;
-    await this.#mirrorIndex(roomName, applied.ts);
+    await this.#tryMirrorIndex(roomName, applied.ts);
     // Offload the audit entry to D1 (the durable record) so the alarm's DO
     // audit-trim doesn't lose it. Best-effort, outside the lock.
     await this.#mirrorAudit(roomName, [
@@ -1741,15 +2268,15 @@ export class RoomDO implements DurableObject {
         body: applied.auditBody,
       },
     ]);
-    if (applied.auditSeq >= AUDIT_HISTORY_KEEP) {
-      await this.#state.storage.delete(auditKey(applied.auditSeq - AUDIT_HISTORY_KEEP));
-    }
     return true;
   }
 
   async #deleteAll(roomName: string | null, uid: string | null): Promise<Response> {
-    await this.#deleteAllAndUnindex(roomName);
+    const unindexed = await this.#deleteAllAndUnindex(roomName);
     await this.#deleteFormdataSibling(roomName, uid);
+    // The cleanup is complete and deleting again does no harm, so fail the
+    // request and let the caller retry until the index row is gone.
+    if (!unindexed) throw new Error("room deleted, rooms index not updated");
     return plainResponse("OK", 201);
   }
 
@@ -1762,17 +2289,22 @@ export class RoomDO implements DurableObject {
    *
    * The local private ACL or immutable parent marker is retained as a
    * permanent tombstone so neither a protected room nor a child can be
-   * re-created as public. The two explicit deletes then cascade to the
-   * formdata sibling; TTL expiry (`alarm()`) must not, because the sibling
-   * is a room with its own activity timestamp and its own expiry alarm.
+   * re-created as public. A public room that has no snapshot keeps its
+   * child counter and nothing else: no append to it ever committed, yet
+   * the children those appends created still carry their parent marker,
+   * so a later append must not be allocated the same names again.
+   * The two explicit deletes then cascade to the formdata sibling; TTL
+   * expiry (`alarm()`) must not, because the sibling is a room with its own
+   * activity timestamp and its own expiry alarm.
    */
-  async #wipeStorage(): Promise<void> {
-    await this.#state.blockConcurrencyWhile(async () => {
+  async #wipeStorage(expiry = false): Promise<void> {
+    await this.#exclusive(async () => {
       try {
         const stored = await this.#state.storage.get<unknown>([
           STORAGE_KEYS.metaAccess,
           STORAGE_KEYS.metaAcl,
           STORAGE_KEYS.metaParent,
+          STORAGE_KEYS.metaNextChildIndex,
         ]);
         const wipeMode = sheetCore.roomWipeMode(
           classifyAccessKind(stored.get(STORAGE_KEYS.metaAccess)),
@@ -1780,7 +2312,12 @@ export class RoomDO implements DurableObject {
           stored.has(STORAGE_KEYS.metaParent),
         );
         if (wipeMode === 0) {
-          await this.#state.storage.deleteAll();
+          if (stored.has(STORAGE_KEYS.metaNextChildIndex)) {
+            // Keep the allocation watermark in place throughout expiry.
+            await deleteStorageKeysMatching(this.#state.storage, (key) => key !== STORAGE_KEYS.metaNextChildIndex && (!expiry || key !== FIRST_CHILD));
+          } else {
+            await this.#state.storage.deleteAll();
+          }
         } else {
           // Never call `deleteAll()` on a protected room: standalone workerd
           // unlinks `<id>.sqlite` synchronously before a follow-up `put()`
@@ -1799,6 +2336,7 @@ export class RoomDO implements DurableObject {
             STORAGE_KEYS.metaNextChildIndex,
             STORAGE_KEYS.metaGroup,
           ]);
+          if (expiry) protectedTombstoneKeys.add(FIRST_CHILD);
           const shouldDelete = (key: string) =>
             sheetCore.wipeDeletesKey(wipeMode, classifyWipeKey(key, protectedTombstoneKeys));
           await deleteStorageKeysMatching(
@@ -1824,13 +2362,22 @@ export class RoomDO implements DurableObject {
     });
   }
 
-  async #deleteAllAndUnindex(roomName: string | null): Promise<void> {
-    await this.#wipeStorage();
+  /** Return false if the room was wiped but D1 could not drop its index row. */
+  async #deleteAllAndUnindex(roomName: string | null, expiry = false): Promise<boolean> {
+    await this.#wipeStorage(expiry);
     // Protected tombstones are permanent: reclaiming a private parent's ACL
     // would declassify every surviving child, and reclaiming a child's parent
     // marker would make a surviving TOC reopen it as standalone public.
-    await this.#deleteIndex(roomName);
+    //
+    // The wipe above is already committed. A D1 error here is only recorded,
+    // so the purge below, the formdata cascade and the `stopHuddle` broadcast
+    // still happen.
+    const unindexed = await this.#deleteIndex(roomName).then(
+      () => true,
+      () => false,
+    );
     await this.#deleteAuditChatFromD1(roomName);
+    return unindexed;
   }
 
   /**
@@ -1885,17 +2432,25 @@ export class RoomDO implements DurableObject {
     return jsonResponse({ kind: isMulti ? "multi" : "single" });
   }
 
-  async #getCells(uid: string | null): Promise<Response> {
+  /** Live cell objects as JSON; 413 once it outgrows what the stored save accounts for. */
+  async #cellsJsonResponse(hold: string | null, body: unknown): Promise<Response> {
+    const meta = await readSnapshotMeta(this.#state.storage);
+    const json = cellsJson(body, cellsJsonLimit((meta?.chunks ?? 1) * SNAPSHOT_CHUNK_BYTES));
+    if (json === null) return plainResponse("cells export exceeds resource limits", 413);
+    return exportResponse(hold, json, APP_JSON);
+  }
+
+  async #getCells(uid: string | null, hold: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
     // Legacy (src/sc.ls:361): `JSON.stringify(window.ss.sheet.cells)`.
     // Unwrapped — not `{cells: ...}`. External clients parse the map
     // directly as `response.A1.datavalue`, etc.
-    return cellsJsonResponse(ss.exportCells());
+    return this.#cellsJsonResponse(hold, ss.exportCells());
   }
 
-  async #getCell(coord: string, uid: string | null): Promise<Response> {
+  async #getCell(coord: string, uid: string | null, hold: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
-    return cellsJsonResponse(ss.exportCell(coord));
+    return this.#cellsJsonResponse(hold, ss.exportCell(coord));
   }
 
   // ─── Export handlers (Phase 8) ────────────────────────────────────────
@@ -1904,7 +2459,7 @@ export class RoomDO implements DurableObject {
   // caching beyond what the SocialCalc instance itself does. That keeps
   // each GET deterministic after any mutation (POST /_do/commands).
 
-  async #getHtml(uid: string | null): Promise<Response> {
+  async #getHtml(uid: string | null, hold: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
     // Ceiling on one HTML export, in characters of markup. SocialCalc stores a
     // style string once but writes it into every exported cell, blank ones
@@ -1912,35 +2467,81 @@ export class RoomDO implements DurableObject {
     // and a few kilobytes of save could exhaust the isolate's heap. A blank cell
     // costs about 150 characters; a full `MAX_SHEET_CELLS` sheet may use twice
     // that before the export is refused with 413.
-    const maxHtmlExportChars = 64 * 1024 * 1024;
     try {
-      const html = ss.createSheetHTML(maxHtmlExportChars, createCellHtmlConfine());
-      return textResponse(html, TEXT_HTML);
+      // The render's own count is in UTF-16 units, each worth one to three
+      // bytes, so it can only cut short what was never going to fit. The real
+      // size is that of the encoded document, and those very bytes are the
+      // body: sent as a string, an unpaired surrogate would go out as invalid
+      // UTF-8 and triple once the route decodes it.
+      const html = new TextEncoder().encode(ss.createSheetHTML(MAX_HTML_EXPORT_BYTES, createCellHtmlConfine()));
+      if (html.byteLength > MAX_HTML_EXPORT_BYTES) throw new HtmlSizeError();
+      return exportResponse(hold, html, TEXT_HTML);
     } catch (error) {
       if (!(error instanceof HtmlSizeError)) throw error;
-      return plainResponse("html export exceeds resource limits", 413);
+      const refusal = plainResponse("html export exceeds resource limits", 413);
+      refusal.headers.set("X-EC-HTML-Limit", "1");
+      return refusal;
     }
   }
 
-  async #getCsv(uid: string | null): Promise<Response> {
+  async #getCsv(uid: string | null, hold: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
     // The `.csv` download is opened in desktop spreadsheet apps, so defang
     // formula/DDE injection (`=`, `+`, `-`, `@`) before emitting. csv.json
     // stays faithful — it's consumed as JSON, not evaluated as a formula.
-    return textResponse(neutralizeCSVDocument(ss.exportCSV()), TEXT_CSV);
+    return this.#chunks(hold, withinExportLimits(() => encodeSafeCSV(ss.exportGrid())), "csv", TEXT_CSV);
   }
 
-  async #getCsvJson(uid: string | null): Promise<Response> {
+  /**
+   * Polling clients send back, as `since`, the version that tagged the last
+   * answer they read (an empty string the first time). As long as that save
+   * is still the current one the sheet is neither loaded nor rendered, so an
+   * idle workbook tab cannot make the room redo an export, whatever its cells
+   * cost to render. The version is taken before exporting: a save arriving
+   * while the export runs then shows up as a mismatch on the next poll.
+   */
+  async #getCsvJson(uid: string | null, hold: string | null, since: string | null, toc: boolean): Promise<Response> {
+    const savedAt =
+      since === null
+        ? undefined
+        : await this.#state.storage.get<number>(STORAGE_KEYS.metaUpdatedAt);
+    // A stamp is not unique yet: a second save in this millisecond reuses it.
+    const version = savedAt === Date.now() ? undefined : savedAt;
+    if (version !== undefined && String(version) === since) {
+      return new Response(null, { status: 204 });
+    }
     const ss = await this.#getSpreadsheet(uid);
-    return jsonResponse(parseCSV(ss.exportCSV()));
+    const restricted = toc && (await this.#effectiveAccess(uid)).isPrivate;
+    const res = this.#chunks(hold, withinExportLimits(() => encodeGridJSON(tocGrid(ss, restricted))), "csv.json", APP_JSON);
+    if (res.ok && version !== undefined) res.headers.set("ETag", `W/"${version}"`);
+    return res;
   }
 
-  async #getMd(uid: string | null): Promise<Response> {
+  #chunks(hold: string | null, chunks: Uint8Array[] | null, format: string, contentType: string): Response {
+    if (chunks === null) return plainResponse(`${format} export exceeds resource limits`, 413);
+    if (!chargeExport(hold, chunks.reduce((n, part) => n + part.length, 0))) return exportBusyResponse();
+    // The byte stream becomes the owner of a chunk and drops it once it is read.
+    const stream = new ReadableStream({
+      type: "bytes",
+      pull(controller) {
+        const chunk = chunks.shift();
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    return new Response(stream, { headers: { "Content-Type": contentType } });
+  }
+
+  async #getMd(uid: string | null, hold: string | null): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
-    return textResponse(csvToMarkdown(ss.exportCSV()), TEXT_MARKDOWN);
+    return this.#chunks(hold, withinExportLimits(() => renderMarkdownTable(ss.exportGrid())), "md", TEXT_MARKDOWN);
   }
 
-  async #getBinary(format: BinaryFormat, uid: string | null): Promise<Response> {
+  async #getBinary(
+    format: BinaryFormat,
+    uid: string | null,
+    hold: string | null,
+  ): Promise<Response> {
     const ss = await this.#getSpreadsheet(uid);
     // Walk the raw SocialCalc sheet rather than going through CSV — that
     // preserves formulas, number formats, merges, and comments. See
@@ -1957,12 +2558,24 @@ export class RoomDO implements DurableObject {
       }
       throw err;
     }
-    return binaryResponse(bytes, BINARY_CONTENT_TYPES[format]);
+    return exportResponse(hold, bytes, BINARY_CONTENT_TYPES[format]);
   }
 
-  async #getSheetData(uid: string | null): Promise<Response> {
+  async #getSheetData(uid: string | null, hold: string | null, knownEtag: string | null): Promise<Response> {
+    // `meta:updated_at` is written with every save, so it names the answer:
+    // an export still holding the one for this stamp may keep it, and the
+    // sheet need not be loaded a second time. Read before the load, so that
+    // an edit landing meanwhile can never pass old content off under a new stamp.
+    const version = await this.#state.storage.get<number>(STORAGE_KEYS.metaUpdatedAt);
+    const etag = `"${version}"`;
+    if (version !== undefined && version !== Date.now() && etag === knownEtag) return new Response(null, { status: 304 });
+    const loadMsBefore = this.#loadMs;
     const ss = await this.#getSpreadsheet(uid);
-    return cellsJsonResponse(ss.exportSheetData());
+    const response = await this.#cellsJsonResponse(hold, ss.exportSheetData());
+    response.headers.set(LOAD_MS_HEADER, String(this.#loadMs - loadMsBefore));
+    // A room without a stamp gets no ETag, so its absence is never confirmed.
+    if (response.ok && version !== undefined && version !== Date.now()) response.headers.set("ETag", etag);
+    return response;
   }
 
   // ─── Rename primitives (Phase 6) ─────────────────────────────────────
@@ -2034,9 +2647,10 @@ export class RoomDO implements DurableObject {
     // stopgap as rename: refuse outright.
     const access = await this.#effectiveAccess(request.headers.get("X-EC-Uid"));
     if (access.isPrivate || !access.canRead || !access.canWrite) {
-      return new Response("Private room clone is not supported", {
-        status: 409,
-      });
+      return markUnavailable(
+        new Response("Private room clone is not supported", { status: 409 }),
+        access,
+      );
     }
     // Streamed, not collected: the target holds the save and bounds what is
     // held across the isolate; a copy kept here as well would escape that.
@@ -2097,7 +2711,7 @@ export class RoomDO implements DurableObject {
     const hasState = payload.snapshot.length > 0 || payload.log.length > 0;
     const foldedSnapshot = hasState ? foldSnapshot(payload.snapshot, payload.log as string[]) : "";
     const logTail = (payload.log as string[]).slice(-LOG_RING);
-    await this.#state.blockConcurrencyWhile(async () => {
+    await this.#withSheetLock(async () => {
       const accessEntries = await this.#readAccessEntries();
       const entries: Record<string, unknown> = {
         ...accessEntries,
@@ -2235,7 +2849,7 @@ export class RoomDO implements DurableObject {
     const body = new TextDecoder().decode(bytes);
     const isFinal = seq === chunks - 1;
     let updatedAt = 0;
-    await this.#state.blockConcurrencyWhile(async () => {
+    await this.#exclusive(async () => {
       if (!isFinal) {
         await this.#state.storage.put(snapshotChunkKey(seq), body);
         return;
@@ -2295,7 +2909,7 @@ export class RoomDO implements DurableObject {
     // is kept only for client catch-up; audit carries the full record.
     const foldedSnapshot = foldSnapshot(parsed.snapshot as string, log as string[]);
     const logTail = (log as string[]).slice(-LOG_RING);
-    await this.#state.blockConcurrencyWhile(async () => {
+    await this.#withSheetLock(async () => {
       const accessEntries = await this.#readAccessEntries();
       const entries: Record<string, unknown> = {
         ...accessEntries,
@@ -2350,7 +2964,11 @@ export class RoomDO implements DurableObject {
     if (snapshot === null) {
       return plainResponse("init-private body.snapshot must be string", 400);
     }
-    if (!isSnapshotWithinSheetLimits(snapshot)) {
+    if (
+      !isSnapshotWithinSizeLimit(snapshot, null) ||
+      !isSnapshotWithinSheetLimits(snapshot) ||
+      !isSnapshotWithinFormulaLimit(snapshot)
+    ) {
       return plainResponse("init-private snapshot exceeds sheet limits", 413);
     }
     const acl = "acl" in raw ? raw.acl : null;
@@ -2387,7 +3005,7 @@ export class RoomDO implements DurableObject {
       ...(group === undefined ? {} : { [STORAGE_KEYS.metaGroup]: group }),
       [STORAGE_KEYS.metaUpdatedAt]: Date.now(),
     };
-    const created = await this.#state.blockConcurrencyWhile(() =>
+    const created = await this.#exclusive(() =>
       this.#state.storage.transaction(async (txn) => {
         const existing = await txn.list({ limit: 1 });
         if (existing.size > 0) return false;
@@ -2435,9 +3053,9 @@ export class RoomDO implements DurableObject {
    * runner never retries on a malformed cell — the legacy handler
    * also moved on.
    */
-  async #fireTrigger(cell: string): Promise<Response> {
+  async #fireTrigger(cell: string, minute: string | null): Promise<Response> {
     if (cell.length === 0) return plainResponse("", 200);
-    const ss = await this.#getSpreadsheet();
+    const ss = await this.#getTriggerSpreadsheet();
     const cellRecord = ss.exportCell(cell) as { datavalue?: unknown; formula?: unknown } | null;
     if (!cellRecord) return plainResponse("", 200);
     // Legacy's TriggerIoAction.Email reconstructs the command from
@@ -2451,6 +3069,22 @@ export class RoomDO implements DurableObject {
         : "") || (typeof cellRecord.datavalue === "string" ? cellRecord.datavalue : "");
     const parsed = parseSendemail(candidate);
     if (!parsed) return plainResponse("", 200);
+    // Legacy rows never authorize external delivery. The disabled local
+    // sender still returns the existing disabled diagnostic. Consume the
+    // approval under the write lock before invoking any external binding.
+    if (this.#env.EMAIL) {
+      const claimed = await this.#withSheetLock(async () => {
+        const entries = await this.#state.storage.get<Approval[]>(APPROVALS);
+        const target = entries?.find(item => item.cell === cell);
+        if (!target || !minute || target.text !== candidate || !target.times.includes(Number(minute))) return false;
+        const live = (await this.#getTriggerSpreadsheet()).exportCell(cell) as { datatype:string; datavalue:string } | null;
+        if (live?.datatype !== 't' || live.datavalue !== candidate) return false;
+        target.times = target.times.filter(t => t !== Number(minute));
+        await this.#state.storage.put(APPROVALS, entries!.filter(item => item.times.length));
+        return true;
+      });
+      if (!claimed) return plainResponse("Schedule requires operator approval", 409);
+    }
     const sender = buildEmailSender(this.#env);
     const { message } = await sender.send(parsed.to, parsed.subject, parsed.body);
     await this.#broadcastAll({ type: "confirmemailsent", message });
@@ -2464,28 +3098,78 @@ export class RoomDO implements DurableObject {
    * keeps every accepted socket retrievable via `getWebSockets()`, including
    * one this room closed whose peer never answers the close, so a raw count
    * would let sockets that lost read access (or were opened before the room
-   * became private) hold every slot against its members. At the cap,
-   * re-check the sockets and count only those still authorized.
+   * became private) hold every slot against its members; such sockets are
+   * left out of the count. Viewers count only against other viewers.
+   * Kept synchronous and called with no await ahead
+   * of the accept: upgrades that waited on the same lookups all resume in
+   * one go, and each has to see the sockets accepted just before it.
    */
-  async #atConnectionCap(): Promise<boolean> {
-    const counted = (): WebSocket[] =>
-      this.#state.getWebSockets().filter((ws) => !this.#revokedSockets.has(ws));
-    const sockets = counted();
-    if (sockets.length < MAX_CONN) return false;
-    const denied = await this.#closeUnauthorizedPeers(sockets);
-    for (let i = 0; i < sockets.length; i += 1) {
-      if (denied[i]) this.#revokedSockets.add(sockets[i]!);
+  #atConnectionCap(viewOnly = true): boolean {
+    const holdsSlot = (ws: WebSocket): boolean => {
+      if (this.#revokedSockets.has(ws)) return false;
+      if (viewOnly) return true;
+      try {
+        return (ws.deserializeAttachment() as WsAttachment | null)?.viewOnly !== true;
+      } catch {
+        return true;
+      }
+    };
+    const counted = this.#peers().filter(holdsSlot);
+    return counted.length >= MAX_CONN;
+  }
+
+  /** At the cap, re-check the sockets so only those still authorized count. */
+  async #releaseRevokedSlots(): Promise<void> {
+    if (this.#atConnectionCap()) await this.#closeUnauthorizedPeers(this.#peers());
+  }
+
+  /** Tell the live-room budget of this room and of the sockets it holds. */
+  #countSockets(waking = false): void {
+    if (liveRoomLimit(this.#env) === null) return;
+    const held = new Set(this.#peers());
+    for (const ref of this.#endedSockets) {
+      const ws = ref.deref();
+      if (ws && this.#ownsConnection(ws)) held.add(ws);
+      else this.#endedSockets.delete(ref);
     }
-    // Recount from a fresh list: an upgrade accepted while the access checks
-    // were awaited holds a slot too.
-    return counted().length >= MAX_CONN;
+    noteRoomSockets(this.#env, this.#state.id, held.size, waking);
+  }
+
+  /** Once workerd has let go of a socket's connection, `getTags` throws. */
+  #ownsConnection(ws: WebSocket): boolean {
+    try {
+      this.#state.getTags(ws);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Leave `ws` charged to the live-room budget while it may still be open. */
+  #socketEnded(ws: WebSocket): void {
+    if (liveRoomLimit(this.#env) === null) return;
+    noteRoomAwake(this.#env, this.#state.id);
+    const ref = new WeakRef(ws);
+    this.#endedSockets.add(ref);
+    // Counting waits: until the hook returns the socket is still listed and
+    // its close not sent. By the first count most sockets are released; the
+    // rest are counted once more after a collection.
+    const recount = (since: number | null): void => {
+      setTimeout(() => {
+        const collected = since !== null && collectSockets(this.#env, since);
+        this.#countSockets();
+        if (!collected && this.#endedSockets.has(ref)) recount(since ?? Date.now());
+      }, WS_RELEASE_DELAY_MS);
+    };
+    recount(null);
   }
 
   /**
    * `GET /_do/ws?user=<user>&auth=<hmac>` — upgrade to WebSocket using the
    * hibernation API. The attachment binds the room/user plus any verified
    * session token so private-room frames can honor logout revocation, and
-   * whether the handshake can write, which selects its room rate window.
+   * whether the handshake can write, which selects its room rate window and
+   * which sockets count against it at the connection cap.
    */
   async #acceptWebSocket(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade") !== "websocket") {
@@ -2495,13 +3179,26 @@ export class RoomDO implements DurableObject {
     // room rate window (`#rateLimitSocket`). Resolved before the connection
     // cap so no await separates that check from the accept below.
     const url = new URL(request.url);
-    const viewOnly = !(await this.#socketCanWrite(
+    const room = url.searchParams.get("room") ?? "";
+    const auth = url.searchParams.get("auth") ?? "";
+    // The write gate goes by the room's name, which a freshly woken object
+    // has not learnt yet (`webSocketMessage` does the same).
+    if (this.#ownName === undefined && room) this.#ownName = decodeRoom(room);
+    const canWrite = await this.#socketCanWrite(
       request.headers.get("X-EC-Uid"),
       sandstormCanModify(request.headers),
-      url.searchParams.get("room") ?? "",
-      url.searchParams.get("auth") ?? "",
-    ));
-    if (await this.#atConnectionCap()) {
+      room,
+      auth,
+    );
+    // A client announcing edits flushes them the moment the socket opens:
+    // it is kept waiting until they can be authorized. A reader has nothing
+    // at stake and is let in.
+    if (canWrite === null && url.searchParams.has("edits")) {
+      return plainResponse("Service temporarily unavailable", 503);
+    }
+    const viewOnly = !(canWrite ?? (await verifyAuth(this.#env.ETHERCALC_KEY, room, auth)));
+    await this.#releaseRevokedSlots();
+    if (this.#atConnectionCap(viewOnly) || !admitSocket(this.#env, this.#state.id)) {
       return plainResponse("Too many connections", 503);
     }
     /* istanbul ignore next -- @preserve
@@ -2525,20 +3222,29 @@ export class RoomDO implements DurableObject {
       ...(sessionExp === null || !Number.isFinite(sessionExp) ? {} : { sessionExp }),
       ...(session === null ? {} : { session }),
       viewOnly,
+      client: currentErrand()?.client,
     };
-    return upgradeWebSocket(this.#state, request, wsOpts);
+    try {
+      return upgradeWebSocket(this.#state, request, wsOpts);
+    } finally {
+      this.#countSockets();
+    }
   }
 
   /**
    * `GET /_do/legacy-ws` — hibernatable socket.io v0.9 upgrade. Same
    * connection cap as the native path; framing differs (see attachment
-   * `legacy: true` + `#sendTo` / `webSocketMessage`).
+   * `legacy: true` + `#sendTo` / `webSocketMessage`). This upgrade names no
+   * room and presents no token, and the object it lands on doubles as the
+   * room literally named `sio:<sid>`, so the socket is admitted and stored
+   * as view-only there.
    */
   async #acceptLegacyWebSocket(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade") !== "websocket") {
       return plainResponse("Expected Upgrade: websocket", 426);
     }
-    if (await this.#atConnectionCap()) {
+    await this.#releaseRevokedSlots();
+    if (this.#atConnectionCap() || !admitSocket(this.#env, this.#state.id)) {
       return plainResponse("Too many connections", 503);
     }
     /* istanbul ignore next -- @preserve
@@ -2549,14 +3255,32 @@ export class RoomDO implements DurableObject {
     const sessionExpHeader = request.headers.get("X-EC-Session-Exp");
     const session = request.headers.get("X-EC-Session");
     const sessionExp = sessionExpHeader === null ? null : Number(sessionExpHeader);
-    return upgradeLegacySocketIo(this.#state, {
-      ...(isSandstormEnforced(this.#env)
-        ? { sandstormModify: sandstormCanModify(request.headers) }
-        : {}),
-      ...(uid === null ? {} : { uid }),
-      ...(sessionExp === null || !Number.isFinite(sessionExp) ? {} : { sessionExp }),
-      ...(session === null ? {} : { session }),
-    });
+    try {
+      return upgradeLegacySocketIo(this.#state, {
+        viewOnly: true,
+        socketId: request.headers.get(SOCKET_ID_HEADER),
+        client: currentErrand()?.client,
+        ...(isSandstormEnforced(this.#env)
+          ? { sandstormModify: sandstormCanModify(request.headers) }
+          : {}),
+        ...(uid === null ? {} : { uid }),
+        ...(sessionExp === null || !Number.isFinite(sessionExp) ? {} : { sessionExp }),
+        ...(session === null ? {} : { session }),
+      });
+    } finally {
+      this.#countSockets();
+    }
+  }
+
+  /**
+   * `GET /_do/ws-lifeline` — opened by the Worker ahead of the client
+   * socket it is about to upgrade, and filed under that socket's id (see
+   * `lib/ws-lifeline.ts`).
+   */
+  #acceptLifeline(request: Request): Response {
+    const socketId = request.headers.get(SOCKET_ID_HEADER);
+    if (!socketId) return plainResponse("Bad Request", 400);
+    return upgradeLifeline(this.#state, socketId);
   }
 
   /**
@@ -2568,21 +3292,43 @@ export class RoomDO implements DurableObject {
    * heartbeats are rate-limited like any other frame and ignored; event
    * packets are unwrapped to native ClientMessage before dispatch.
    * Session-host DOs (sid-keyed, empty attachment.room) only forward
-   * `execute` to the room named in the frame — matching the pre-hibernate
-   * Worker-shim baseline — so spreadsheet state stays on the real room DO.
+   * `execute`, and only to the first room their socket names, so
+   * spreadsheet state stays on the real room DO.
    */
-  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    // Frames keep the object awake without passing `roomStubForId`.
-    noteRoomAwake(this.#env, this.#state.id);
-    // workerd keeps delivering a peer's frames after `close()` until the
-    // peer answers it. A socket this room has closed is done: its frames
-    // are neither dispatched nor charged to any rate window.
-    if (ws.readyState === WS_READY_STATE_CLOSING) return;
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    return withLoggableErrors(() => this.#webSocketMessage(ws, message));
+  }
+
+  async #webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const attachment = (ws.deserializeAttachment() as WsAttachment | null) ?? {
       user: "",
       room: "",
       auth: "",
     };
+    await asErrand(frameErrand(attachment.client), () =>
+      this.#admitFrame(ws, attachment, message),
+    );
+  }
+
+  async #admitFrame(
+    ws: WebSocket,
+    attachment: WsAttachment,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    // Frames keep the object awake without passing `roomStubForId`.
+    noteRoomAwake(this.#env, this.#state.id);
+    // workerd keeps delivering a peer's frames after `close()` until the
+    // peer answers it. A socket this room has closed is done: its frames
+    // are neither dispatched nor charged to any rate window.
+    if (ws.readyState >= WS_READY_STATE_CLOSING) {
+      const lateFrames = (this.#lateFrames.get(ws) ?? 0) + 1;
+      this.#lateFrames.set(ws, lateFrames);
+      if (lateFrames === MAX_WS_MESSAGES_PER_WINDOW + 1) this.#closeLifeline(ws, DROP_CONNECTION);
+      return;
+    }
+    // A refusal for lost access is final. It is kept in the attachment because
+    // `readyState` is not reliably `CLOSING` any more after hibernation.
+    if (attachment.revoked || attachment.closed) return;
     // The `/_ws` upgrade carries no `?name=`, and a hibernated object is
     // reconstructed without one. Recover the name from the handshake
     // attachment (`encodeRoom(name)`) before any frame is authorized, so the
@@ -2590,20 +3336,44 @@ export class RoomDO implements DurableObject {
     if (this.#ownName === undefined && attachment.room) {
       this.#ownName = decodeRoom(attachment.room);
     }
-    const messageSize = typeof message === "string" ? message.length : message.byteLength;
+    const messageSize = typeof message === "string" ? frameBytes(message) : message.byteLength;
     if (messageSize > MAX_WS_FRAME_CHARS) {
       try {
-        ws.close(1009, "Message too large");
+        closeSocket(ws, 1009, "Message too large");
       } catch {
         // The peer may already be gone.
       }
       return;
     }
-    if (this.#rateLimitSocket(ws, attachment)) return;
-    if (typeof message !== "string") return;
-    if (await this.#closeUnauthorizedPrivateSocket(ws, attachment, "read-or-write")) {
+    const roomRate = this.#rateLimitSocket(ws, attachment);
+    if (roomRate === null) return;
+    // This socket's next frame arrives whether or not this one is done, so
+    // the frame is accepted or refused here, ahead of the first await: a
+    // refused socket is closing before any later frame of it is looked at.
+    // The attachment stays with the frame; its only long field is the room.
+    const frames = attachment.viewOnly === true ? this.#viewOnlyFrames : this.#frames;
+    const handled = frames.admit(messageSize + attachment.room.length, () =>
+      this.#handleFrame(ws, attachment, message, roomRate),
+    );
+    if (handled === null) {
+      try {
+        closeSocket(ws, 1008, "Too many pending messages");
+      } catch {
+        // The peer may already be gone.
+      }
       return;
     }
+    try {
+      await handled;
+    } catch (error) {
+      if (!(error instanceof SiblingBusyError)) throw error;
+      closeUnavailable(ws);
+    }
+  }
+
+  async #handleFrame(ws: WebSocket, attachment: WsAttachment, message: string | ArrayBuffer, roomRate: RoomRateWindow): Promise<void> {
+    if (await this.#refuseFrame(ws, attachment, roomRate)) return;
+    if (typeof message !== "string") return;
     if (attachment.legacy) {
       await this.#handleLegacyFrame(ws, attachment, message);
       return;
@@ -2620,11 +3390,118 @@ export class RoomDO implements DurableObject {
     if ("user" in parsed) parsed.user = attachment.user;
     const perMessageAuth =
       "auth" in parsed && typeof parsed.auth === "string" ? parsed.auth : attachment.auth;
+    if (parsed.type === 'ask.ecell' && parsed.received) {
+      // Read again after access checks: frames may have been sent during the wait.
+      const latest = readAttachment(ws);
+      if (latest?.flow?.marker === parsed.received) {
+        ws.serializeAttachment({ ...latest, flow: { pending: latest.flow.tail, tail: 0 } } satisfies WsAttachment);
+      }
+      return;
+    }
     const ctx = this.#buildWsContext(ws, attachment, attachment.room, perMessageAuth);
-    await dispatchWsMessage(ctx, parsed);
+    await this.#dispatchFrame(ws, ctx, parsed);
   }
 
-  #rateLimitSocket(ws: WebSocket, attachment: WsAttachment): boolean {
+  /**
+   * Hand one authorized frame to its handler. The access check before this
+   * point may have waited on the workbook parent or the AuthDO, and the room
+   * can have closed the socket in the meantime. An edit that had already
+   * passed the entry test of `webSocketMessage` still goes to its handler. A
+   * frame that only requests a reply is dropped instead, and those frames
+   * run one at a time per room: several released by the same verdict would
+   * otherwise each load and encode the sheet before the outbound budget
+   * closes the socket on the second.
+   */
+  #dispatchFrame(ws: WebSocket, ctx: WsContext, msg: ClientMessage): Promise<void> {
+    if (msg.type !== "ask.log" && msg.type !== "ask.recalc" && msg.type !== "ask.ecells") {
+      return dispatchWsMessage(ctx, msg);
+    }
+    const run = async (): Promise<void> => {
+      // Ask the mark and not `readyState`: a peer that has closed only its
+      // own side is still waiting to read what it requested.
+      if (isMarkedClosed(ws)) return;
+      if (msg.type === 'ask.recalc' && readAttachment(ws)?.flow) {
+        await this.#replyWithSavedReference(ws, msg.room);
+        return;
+      }
+      await dispatchWsMessage(ctx, msg);
+    };
+    // Chained on success and on failure alike, so that one reply that
+    // throws does not hold up every later one.
+    this.#replyQueue = this.#replyQueue.then(run, run);
+    return this.#replyQueue;
+  }
+
+  // Never relabel the current sheet as another room on negotiated sockets.
+  // Use only actual formula references, in the engine's original spelling.
+  // A direct read uses the reader's own identity, not a parent-read grant.
+  async #replyWithSavedReference(ws: WebSocket, room: string): Promise<void> {
+    const turn = new SiblingTurn();
+    try {
+      await turn.wait();
+      const references = await this.#withSheetLock(async () => crossSheetRefs(await this.#getTriggerSpreadsheet()));
+      const name = references.find(ref => ref.toLowerCase() === room);
+      let snapshot = '';
+      if (name && name !== this.#ownName && isValidRoomName(name)) {
+        const uid = readAttachment(ws)?.uid ?? null;
+        const save = await this.#fetchSibling(name, uid, true);
+        if (save) snapshot = extractSheetSave(save);
+      }
+      if (await this.#closeUnauthorizedPrivateSocket(ws)) return;
+      await this.#sendTo(ws, {type:'recalc', room, snapshot, log:[], savedCopy:true});
+    } finally {
+      turn.release();
+    }
+  }
+
+  /**
+   * Check that the socket a frame came on still has access, whatever the
+   * frame's type, then charge the frame to the room window it arrived in.
+   * True when the frame is refused; the socket has been closed by then.
+   *
+   * Members share that window, so nothing is charged before the verdict. A
+   * lookup made ahead of its charge is not bounded by the window, hence a
+   * socket has at most one such lookup outstanding. Frames that arrive during
+   * it wait for the verdict, are charged, and then each runs a check of its
+   * own: no frame passes on a verdict older than itself, and each is released
+   * by its own reply, one after the other.
+   */
+  async #refuseFrame(
+    ws: WebSocket,
+    attachment: WsAttachment,
+    roomRate: RoomRateWindow,
+  ): Promise<boolean> {
+    const check = () => this.#closeUnauthorizedPrivateSocket(ws, attachment, "read-or-write");
+    const charge = (): boolean => {
+      if (!chargeRoomFrame(roomRate)) return false;
+      try {
+        closeSocket(ws, 1008, "Room message rate exceeded");
+      } catch {
+        // The peer may already be gone.
+      }
+      return true;
+    };
+    const inFlight = this.#frameChecks.get(ws);
+    if (inFlight !== undefined) return (await inFlight) || charge() || check();
+    const denied = check().finally(() => this.#frameChecks.delete(ws));
+    this.#frameChecks.set(ws, denied);
+    if (!(await denied)) return charge();
+    try {
+      // `attachment` was read before the refused frames were counted, so this
+      // also takes them out of what a window restored after hibernation sums.
+      ws.serializeAttachment({ ...attachment, revoked: true } satisfies WsAttachment);
+    } catch {
+      // The peer may already be gone.
+    }
+    return true;
+  }
+
+  /**
+   * Count one frame against its socket's own budget. Returns the room window
+   * the frame arrived in, which it has not been charged to yet, or `null`
+   * when the socket was closed because one of the two budgets is spent.
+   */
+  #rateLimitSocket(ws: WebSocket, attachment: WsAttachment): RoomRateWindow | null {
     const now = Date.now();
     const startedAt = attachment.rateWindowStartedAt;
     const inCurrentWindow =
@@ -2641,11 +3518,15 @@ export class RoomDO implements DurableObject {
     const rateMessageCount = inCurrentWindow ? priorCount + 1 : 1;
     const rateWindowStartedAt = inCurrentWindow ? startedAt : now;
     const viewOnly = attachment.viewOnly === true;
-    const roomExceeded = this.#chargeRoomFrame(now, viewOnly, {
+    // Looked up before the attachment below records this frame: a window
+    // restored from the attachments must not include a frame whose access
+    // verdict is still to come.
+    const roomRate = this.#roomWindow(now, viewOnly, {
       ws,
       startedAt: rateWindowStartedAt,
       count: inCurrentWindow ? priorCount : 0,
     });
+    const roomExceeded = roomRate.count >= MAX_ROOM_WS_MESSAGES_PER_WINDOW;
     try {
       ws.serializeAttachment({
         ...attachment,
@@ -2654,33 +3535,33 @@ export class RoomDO implements DurableObject {
       } satisfies WsAttachment);
     } catch {
       try {
-        ws.close(1011, "Attachment state unavailable");
+        closeSocket(ws, 1011, "Attachment state unavailable");
       } catch {
         // The peer may already be gone.
       }
-      return true;
+      return null;
     }
     const socketExceeded = rateMessageCount > MAX_WS_MESSAGES_PER_WINDOW;
-    if (!socketExceeded && !roomExceeded) return false;
+    if (!socketExceeded && !roomExceeded) return roomRate;
     try {
-      ws.close(1008, roomExceeded ? "Room message rate exceeded" : "Message rate exceeded");
+      closeSocket(ws, 1008, roomExceeded ? "Room message rate exceeded" : "Message rate exceeded");
     } catch {
       // The peer may already be gone.
     }
-    return true;
+    return null;
   }
 
   /**
-   * Count one frame against the matching room-wide budget (`viewOnly` or
-   * writer); true once that budget is spent. `sender` is the socket the
+   * The room-wide window of the matching class (`viewOnly` or writer) that
+   * is current at `now`; nothing is charged here. `sender` is the socket the
    * frame arrived on and what it has already sent in its current window; a
    * frame forwarded by a legacy session host has none.
    */
-  #chargeRoomFrame(
+  #roomWindow(
     now: number,
     viewOnly: boolean,
     sender?: { ws: WebSocket; startedAt: number; count: number },
-  ): boolean {
+  ): RoomRateWindow {
     const roomRate = viewOnly ? this.#viewOnlyRoomRate : this.#roomRate;
     // A hibernated object can be reconstructed between frames. Recover the
     // aggregate window once from per-socket attachments so eviction cannot
@@ -2689,7 +3570,7 @@ export class RoomDO implements DurableObject {
       let restoredCount = 0;
       let restoredStartedAt = now;
       let sawCurrentSocket = false;
-      for (const peer of this.#state.getWebSockets()) {
+      for (const peer of this.#peers()) {
         if (peer === sender?.ws) sawCurrentSocket = true;
         let peerAttachment: WsAttachment | null = null;
         try {
@@ -2723,13 +3604,11 @@ export class RoomDO implements DurableObject {
 
     const roomInCurrentWindow =
       now >= roomRate.startedAt && now - roomRate.startedAt < WS_RATE_WINDOW_MS;
-    if (roomInCurrentWindow) {
-      roomRate.count += 1;
-    } else {
-      roomRate.startedAt = now;
-      roomRate.count = 1;
-    }
-    return roomRate.count > MAX_ROOM_WS_MESSAGES_PER_WINDOW;
+    if (roomInCurrentWindow) return roomRate;
+    const nextRate = { startedAt: now, count: 0 };
+    if (viewOnly) this.#viewOnlyRoomRate = nextRate;
+    else this.#roomRate = nextRate;
+    return nextRate;
   }
 
   /**
@@ -2742,7 +3621,7 @@ export class RoomDO implements DurableObject {
     if (!packet) return;
     if (packet.type === PacketType.Disconnect) {
       try {
-        ws.close(1000, "client disconnected");
+        closeSocket(ws, 1000, "client disconnected");
       } catch {
         /* already closed */
       }
@@ -2771,7 +3650,7 @@ export class RoomDO implements DurableObject {
           principal.exp !== attachment.sessionExp
         ) {
           try {
-            ws.close(1008, "Session invalid");
+            closeSocket(ws, 1008, "Session invalid");
           } catch {
             // The peer may already be closed.
           }
@@ -2784,7 +3663,21 @@ export class RoomDO implements DurableObject {
       const encodedRoom = encodeRoom(room);
       if (!(await verifyAuth(this.#env.ETHERCALC_KEY, encodedRoom, auth))) return;
       try {
-        const stub = roomStubForId(this.#env, this.#env.ROOM.idFromName(encodedRoom));
+        // One upgrade request reaches one room, as on a native socket. This
+        // upgrade named no room, so the first frame to arrive here picks it.
+        // The attachment is read again: frames interleave at the awaits
+        // above, and each holds a copy taken before any of them bound.
+        const id = this.#env.ROOM.idFromName(encodedRoom);
+        const current = ws.deserializeAttachment() as WsAttachment;
+        if (current.legacyTarget === undefined) {
+          ws.serializeAttachment({
+            ...current,
+            legacyTarget: id.toString(),
+          } satisfies WsAttachment);
+        } else if (current.legacyTarget !== id.toString()) {
+          return;
+        }
+        const stub = roomStubForId(this.#env, id);
         const res = await stub.fetch(
           `https://do.local/_do/commands?name=${encodeURIComponent(room)}`,
           {
@@ -2798,7 +3691,9 @@ export class RoomDO implements DurableObject {
         );
         // The room's frame budget is spent: close, as the room itself does
         // to one of its own sockets.
-        if (res.status === 429) ws.close(1008, "Room message rate exceeded");
+        if (res.status === 429) closeSocket(ws, 1008, "Room message rate exceeded");
+        // And when the room could not wake, or could not reach a verdict.
+        if (res.status === 503 || res.headers.has(ACCESS_UNAVAILABLE_HEADER)) closeUnavailable(ws);
       } catch {
         // Best-effort; a missing ROOM binding in unit tests no-ops.
       }
@@ -2813,16 +3708,53 @@ export class RoomDO implements DurableObject {
     const perMessageAuth =
       "auth" in parsed && typeof parsed.auth === "string" ? parsed.auth : attachment.auth;
     const ctx = this.#buildWsContext(ws, attachment, attachment.room, perMessageAuth);
-    await dispatchWsMessage(ctx, parsed);
+    await this.#dispatchFrame(ws, ctx, parsed);
   }
 
   /**
    * Hibernation-api close hook. We intentionally do NOT remove the user's
    * `ecell:<user>` entry here — legacy left the last-known cursor in place
    * so a reconnecting client could resume where they left off.
+   *
+   * The close is answered, because workerd holds the connection open until
+   * this side has closed as well. Always with 1000 rather than the peer's
+   * own code, which may be 1006, a code that cannot be sent.
    */
   async webSocketClose(ws: WebSocket): Promise<void> {
-    void ws;
+    try {
+      ws.close(1000);
+    } catch {
+      // The socket may already be closed.
+    }
+    this.#closeLifeline(ws);
+    this.#noteSockets(ws);
+    asErrand(frameErrand(readAttachment(ws)?.client), () => this.#socketEnded(ws));
+  }
+
+  /**
+   * Hibernation-api error hook. When the runtime refuses a frame (bad
+   * opcode, …) the socket ends here and not in `webSocketClose`, with its
+   * connection still open.
+   */
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.#closeLifeline(ws, DROP_CONNECTION);
+    this.#noteSockets(ws);
+    asErrand(frameErrand(readAttachment(ws)?.client), () => this.#socketEnded(ws));
+
+  }
+
+  #lateFrames = new WeakMap<WebSocket, number>();
+
+  #closeLifeline(ws: WebSocket, code = 1000): void {
+    // The object stays awake for as long as a close is waiting to be written.
+    noteRoomAwake(this.#env, this.#state.id);
+    try {
+      for (const tag of this.#state.getTags(ws)) {
+        for (const lifeline of this.#state.getWebSockets(lifelineTag(tag))) lifeline.close(code);
+      }
+    } catch {
+      // The runtime has dropped the socket already; its own hook has run.
+    }
   }
 
   // ─── WsContext assembly ────────────────────────────────────────────────
@@ -2876,6 +3808,11 @@ export class RoomDO implements DurableObject {
       },
     };
     const env = this.#env;
+    const editAccess = async () => {
+      const access = await this.#effectiveAccess(attachment.uid ?? null, true);
+      if (access.unavailable) closeUnavailable(ws);
+      return access;
+    };
     return {
       room: messageRoom,
       user: attachment.user,
@@ -2892,7 +3829,7 @@ export class RoomDO implements DurableObject {
         );
         if (!applied) {
           try {
-            ws.close(1008, "Command exceeds sheet limits");
+            closeSocket(ws, 1008, "Command exceeds sheet limits");
           } catch {
             // The peer may already be gone.
           }
@@ -2907,18 +3844,21 @@ export class RoomDO implements DurableObject {
       reply: async (msg) => {
         await this.#sendTo(ws, msg);
       },
-      verifyAuth: () =>
-        this.#socketCanWrite(
+      verifyAuth: async (isEdit) => {
+        const canWrite = await this.#socketCanWrite(
           attachment.uid ?? null,
           attachment.sandstormModify,
           messageRoom,
           messageAuth,
-        ),
+        );
+        if (canWrite === null && isEdit) closeUnavailable(ws);
+        return canWrite === true;
+      },
       verifyDeleteAuth: async () => {
         if (!sandstormAllowsWsWrite(env, attachment.sandstormModify) || messageAuth === "0") {
           return false;
         }
-        const access = await this.#effectiveAccess(attachment.uid ?? null, true);
+        const access = await editAccess();
         if (!access.canWrite) return false;
         if (access.isPrivate) return attachment.uid !== undefined;
         // Public wipe needs a configured room key. An unset key accepts
@@ -2926,7 +3866,7 @@ export class RoomDO implements DurableObject {
         return !!env.ETHERCALC_KEY && await verifyAuth(env.ETHERCALC_KEY, messageRoom, messageAuth);
       },
       allowSubmitForm: async () => {
-        const access = await this.#effectiveAccess(attachment.uid ?? null, true);
+        const access = await editAccess();
         return !access.isPrivate && access.canWrite;
       },
       siblingDo: (room: string): WsSiblingDO => {
@@ -2940,7 +3880,9 @@ export class RoomDO implements DurableObject {
             const headers = new Headers(init?.headers);
             headers.delete("X-EC-Uid");
             if (uid !== undefined) headers.set("X-EC-Uid", uid);
-            return await stub.fetch(path, { ...init, headers });
+            const res = await stub.fetch(path, { ...init, headers });
+            if (res.status === 503) closeUnavailable(ws);
+            return res;
           },
         };
       },
@@ -2951,14 +3893,14 @@ export class RoomDO implements DurableObject {
    * The WS write gate: whether a socket bound to `uid` / `sandstormModify`
    * at handshake may write to `room` with `auth`. Asked per frame by
    * `WsContext.verifyAuth`, and once at handshake to pick the socket's
-   * room rate window.
+   * room rate window. Null means the verdict is unavailable.
    */
   async #socketCanWrite(
     uid: string | null,
     sandstormModify: boolean | undefined,
     room: string,
     auth: string,
-  ): Promise<boolean> {
+  ): Promise<boolean | null> {
     // Sandstorm viewers lack `modify` — block WS writes (SH-6).
     if (!sandstormAllowsWsWrite(this.#env, sandstormModify)) {
       return false;
@@ -2967,6 +3909,7 @@ export class RoomDO implements DurableObject {
     // absolute veto on both public and private paths.
     if (auth === "0") return false;
     const access = await this.#effectiveAccess(uid, true);
+    if (access.unavailable) return null;
     if (!access.canWrite) return false;
     if (access.isPrivate) {
       // Private access (local or parent-derived) replaces legacy HMAC.
@@ -2988,7 +3931,7 @@ export class RoomDO implements DurableObject {
         stored = ws.deserializeAttachment() as WsAttachment | null;
       } catch {
         try {
-          ws.close(1008, "Session expired");
+          closeSocket(ws, 1008, "Session expired");
         } catch {
           // The socket may already be closed; it must still receive no data.
         }
@@ -3001,7 +3944,7 @@ export class RoomDO implements DurableObject {
       return false;
     }
     try {
-      ws.close(1008, "Session expired");
+      closeSocket(ws, 1008, "Session expired");
     } catch {
       // The socket may already be closed; it must still receive no data.
     }
@@ -3038,7 +3981,7 @@ export class RoomDO implements DurableObject {
     purpose: "read" | "read-or-write" = "read",
     verdicts?: Map<
       string | null,
-      Promise<{ isPrivate: boolean; canRead: boolean; canWrite: boolean }>
+      Promise<{ isPrivate: boolean; canRead: boolean; canWrite: boolean; unavailable?: boolean }>
     >,
   ): Promise<boolean> {
     let stored = attachment;
@@ -3047,7 +3990,7 @@ export class RoomDO implements DurableObject {
         stored = ws.deserializeAttachment() as WsAttachment | null;
       } catch {
         try {
-          ws.close(1008, "Session invalid");
+          closeSocket(ws, 1008, "Session invalid");
         } catch {
           // The socket may already be closed.
         }
@@ -3055,31 +3998,66 @@ export class RoomDO implements DurableObject {
       }
     }
     if (this.#closeExpiredSessionSocket(ws, stored)) return true;
+    // Whether a room is public is the same for every principal, so the
+    // round's first lookup settles it for all peers; a private verdict is
+    // still asked for uid by uid.
+    const [first] = verdicts?.values() ?? [];
+    const shared = first && (await first);
+    if (shared && !shared.isPrivate && shared.canRead) return false;
     const uid = stored?.uid ?? null;
     let verdict = verdicts?.get(uid);
     if (verdict === undefined) {
       verdict = this.#effectiveAccess(uid);
       verdicts?.set(uid, verdict);
     }
+    // A fan-out runs this for all peers together. Only the session fields
+    // go on to wait for the verdict, so no peer's attachment is held by it.
+    const { session, sessionExp } = stored ?? {};
+    return this.#closeUnlessAllowed(ws, purpose, verdict, uid, session, sessionExp);
+  }
+
+  async #closeUnlessAllowed(
+    ws: WebSocket,
+    purpose: "read" | "read-or-write",
+    verdict: Promise<{ isPrivate: boolean; canRead: boolean; canWrite: boolean; unavailable?: boolean }>,
+    uid: string | null,
+    session: string | undefined,
+    sessionExp: number | undefined,
+  ): Promise<boolean> {
     const access = await verdict;
+    if (access.unavailable) {
+      closeUnavailable(ws);
+      return true;
+    }
     if (!access.isPrivate && access.canRead) return false;
-    if (!stored || stored.uid === undefined || stored.session === undefined) {
+    if (uid === null || session === undefined) {
       try {
-        ws.close(1008, "Session invalid");
+        closeSocket(ws, 1008, "Session invalid");
       } catch {
         // The socket may already be closed.
       }
       return true;
     }
-    const principal = await this.#verifySession(stored.session);
+    const principal = await this.#verifySession(session);
     const authorized =
       principal !== null &&
-      principal.uid === stored.uid &&
-      principal.exp === stored.sessionExp &&
+      principal.uid === uid &&
+      principal.exp === sessionExp &&
       (access.canRead || (purpose === "read-or-write" && access.canWrite));
     if (authorized) return false;
     try {
-      ws.close(1008, "Session invalid");
+      // The attachment outlives hibernation, `#revokedSockets` does not.
+      // Marking the session expired there lets the expiry check turn this
+      // socket away, with no lookup, for as long as it remains listed.
+      ws.serializeAttachment({
+        ...(ws.deserializeAttachment() as WsAttachment),
+        sessionExp: 0,
+      } satisfies WsAttachment);
+    } catch {
+      // Unmarked, it costs one more lookup after the room next wakes.
+    }
+    try {
+      closeSocket(ws, 1008, "Session invalid");
     } catch {
       // The socket may already be closed.
     }
@@ -3087,23 +4065,53 @@ export class RoomDO implements DurableObject {
   }
 
   /**
-   * Re-check every peer of one fan-out. The peers are all checked at the
-   * same instant, so those sharing a uid share one access lookup: a
-   * workbook sheet's verdict is a subrequest to its parent, and one per
-   * socket made every relayed frame cost the parent as many requests as
-   * the room has connections. Nothing outlives the fan-out, so the next
-   * one asks the parent again and revocation stays immediate.
+   * Re-check every peer of one fan-out. One check may cost a subrequest
+   * (the parent's verdict for a workbook sheet, AuthDO's for a session),
+   * and whoever holds the sockets picks their uids and tokens for free, so
+   * the checks are batched into rounds that run one after another. Callers
+   * arriving while a round is running add their peers to the next round;
+   * that round looks at each socket once, shares the access lookups and
+   * passes over sockets denied earlier. Because a round never starts before
+   * its callers arrived and its grants die with it, revocation stays
+   * immediate.
    */
-  #closeUnauthorizedPeers(peers: readonly WebSocket[]): Promise<boolean[]> {
+  async #closeUnauthorizedPeers(peers: readonly WebSocket[]): Promise<boolean[]> {
+    if (this.#openPeerRound === null) {
+      const pooled = new Set<WebSocket>();
+      // An AuthDO request has no deadline of its own, so bound the wait:
+      // a round stuck on an unanswered one must not block all later rounds.
+      const deadline = subrequestDeadline();
+      const overdue = new Promise((resolve) => deadline.signal.addEventListener("abort", resolve));
+      const done = Promise.race([this.#lastPeerRound, overdue]).then(() => {
+        deadline.cancel();
+        this.#openPeerRound = null;
+        return this.#runPeerRound(pooled);
+      });
+      this.#lastPeerRound = Promise.allSettled([done]);
+      this.#openPeerRound = { peers: pooled, done };
+    }
+    const round = this.#openPeerRound;
+    for (const peer of peers) round.peers.add(peer);
+    await round.done;
+    return peers.map((peer) => this.#revokedSockets.has(peer));
+  }
+
+  #runPeerRound(peers: ReadonlySet<WebSocket>): Promise<unknown> {
     const verdicts = new Map<
       string | null,
-      Promise<{ isPrivate: boolean; canRead: boolean; canWrite: boolean }>
+      Promise<{ isPrivate: boolean; canRead: boolean; canWrite: boolean; unavailable?: boolean }>
     >();
-    return Promise.all(
-      peers.map((peer) =>
-        this.#closeUnauthorizedPrivateSocket(peer, undefined, undefined, verdicts),
-      ),
-    );
+    const entries = Array.from(peers, peer => ({ peer, attachment: readAttachment(peer) }));
+    const client = lightestClient(entries.map(entry => entry.attachment?.client));
+    return asErrand(frameErrand(client), () => Promise.all(
+      entries.map(async ({ peer, attachment }) => {
+        if (this.#revokedSockets.has(peer)) return;
+        if (await this.#closeUnauthorizedPrivateSocket(peer, attachment, undefined, verdicts)) {
+          this.#revokedSockets.add(peer);
+          this.#closeLifeline(peer);
+        }
+      }),
+    ));
   }
 
   async #sendTo(ws: WebSocket, msg: ServerMessage): Promise<void> {
@@ -3118,32 +4126,36 @@ export class RoomDO implements DurableObject {
     }
     const base = attachment ?? { user: "", room: "", auth: "" };
     const peerFrame = base.legacy ? nativeToSocketIoEvent(msg) : encodeMessage(msg);
-    this.#sendChargedFrame(ws, peerFrame, base, true);
+    const startFlow = msg.type === 'log' && msg.receipts && !base.legacy && !base.flow;
+    this.#sendChargedFrame(ws, peerFrame, frameBytes(peerFrame),
+      startFlow ? { ...base, flow: { pending: 0, tail: 0 } } : base, true);
   }
 
   /** Send to every authorized peer except `skip`. */
   async #broadcast(skip: WebSocket, msg: ServerMessage): Promise<void> {
     await this.#fanOut(
-      this.#state.getWebSockets().filter((peer) => peer !== skip),
+      this.#peers().filter((peer) => peer !== skip),
       msg,
     );
   }
 
   /** Send to every authorized peer (including the sender). */
   async #broadcastAll(msg: ServerMessage): Promise<void> {
-    await this.#fanOut(this.#state.getWebSockets(), msg);
+    await this.#fanOut(this.#peers(), msg);
   }
 
   /**
    * The one fan-out loop behind both broadcast entry points. The frame is
-   * encoded once per framing rather than once per peer, and every copy is
-   * charged to the receiving socket's outbound rolling budget before it is
-   * queued.
+   * encoded and measured once per framing rather than once per peer, and
+   * every copy is charged to the receiving socket's outbound rolling budget
+   * before it is queued.
    */
   async #fanOut(peers: readonly WebSocket[], msg: ServerMessage): Promise<void> {
     const frame = encodeMessage(msg);
-    if (frame.length > MAX_WS_BROADCAST_FRAME_CHARS) return;
+    const bytes = frameBytes(frame);
+    if (bytes > MAX_WS_BROADCAST_FRAME_CHARS) return;
     let legacyFrame: string | undefined;
+    let legacyBytes: number | undefined;
     const denied = await this.#closeUnauthorizedPeers(peers);
     for (let i = 0; i < peers.length; i += 1) {
       if (denied[i]) continue;
@@ -3158,7 +4170,8 @@ export class RoomDO implements DurableObject {
       const peerFrame = base.legacy
         ? (legacyFrame ??= nativeToSocketIoEvent(msg))
         : frame;
-      this.#sendChargedFrame(peer, peerFrame, base, false);
+      const peerBytes = base.legacy ? (legacyBytes ??= frameBytes(peerFrame)) : bytes;
+      this.#sendChargedFrame(peer, peerFrame, peerBytes, base, false);
     }
   }
 
@@ -3167,16 +4180,17 @@ export class RoomDO implements DurableObject {
    * outbound window and enqueue it. Closes `1008` ("Broadcast budget
    * exceeded") and drops nothing further once the budget is spent. With
    * `allowInitialBurst` (`#sendTo`), a single large snapshot reply
-   * (`ask.log`/`ask.recalc`) on a fresh window charges half the window
-   * rather than blocking cold-open of a >2 MiB room, while a second
-   * unconsumed reply in the same window closes before queuing.
+   * on a fresh window has its own one-time allowance. It is not renewed
+   * by a timer: a clock tick is not evidence that the peer read the data.
    */
   #sendChargedFrame(
     peer: WebSocket,
     peerFrame: string,
+    bytes: number,
     attachment: WsAttachment,
     allowInitialBurst: boolean,
   ): void {
+    if (attachment.closed) return;
     try {
       const now = Date.now();
       const startedAt = attachment.outWindowStartedAt;
@@ -3192,38 +4206,64 @@ export class RoomDO implements DurableObject {
         attachment.outWindowChars >= 0
           ? attachment.outWindowChars
           : 0;
-      const maxWsOutCharsPerWindow = 2 * 1024 * 1024;
       const windowStartedAt = inWindow ? startedAt : now;
+      const large = allowInitialBurst && bytes > MAX_WS_OUT_BYTES_PER_WINDOW;
       if (
-        priorChars >= maxWsOutCharsPerWindow ||
+        (large && attachment.initialSnapshotBytes !== undefined &&
+          (inWindow || !attachment.flow || attachment.flow.marker !== undefined)) ||
+        priorChars >= MAX_WS_OUT_BYTES_PER_WINDOW ||
         (allowInitialBurst &&
           priorChars > 0 &&
-          priorChars + peerFrame.length > maxWsOutCharsPerWindow)
+          priorChars + bytes > MAX_WS_OUT_BYTES_PER_WINDOW)
       ) {
         // workerd keeps a closed socket listed until its peer acknowledges, so
         // an unread peer that spent its rolling budget receives nothing more.
-        peer.close(1008, "Broadcast budget exceeded");
+        closeSocket(peer, 1008, "Broadcast budget exceeded");
         return;
       }
-      const charged =
-        allowInitialBurst && priorChars === 0
-          ? Math.min(peerFrame.length, maxWsOutCharsPerWindow / 2)
-          : priorChars + peerFrame.length;
+      const initial = large && priorChars === 0;
+      const charged = initial ? priorChars : priorChars + bytes;
+      // A legacy peer cannot return a checkpoint. Give it four normal
+      // windows over its connection, plus the single initial document.
+      const unconfirmed = (attachment.unconfirmedBytes ?? 0) + (initial ? 0 : bytes);
+      if (!attachment.flow && unconfirmed > 4 * MAX_WS_OUT_BYTES_PER_WINDOW) {
+        closeSocket(peer, 1008, 'Unconfirmed traffic limit');
+        return;
+      }
+      // One challenge covers only the bytes that precede it. Later sends
+      // remain charged even if a delayed acknowledgement arrives.
+      let flow = attachment.flow;
+      let checkpoint: string | undefined;
+      if (flow) {
+        const pending = flow.pending + bytes;
+        if (!initial && (flow.marker ? flow.tail : flow.pending) + bytes > MAX_WS_OUT_BYTES_PER_WINDOW) {
+          closeSocket(peer, 1008, 'Receive window exceeded');
+          return;
+        }
+        if (flow.marker) flow = { ...flow, pending, tail: flow.tail + bytes };
+        else if (pending >= 256 * 1024) {
+          checkpoint = crypto.randomUUID();
+          flow = { pending, marker: checkpoint, tail: 0 };
+        } else flow = { pending, tail: 0 };
+      }
       // Record the charge first: a frame that cannot be accounted for
       // in the hibernation-safe attachment is not queued at all.
       try {
         peer.serializeAttachment({
           ...attachment,
+          ...(flow ? { flow } : { unconfirmedBytes: unconfirmed }),
           outWindowStartedAt: windowStartedAt,
           outWindowChars: charged,
+          ...(initial ? { initialSnapshotBytes: utf8Bytes(peerFrame) } : {}),
         } satisfies WsAttachment);
       } catch {
-        peer.close(1011, "Attachment state unavailable");
+        closeSocket(peer, 1011, "Attachment state unavailable");
         return;
       }
       peer.send(peerFrame);
-      if (charged >= maxWsOutCharsPerWindow) {
-        peer.close(1008, "Broadcast budget exceeded");
+      if (checkpoint) peer.send(encodeMessage({ type: "ignore", checkpoint }));
+      if (charged >= MAX_WS_OUT_BYTES_PER_WINDOW) {
+        closeSocket(peer, 1008, "Broadcast budget exceeded");
       }
     } catch {
       // Skip dead peer; the rest still receive.
@@ -3267,30 +4307,59 @@ export class RoomDO implements DurableObject {
    * this in `blockConcurrencyWhile` when it needs serialization — through
    * `#withSiblingSaves`, which supplies `siblings` and handles the deferral:
    * with `mayDefer`, a command whose sheet refers to a sibling that is not in
-   * `siblings` is rolled back and the sheet's references are returned instead.
+   * `siblings` is rolled back and the sheet's references are returned instead
+   * (an empty list if `#commandTurn` is still to be waited for).
+   *
+   * Opening a transaction and committing it give other rooms a chance to
+   * run; the reads and writes in between do not, because SQLite answers them
+   * without yielding. So the sheet, the stored save and the new save are all
+   * created and dropped inside the transaction, and commands that reach many
+   * rooms together have them in memory in succession, not side by side.
    */
   async #appendCommand(
-    body: string,
+    command: string | ((snapshot: string) => string),
     uid: string | null,
     siblings: SiblingSaves,
     mayDefer: boolean,
     atomicEntries?: Readonly<Record<string, unknown>>,
-  ): Promise<
-    | {
-        auditSeq: number;
-        ts: number;
-        auditBody: string;
-      }
-    | string[]
-    | null
-  > {
+    operator = false,
+  ): Promise<AppliedCommand | string[] | null> {
+    let applied: AppliedCommand | string[] | null;
+    try {
+      applied = await this.#state.storage.transaction((txn) =>
+        this.#storeCommand(txn, command, uid, siblings, mayDefer, atomicEntries, operator),
+      );
+    } catch (error) {
+      // The cached sheet may already carry the command. Drop it, or a write
+      // that was rolled back would show up in later requests of this isolate.
+      this.#ss = null;
+      throw error;
+    }
+    if (applied === null || Array.isArray(applied)) return applied;
+    this.#nextLogSeq! += 1;
+    this.#nextAuditSeq! += 1;
+    await this.#armAlarm();
+    return applied;
+  }
+
+  async #storeCommand(
+    txn: DurableObjectTransaction,
+    command: string | ((snapshot: string) => string),
+    uid: string | null,
+    siblings: SiblingSaves,
+    mayDefer: boolean,
+    atomicEntries: Readonly<Record<string, unknown>> | undefined,
+    operator: boolean,
+  ): Promise<AppliedCommand | string[] | null> {
     const storedSnapshot = await readSnapshot(this.#state.storage);
     const permittedArea = storedSnapshot ? storedSnapshotAreaLimit(storedSnapshot) : undefined;
     if (storedSnapshot && !isSnapshotWithinSheetLimits(storedSnapshot, permittedArea)) {
       return null;
     }
+    const body = typeof command === "string" ? command : command(storedSnapshot ?? "");
     const ss = await this.#getSpreadsheet(uid, true);
     const { attribs, cells } = ss.exportSheetData();
+    const proposed = operator ? proposedMail(body, cells) : [];
     if (
       !isCommandBatchWithinLimits(body, {
         rows: Number(attribs["lastrow"] ?? 1),
@@ -3301,6 +4370,7 @@ export class RoomDO implements DurableObject {
           Object.keys(cells).length,
           storedSnapshotEntries(storedSnapshot ?? ""),
         ),
+        saved: () => ss.saveDimensions(),
       })
     ) {
       return null;
@@ -3312,150 +4382,271 @@ export class RoomDO implements DurableObject {
     const auditBody = isStorageSafeCommand(body)
       ? body
       : `[oversized command omitted: ${body.length} UTF-16 code units]`;
-    if (!ss.executeCommand(body)) {
-      // The engine refused the batch over formula/serialized text limits,
+    let refs: string[] = [];
+    let discard = false;
+    if (!ss.executeCommand(body, false, () => {
+      refs = crossSheetRefs(ss);
+      discard = mayDefer && refs.some((ref) => !siblings.has(ref));
+      return discard;
+    })) {
+      // The engine refused the batch over a text or crashing-line limit,
       // leaving the in-memory sheet partly changed. Drop it so the next
       // request rebuilds cleanly from storage, and reject the batch.
       this.#ss = null;
       return null;
     }
-    // Cross-sheet formulas added in this command may have resolved to
-    // `#NAME?` because the referenced siblings weren't in the formula
-    // cache during the initial recalc. Load them now and recalc so the
-    // stored snapshot carries the live value. They cannot be fetched here,
-    // under the lock (see `#withSiblingSaves`): a sibling the caller could
-    // not know about sends the command back for one more round.
-    const refs = ss.findCrossSheetRefs(MAX_CROSS_SHEET_REFS);
-    if (mayDefer && refs.some((ref) => !siblings.has(ref))) {
+    // Only formula text is needed to decide whether another fetch is due.
+    // The committed round still runs the engine's normal calculation and
+    // the sibling-aware pass, in that order, including for named ranges.
+    if (discard) {
       // The command has already changed the in-memory sheet. Put the stored
       // one back before the lock is released: the second round starts from
       // it, and a read served in between finds it instead of loading a copy
       // of its own, which it could cache after this command has committed.
-      this.#ss = null;
+      this.#sheet.set(null);
       await this.#getSpreadsheet(uid, true);
-      return refs;
+      return this.#inTurn(refs, this.#commandTurn) ?? [];
     }
     if (refs.length > 0) applySiblingSaves(ss, refs, siblings);
-    try {
-      // Serializing visits every coordinate of the canonical sheet rectangle,
-      // which the command may have stretched to a distant cell or row/column
-      // setting the preflight did not foresee. Check its area before creating
-      // the save; the snapshot check below would only notice afterwards.
-      const newSnapshot = isSaveAreaWithinLimits(ss.saveDimensions(), permittedArea)
-        ? ss.createSpreadsheetSave()
-        : null;
-      if (
-        newSnapshot === null ||
-        !isSnapshotWithinSizeLimit(newSnapshot, storedSnapshot) ||
-        !isSnapshotWithinSheetLimits(newSnapshot, permittedArea)
-      ) {
-        // The command has already changed the in-memory sheet. Rebuild it from
-        // storage on the next request instead of retaining an invalid state.
-        this.#ss = null;
-        return null;
-      }
-
-      // Build one atomic snapshot/log/audit replacement. Both transitions need
-      // cleanup: chunked → single removes meta/chunks, while single → chunked
-      // removes the old fast-path key or readers would keep returning stale data.
-      const priorMeta = await readSnapshotMeta(this.#state.storage);
-      const newEntries = snapshotEntries(newSnapshot);
-      const newMeta = newEntries[STORAGE_KEYS.snapshotMeta] as { chunks: number } | undefined;
-      const newChunkCount = newMeta?.chunks ?? 0;
-      const stale: string[] = [];
-      if (newMeta) {
-        stale.push(STORAGE_KEYS.snapshot);
-      } else if (priorMeta !== null) {
-        stale.push(STORAGE_KEYS.snapshotMeta);
-      }
-      if (priorMeta !== null) {
-        for (let i = newChunkCount; i < priorMeta.chunks; i++) {
-          stale.push(snapshotChunkKey(i));
-        }
-      }
-      if (logSeq >= LOG_RING) {
-        stale.push(logKey(logSeq - LOG_RING));
-      }
-      await this.#state.storage.transaction(async (txn) => {
-        await putStorageEntriesBatched(txn, {
-          ...newEntries,
-          [STORAGE_KEYS.metaUpdatedAt]: ts,
-          [logKey(logSeq)]: auditBody,
-          [auditKey(auditSeq)]: auditBody,
-          ...atomicEntries,
-        });
-        await deleteStorageKeysBatched(txn, stale);
-      });
-    } catch (error) {
-      // `ss` already executed the command. A trap during snapshot validation
-      // must discard that cache just like a rolled-back storage transaction.
+    const saved = ss.saveDimensions();
+    // Serializing visits every coordinate of the canonical sheet rectangle,
+    // which the command may have stretched to a distant cell or row/column
+    // setting the preflight did not foresee. Check its area before creating
+    // the save, and bound its length as it is built; the snapshot checks
+    // below would only notice afterwards.
+    const serialized = isSaveAreaWithinLimits(saved, permittedArea) &&
+      isCellTextWithinSizeLimit(ss.exportCells(), storedSnapshot)
+      ? ss.createSpreadsheetSave(snapshotSizeLimit(storedSnapshot))
+      : null;
+    const newSnapshot = serialized === null ? null : fitSnapshotToSizeLimit(serialized, storedSnapshot, refs.length > 0);
+    if (
+      newSnapshot === null ||
+      !isSnapshotWithinSizeLimit(newSnapshot, storedSnapshot) ||
+      !isSnapshotWithinSheetLimits(newSnapshot, permittedArea)
+    ) {
+      // The command has already changed the in-memory sheet. Rebuild it from
+      // storage on the next request instead of retaining an invalid state.
       this.#ss = null;
-      throw error;
+      return null;
     }
 
-    this.#nextLogSeq = logSeq + 1;
-    this.#nextAuditSeq = auditSeq + 1;
-    await this.#armAlarm();
+    // Build one atomic snapshot/log/audit replacement. Both transitions need
+    // cleanup: chunked → single removes meta/chunks, while single → chunked
+    // removes the old fast-path key or readers would keep returning stale data.
+    const priorMeta = await readSnapshotMeta(this.#state.storage);
+    const newEntries = snapshotEntries(newSnapshot);
+    const newMeta = newEntries[STORAGE_KEYS.snapshotMeta] as { chunks: number } | undefined;
+    const newChunkCount = newMeta?.chunks ?? 0;
+    const stale: string[] = [];
+    if (newMeta) {
+      stale.push(STORAGE_KEYS.snapshot);
+    } else if (priorMeta !== null) {
+      stale.push(STORAGE_KEYS.snapshotMeta);
+    }
+    if (priorMeta !== null) {
+      for (let i = newChunkCount; i < priorMeta.chunks; i++) {
+        stale.push(snapshotChunkKey(i));
+      }
+    }
+    if (logSeq >= LOG_RING) {
+      stale.push(logKey(logSeq - LOG_RING));
+    }
+    if (auditSeq >= AUDIT_HISTORY_KEEP) {
+      stale.push(auditKey(auditSeq - AUDIT_HISTORY_KEEP));
+    }
+    const unsaved = ss.exportUnsaved(saved, MAX_UNSAVED_CHARS);
+    const unsavedKeys = await unsavedEntries(this.#state.storage, unsaved);
+    stale.push(...unsavedKeys.stale);
+    await putStorageEntriesBatched(txn, {
+      ...newEntries,
+      ...mailEntries(await txn.get<Approval[]>(APPROVALS), proposed, body, ss.exportCells()),
+      ...unsavedKeys.entries,
+      [STORAGE_KEYS.metaUpdatedAt]: ts,
+      [logKey(logSeq)]: auditBody,
+      [auditKey(auditSeq)]: auditBody,
+      ...atomicEntries,
+    });
+    await deleteStorageKeysBatched(txn, stale);
+    this.#hasUnsaved = unsaved !== null;
     return { auditSeq, ts, auditBody };
   }
 
   // ─── Internals ─────────────────────────────────────────────────────────
 
   /**
+   * `blockConcurrencyWhile` that keeps what the input queues count against
+   * the isolate-wide limits accurate. While sections follow one another
+   * the queues' timers get no chance to fire, so the lease is renewed here;
+   * and a section that throws makes the runtime reset this object, after
+   * which its pending handlers never complete.
+   */
+  #exclusive<T>(section: () => Promise<T>): Promise<T> {
+    const queues = [this.#frames, this.#viewOnlyFrames, this.#postedCommands];
+    return this.#blockConcurrencyWhile(async () => {
+      for (const queue of queues) queue.renew();
+      try {
+        return await section();
+      } catch (error) {
+        for (const queue of queues) queue.abandon();
+        throw error;
+      }
+    });
+  }
+
+  /**
    * Return the cached HeadlessSpreadsheet, hydrating from the stored
    * snapshot if necessary.
    *
    * Storage reads keep the DO's input gate closed, but the sibling fetch
-   * in `#hydrateCrossSheetRefs` opens it, so other requests do arrive
+   * in `hydrateCrossSheetRefs` opens it, so other requests do arrive
    * while a hydrate is pending. They share that one hydrate instead of
    * each parsing its own copy of the snapshot (N concurrent reads of a
    * large linked sheet used to hold N parsed copies). A hydrate that a
    * write replaced or dropped in the meantime still answers the readers
    * already waiting on it, but is not installed as the cache.
    *
+   * The hydrate after that one can be overtaken too, by any write, a
+   * refused one included. So a hydrate that was overtaken lets go of its
+   * parsed sheet (`#hydrate`), and once `MAX_PENDING_HYDRATES` are in
+   * flight the readers wait together for a single queued hydrate
+   * (`#queueHydrate`). What they get is the room as it is after their
+   * wait, not as it was when the access gate let them in, so their read
+   * verdict is taken a second time, except for a caller that is
+   * `aclExempt` from that gate.
+   *
    * `gated` is for callers inside `blockConcurrencyWhile`: the reply to a
    * sibling fetch that another request started cannot be delivered until
    * the gate reopens, so they must not wait on a shared hydrate (and must
-   * skip sibling fetches themselves — see `#withSiblingSaves`). They build
-   * their own (the gate admits one at a time) and install it.
+   * skip sibling fetches themselves — see `#withSiblingSaves`). They take
+   * over its parsed sheet or build their own (the gate admits one at a
+   * time) and install it.
    *
    * Phase 8.2 — when not `gated`, hydrates sibling sheets referenced by any
    * cross-sheet formula (`'other'!A1`) into SocialCalc's formula-evaluator cache
    * BEFORE the final recalc, so cross-sheet refs compute to real values
    * instead of `#NAME?`. Fetches each sibling's save via the standard
    * `/_do/snapshot` DO-to-DO route; unresolved siblings just stay absent
-   * and the formulas return `#NAME?` as graceful degrade.
+   * and the formulas return `#NAME?` as graceful degrade. Not so a sibling
+   * that the reader's live-room share refused: it exists, so that read fails
+   * with `RoomBusyError`, and readers who were waiting on the same hydrate
+   * run one of their own, on their own share.
    */
   async #getSpreadsheet(
-    uid: string | null = null,
+    uid: string | null,
     gated = false,
   ): Promise<HeadlessSpreadsheet> {
     const cached = this.#ss;
-    if (cached !== null && !(gated && cached instanceof Promise)) return cached;
+    // What a time trigger cached spares this caller the parse, nothing more.
+    const unhydrated = cached !== null && this.#unhydrated.delete(cached);
+    if (cached !== null && (gated || (!unhydrated && !this.#externalInputs)) && !(cached instanceof Promise)) return cached;
+    if (cached instanceof Promise && !gated) {
+      return cached.catch((error: unknown) => {
+        if (!(error instanceof RoomBusyError)) throw error;
+        return this.#getSpreadsheet(uid);
+      });
+    }
     if (gated) {
-      const ss = await this.#loadSpreadsheet(uid, false);
+      const ss = this.#parked.get() ?? await this.#loadSpreadsheet();
       this.#ss = ss;
       return ss;
     }
-    const load: Promise<HeadlessSpreadsheet> = this.#loadSpreadsheet(uid, true).then(
-      (ss) => {
-        if (this.#ss === load) this.#ss = ss;
-        return ss;
-      },
-      (error: unknown) => {
-        if (this.#ss === load) this.#ss = null;
-        throw error;
-      },
-    );
-    this.#ss = load;
+    if (this.#queuedHydrate === null && this.#hydrates.size < MAX_PENDING_HYDRATES) {
+      const load = this.#hydrate(uid);
+      this.#ss = load;
+      return load;
+    }
+    const { readers, load } = (this.#queuedHydrate ??= this.#queueHydrate());
+    readers.add(uid);
+    const ss = await load;
+    if (!readers.has(uid)) throw new ReadAccessLostError();
+    return ss;
+  }
+
+  /**
+   * A single hydrate shared by every reader that turns up before it starts,
+   * and it starts as soon as one of the pending hydrates has ended. Until
+   * then it has read nothing, so there is nothing for a write to overtake,
+   * and while it is queued no other hydrate is started: a reader waits here
+   * once. `readers` is left holding the uids that are still allowed to read.
+   */
+  #queueHydrate(): { readers: Set<string | null>; load: Promise<HeadlessSpreadsheet> } {
+    const readers = new Set<string | null>();
+    const load = Promise.race(this.#hydrates).then(async () => {
+      try {
+        await Promise.all(
+          [...readers].map(async (uid) => {
+            if (!(await this.#effectiveAccess(uid)).canRead) readers.delete(uid);
+          }),
+        );
+      } finally {
+        this.#queuedHydrate = null;
+      }
+      const [reader = null] = readers;
+      if (!readers.size) throw new ReadAccessLostError();
+      const started = this.#hydrate(reader);
+      // Empty groups were rejected before starting the load.
+      this.#ss ??= started;
+      return started;
+    });
+    return { readers, load };
+  }
+
+  /**
+   * Build the sheet from storage and recalculate it against its siblings.
+   * It becomes the cache when the caller has stored the returned promise in
+   * `#ss` and finds it still there at the end.
+   *
+   * A parsed sheet is many times the size of its save, so nothing in here
+   * may refer to it while the siblings are fetched. It is left in `#parked`
+   * for that time; a hydrate that has stopped being `#ss` when the siblings
+   * arrive parses its save a second time.
+   */
+  #hydrate(uid: string | null): Promise<HeadlessSpreadsheet> {
+    const start = Date.now();
+    const load: Promise<HeadlessSpreadsheet> = this.#hydrateSpreadsheet(uid, () => this.#loading === load)
+      .then(
+        (ss) => {
+          if (this.#ss === load) this.#ss = ss;
+          return ss;
+        },
+        (error: unknown) => {
+          if (this.#ss === load) this.#ss = null;
+          throw error;
+        },
+      );
+    const ended = (): void => {
+      this.#loadMs += Date.now() - start;
+      this.#hydrates.delete(end);
+    };
+    const end = load.then(ended, ended);
+    this.#hydrates.add(end);
     return load;
   }
 
+  /**
+   * The sheet `#fireTrigger` reads its `sendemail` cell from. The scheduler
+   * has no identity in this room — a private room would refuse it every
+   * sibling — and the cell's text depends on none, so nothing is fetched or
+   * recalculated here. A cold room parses the stored save once for every
+   * trigger due in the run (only storage is awaited, which keeps the input
+   * gate closed, so nothing lands between the check and the install) and
+   * marks the sheet: the first `#getSpreadsheet` caller then still treats
+   * the room as cold.
+   */
+  async #getTriggerSpreadsheet(): Promise<HeadlessSpreadsheet> {
+    if (this.#ss !== null) return this.#ss;
+    const ss = await this.#loadSpreadsheet();
+    this.#unhydrated.add(ss);
+    this.#ss = ss;
+    return ss;
+  }
+
   /** Build a HeadlessSpreadsheet from storage; `#getSpreadsheet` caches it. */
-  async #loadSpreadsheet(
-    uid: string | null,
-    fetchSiblings: boolean,
-  ): Promise<HeadlessSpreadsheet> {
+  async #loadSpreadsheet(): Promise<HeadlessSpreadsheet> {
+    return createSpreadsheet(await this.#readSheetSource());
+  }
+
+  async #readSheetSource(): Promise<HeadlessSpreadsheetOptions> {
     const snapshot = await readSnapshot(this.#state.storage);
     // The stored snapshot is AUTHORITATIVE on hydrate. `#appendCommand`
     // writes a freshly-serialized POST-command snapshot every time it
@@ -3466,26 +4657,128 @@ export class RoomDO implements DurableObject {
     // a cold rehydrate (new isolate, or a seeded room). Build from the
     // snapshot ALONE; only replay the log in the no-snapshot (log-only)
     // case, where there is no folded state to replay onto.
-    const ss = snapshot
-      ? createSpreadsheet({ snapshot })
-      : createSpreadsheet({ log: await this.#listPrefix(STORAGE_KEYS.logPrefix) });
-    // #ownName is set by the fetch handler on every request; when it's
-    // unset (e.g. direct construction in unit tests) we skip cross-sheet
-    // resolution so tests don't require a full env.ROOM stub.
-    if (fetchSiblings) await this.#hydrateCrossSheetRefs(ss, this.#ownName, uid);
-    return ss;
+    if (!snapshot) {
+      return { log: await this.#listPrefix(STORAGE_KEYS.logPrefix) };
+    }
+    if (!this.#hasUnsaved) return { snapshot };
+    return {
+      snapshot,
+      unsaved: (await this.#listPrefix(UNSAVED_PREFIX)).join(""),
+    };
   }
 
+  /**
+   * Load the sheet, then fetch the siblings its formulas name and apply
+   * them. During the fetch the sheet is kept in a hold of its own instead of
+   * a local variable, so the collector may take it; it is then loaded once
+   * more. The exception is a hydrate that a write has overtaken, because
+   * what storage holds by then is not what the waiting readers were cleared
+   * to see.
+   */
+  async #hydrateSpreadsheet(
+    uid: string | null,
+    isCurrent: () => boolean,
+  ): Promise<HeadlessSpreadsheet> {
+    const parked = new SheetHold<HeadlessSpreadsheet>();
+    // A command may take the parked object. Never apply the pending read's
+    // sibling results to it after that. The original source lives only as
+    // long as the parked sheet and this read; no strong reference spans I/O.
+    const sources = new WeakMap<HeadlessSpreadsheet, HeadlessSpreadsheetOptions>();
+    const parse = async (): Promise<void> => {
+      const source = await this.#readSheetSource();
+      const parsed = createSpreadsheet(source);
+      sources.set(parsed, source);
+      parked.set(parsed);
+      if (isCurrent()) this.#parked.set(parsed);
+    };
+    const sheet = async (): Promise<HeadlessSpreadsheet> => {
+      const held = parked.get();
+      if (held !== null) return isCurrent() ? held : createSpreadsheet(sources.get(held)!);
+      if (!isCurrent()) throw new HydrateOvertakenError();
+      await parse();
+      if (!isCurrent()) throw new HydrateOvertakenError();
+      return parked.get()!;
+    };
+    await parse();
+    const turn = new SiblingTurn();
+    try {
+      let refs = this.#inTurn(crossSheetRefs(await sheet()), turn);
+      if (refs === null) {
+        await turn.wait();
+        refs = crossSheetRefs(await sheet());
+      }
+      const siblings = await this.#fetchSiblings(refs, uid);
+      if (currentErrand()?.refused) throw new RoomBusyError();
+      const ss = await sheet();
+      if (refs.length > 0) applySiblingSaves(ss, refs, siblings);
+      return ss;
+    } finally {
+      turn.release();
+    }
+  }
+
+  /**
+   * Returns `refs` unless one of them is a sibling that must be fetched and
+   * `turn` is not yet granted. In that case returns null, and the caller is
+   * expected to wait for the turn and then collect the references afresh.
+   */
+  #inTurn(refs: string[], turn: SiblingTurn): string[] | null {
+    return refs.every((ref) => ref === this.#ownName) || turn.take() ? refs : null;
+  }
+
+  async #fetchSiblings(refs: readonly string[], uid: string | null): Promise<SiblingSaves> {
+    // Missing and denied references keep their ordinary unresolved result.
+    // Temporary failures must not become a cached or stored formula result.
+    let busy = false;
+    const saves = await fetchSiblingSaves(refs, async (name) => {
+      if (busy) return null;
+      const save = await this.#fetchSibling(name, uid).catch(() => {
+        busy = true;
+        return null;
+      });
+      this.#loadMs += (save?.length ?? 0) / SIBLING_CHARS_PER_MS;
+      return save;
+    }, this.#ownName);
+    if (busy) throw new SiblingBusyError();
+    return saves;
+  }
+
+  async #linked(source: string): Promise<boolean> {
+    const { parent } = await this.#getAccessMeta();
+    if (typeof parent !== 'string') {
+      return (await this.#state.storage.get<string[]>(LINKED_SOURCES))?.includes(source) === true;
+    }
+    const stub = roomStubForId(this.#env, this.#env.ROOM.idFromName(encodeRoom(parent)));
+    const res = await stub.fetch(`https://do.local/_do/source?name=${encodeURIComponent(parent)}&source=${encodeURIComponent(source)}`, {headers:{'X-EC-Link-Check':encodeRoom(parent)}});
+    await res.text();
+    if (res.status >= 500) throw new SiblingBusyError();
+    return res.status === 200;
+  }
+
+  #externalInputs = false;
   /** Fetch a sibling readable by every reader of this room. */
-  async #fetchSibling(name: string, uid: string | null): Promise<string | null> {
+  async #fetchSibling(name: string, uid: string | null, forReader = false): Promise<string | null> {
     const ownAccess = await this.#effectiveAccess(uid);
+    if (ownAccess.unavailable) throw new SiblingBusyError();
     if (!ownAccess.canRead) return null;
+    if (ownAccess.isPrivate && (await this.#shadowsPrivateRoom(name))) return null;
+    let external = false;
+    if (ownAccess.isPrivate) {
+      const meta = await this.#getAccessMeta();
+      const parent = meta.hasParent ? meta.parent : this.#ownName;
+      external = typeof parent !== 'string' || !this.#isManagedChildName(parent, name);
+      if (external) {
+        this.#externalInputs = true;
+        if (!(await this.#linked(name))) return null;
+      }
+    }
     const stub = roomStubForId(this.#env, this.#env.ROOM.idFromName(encodeRoom(name)));
-    const url = `https://do.local/_do/snapshot?name=${encodeURIComponent(name)}`;
+    const url = `https://do.local/_do/snapshot?name=${encodeURIComponent(name)}&sibling=1`;
     let res = await stub.fetch(url, {
       method: "GET",
+      headers: ownAccess.isPrivate && !external ? {'X-EC-Require-Parent':'1'} : {},
     });
-    if (res.status !== 200) {
+    if (res.status !== 200 && res.status < 500 && res.status !== 429) {
       const meta = await this.#getAccessMeta();
       const parent = meta.hasParent ? meta.parent : this.#ownName;
       if (
@@ -3494,22 +4787,34 @@ export class RoomDO implements DurableObject {
       ) {
         return null;
       }
+      if (forReader && !uid) return null;
       res = await stub.fetch(url, {
         method: "GET",
-        headers: { [PARENT_READ_HEADER]: parent },
+        // Sent encoded: workerd writes a non-ASCII header value to the log unescaped.
+        headers: forReader ? { "X-EC-Uid": uid!, "X-EC-Expected-Parent": encodeRoom(parent) } : { [PARENT_READ_HEADER]: encodeRoom(parent) },
       });
     }
+    if (res.status >= 500 || res.status === 429) throw new SiblingBusyError();
     if (res.status !== 200) return null;
     const text = await readBoundedResponseText(res);
+    if (external && text) return linkedValues(text);
     return text || null;
   }
 
-  async #hydrateCrossSheetRefs(
-    ss: HeadlessSpreadsheet,
-    ownName: string | undefined,
-    uid: string | null,
-  ): Promise<void> {
-    await hydrateCrossSheetRefs(ss, (name) => this.#fetchSibling(name, uid), ownName);
+  /**
+   * A room name is matched exactly, but SocialCalc files a loaded sheet under
+   * its lower-cased name, so a public `P.1` in the cache would be read by every
+   * formula that names the private sheet `p.1`. Private ids are always lower
+   * case (`generateRoomId`): fold `name`, drop its sheet levels, and a private
+   * root means `name` is a different room in a private one's slot. Fails closed.
+   */
+  async #shadowsPrivateRoom(name: string): Promise<boolean> {
+    const folded = name.toLowerCase();
+    if (folded === name) return false;
+    const root = folded.replace(/(?:\.[1-9]\d*)+$/, "");
+    const decision = await this.#fetchParentAccess(root, null, false, 0);
+    if (decision.unavailable) throw new SiblingBusyError();
+    return decision.isPrivate;
   }
 
   /**
@@ -3526,33 +4831,89 @@ export class RoomDO implements DurableObject {
    * round offers the siblings of the sheet in memory (if any). A section that
    * then meets a reference it was not given returns the sheet's references
    * (see `#appendCommand`); they are fetched, again outside the lock, and
-   * the section runs a second and last time.
+   * the section runs a second and last time. If the command first had to
+   * queue for its turn to fetch (`SiblingTurn`), it begins again from the
+   * first round when the turn is granted.
    *
    * The lock used to keep commands in arrival order across the fetch; the
    * queue does that now, without closing the room to its siblings.
+   *
+   * If the client's live-room share refuses a sibling, a request ends in
+   * `RoomBusyError` with nothing stored. A frame cannot be sent again, so it
+   * is applied anyway, and the sheet it left unresolved is dropped from the
+   * cache instead of being served to readers.
    */
   async #withSiblingSaves<T>(
     uid: string | null,
     section: (siblings: SiblingSaves, mayDefer: boolean) => Promise<T | string[]>,
   ): Promise<T> {
+    this.#pendingCommands++;
     const run = async (): Promise<T> => {
-      const cached = this.#ss !== null && !(this.#ss instanceof Promise) ? this.#ss : null;
-      let refs = cached?.findCrossSheetRefs(MAX_CROSS_SHEET_REFS) ?? [];
-      for (let mayDefer = true; ; mayDefer = false) {
-        const siblings = await fetchSiblingSaves(
-          refs,
-          (name) => this.#fetchSibling(name, uid),
-          this.#ownName,
-        );
-        const result = await this.#state.blockConcurrencyWhile(() => section(siblings, mayDefer));
-        if (!Array.isArray(result)) return result;
-        refs = result;
+      const turn = this.#commandTurn;
+      try {
+        // A standalone isolate also serves other rooms. Yield a queued
+        // command at the head of the FIFO, before acquiring any turn,
+        // parsed sheet or storage lock. Never split an atomic write.
+        if (liveRoomLimit(this.#env) !== null) {
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+        }
+        let refs = this.#inTurn(crossSheetRefs(this.#sheet.get()), turn);
+        for (let mayDefer = true; ; mayDefer = false) {
+          if (refs === null) {
+            await turn.wait();
+            refs = crossSheetRefs(this.#sheet.get());
+            mayDefer = true;
+          }
+          const siblings = await this.#fetchSiblings(refs, uid);
+          const errand = currentErrand();
+          if (errand?.refused && errand.kind !== "frame") {
+            this.#ss = null;
+            throw new RoomBusyError();
+          }
+          const result = await this.#withSheetLock(() => section(siblings, mayDefer).catch((error: unknown) => {
+            turn.release();
+            throw error;
+          }));
+          if (errand?.refused) this.#ss = null;
+          if (!Array.isArray(result)) {
+            return result;
+          }
+          refs = result.length > 0 ? result : null;
+        }
+      } finally {
+        this.#pendingCommands--;
+        turn.release();
       }
     };
     // `run` on both outcomes: a failed command must not stall the next.
     const done = this.#commandQueue.then(run, run);
     this.#commandQueue = done;
     return done;
+  }
+
+  /**
+   * The lock for sections whose work is sized by a client: running the engine
+   * on what it sent, or chunking and storing values as large as it chose.
+   * When an exception escapes a `blockConcurrencyWhile` callback the runtime
+   * resets the whole object, which drops every socket of the room and
+   * discards its pending requests without unwinding them, so their saves stay
+   * charged to the isolate-wide save budget until the charge times out. Here
+   * the failure is carried out of the lock as a value and thrown again once
+   * the lock is free, so that it costs the one request that caused it.
+   */
+  async #withSheetLock<T>(section: () => Promise<T>): Promise<T> {
+    const outcome = await this.#exclusive(async () => {
+      try {
+        return { value: await section() };
+      } catch (error) {
+        // Whatever the section did to the cached sheet before failing must
+        // not be seen by the next request; drop it while the lock still holds.
+        this.#ss = null;
+        return { error };
+      }
+    });
+    if ("error" in outcome) throw outcome.error;
+    return outcome.value;
   }
 
   /** Ordered list of values stored under `prefix`, sorted by key. */
@@ -3614,7 +4975,8 @@ export class RoomDO implements DurableObject {
    * (Phase 5.1). No-ops when `env.DB` is unbound (Node unit tests
    * construct the DO without Miniflare) or when the DO wasn't told
    * its own room name (legacy `/_do/*` callers that pre-date the
-   * `?name=` convention — new code always threads it).
+   * `?name=` convention — new code always threads it). Throws when D1
+   * fails, which lets the operator paths (PITR, migration) report and retry.
    */
   async #mirrorIndex(roomName: string | null, updatedAt: number): Promise<void> {
     if (!this.#env.DB || !roomName) return;
@@ -3659,6 +5021,16 @@ export class RoomDO implements DurableObject {
     }
   }
 
+  /**
+   * `#mirrorIndex` as best-effort work, for edits and room creation. By the
+   * time it runs the write is committed to this room's storage, and D1 is one
+   * database shared by every room: its failure must not take away the reply,
+   * the broadcast or the alarm. The upsert is repeated by the next write.
+   */
+  #tryMirrorIndex(roomName: string | null, updatedAt: number): Promise<void> {
+    return this.#d1(roomName, (_db, room) => this.#mirrorIndex(room, updatedAt));
+  }
+
   /** Best-effort mirror of audit rows to the durable D1 `audit_log`. */
   #mirrorAudit(roomName: string | null, rows: readonly SeqRow[]): Promise<void> {
     return this.#d1(roomName, (db, room) => appendAuditRows(db, room, rows));
@@ -3669,13 +5041,15 @@ export class RoomDO implements DurableObject {
     return this.#d1(roomName, (db, room) => appendChatRows(db, room, rows));
   }
 
-  /** Drop a room's durable `audit_log`, `chat_log`, and `cron_triggers` rows on deletion. */
-  #deleteAuditChatFromD1(roomName: string | null): Promise<void> {
-    return this.#d1(roomName, async (db, room) => {
-      await deleteAuditRows(db, room);
-      await deleteChatRows(db, room);
-      await deleteCronTriggers(db, room);
-    });
+  /**
+   * Drop a room's durable `audit_log`, `chat_log`, and `cron_triggers` rows on
+   * deletion. Each table is purged on its own, so that a delete D1 rejects
+   * for one of them still leaves the other two cleaned up.
+   */
+  async #deleteAuditChatFromD1(roomName: string | null): Promise<void> {
+    await this.#d1(roomName, deleteAuditRows);
+    await this.#d1(roomName, deleteChatRows);
+    await this.#d1(roomName, deleteCronTriggers);
   }
 
   // ─── Hooks used by future phases (chat/ecell) ──────────────────────────
@@ -3689,7 +5063,7 @@ export class RoomDO implements DurableObject {
    * D1 mirror is skipped.
    */
   async appendChat(message: string, roomName: string | null = null): Promise<number> {
-    const seq = await this.#state.blockConcurrencyWhile(async () => {
+    const seq = await this.#exclusive(async () => {
       await this.#ensureSeqs();
       const s = this.#nextChatSeq!;
       await this.#state.storage.put(chatKey(s), message);
@@ -3770,19 +5144,51 @@ export class RoomDO implements DurableObject {
    * by caching the armed state in `#alarmArmed`; the alarm handler clears
    * it before re-arming, and the very first arm reads `getAlarm()` once to
    * recover state across isolate restarts.
+   *
+   * Where one process serves every room, the room registers with the queue
+   * in `lib/housekeeping.ts` and sets no alarm. Callers hold the lock or
+   * have a broadcast still to send, so the request is not awaited here; if
+   * it fails, the next write sends another.
    */
   async #armAlarm(): Promise<void> {
     if (this.#alarmArmed) return;
+    if (this.#env.DB && this.#ownName) {
+      await this.#state.storage.put(STORAGE_KEYS.metaName, this.#ownName);
+    }
+    if (queuesHousekeeping(this.#env)) {
+      this.#alarmArmed = true;
+      this.#queueing = queueHousekeeping(this.#env, this.#state.id).catch(() => {
+        this.#alarmArmed = false;
+      });
+      this.#state.waitUntil(this.#queueing);
+      return;
+    }
     const current = await this.#state.storage.getAlarm();
     if (current !== null) {
       this.#alarmArmed = true;
       return;
     }
-    // Cadence (ms) at which the housekeeping alarm re-fires while a room stays
-    // active. One hour keeps chat-trim/TTL checks cheap without a tight loop.
-    const alarmIntervalMs = 60 * 60 * 1000;
-    await this.#state.storage.setAlarm(Date.now() + alarmIntervalMs);
+    await this.#state.storage.setAlarm(alarmSlot(this.#env, Date.now() + ALARM_INTERVAL_MS));
     this.#alarmArmed = true;
+  }
+
+  /**
+   * `POST /_do/housekeep` — a visit from the queue, standing in for the
+   * alarm. A room that was woken for it and is otherwise unused unloads
+   * straight away.
+   */
+  async #postHousekeep(): Promise<Response> {
+    const woken = this.#wokenOnLoan;
+    this.#wokenOnLoan = false;
+    await this.#alarm(true);
+    await this.#state.storage.sync();
+    // In a timer, so that the answer reaches the queue before the abort.
+    setTimeout(() => {
+      const unused = endHousekeepingLoan(this.#state.id) && this.#peers().length === 0;
+      if (woken && unused) this.#state.abort("Housekeeping done");
+      else noteRoomAwake(this.#env, this.#state.id);
+    }, 0);
+    return new Response(null, { status: 204 });
   }
 
   /**
@@ -3794,8 +5200,8 @@ export class RoomDO implements DurableObject {
    *   (b) TTL / `--expire`: when `ETHERCALC_EXPIRE` is set and the room
    *       hasn't been touched within the TTL, wipe it (same hammer as
    *       `DELETE /_do/all`, minus the `_formdata` sibling cascade). A
-   *       room with stored keys but no `meta:updated_at` (chat / cursors
-   *       only) gets its TTL started here.
+   *       room with stored keys but no `meta:updated_at` (chat / cursors /
+   *       uncommitted append reservations only) gets its TTL started here.
    *
    * Re-arm gate (idle rooms must go fully dormant — no hourly wake):
    *   re-arm ONLY when at least one of:
@@ -3808,9 +5214,15 @@ export class RoomDO implements DurableObject {
    *   next mutation resumes the cadence (invariant: every storage write
    *   that should keep the room "active" calls `#armAlarm` — see
    *   `#appendCommand`, `appendChat`, `#putEcellCapped`, `#putSnapshot`,
-   *   `#postSeed`, `#postInstall`, `#postPitrTouch`).
+   *   `#postSeed`, `#postInstall`, `#postPitrTouch`, `#postImportAppendToc`).
    */
-  async alarm(): Promise<void> {
+  alarm(): Promise<void> {
+    return withLoggableErrors(() => this.#alarm());
+  }
+
+  async #alarm(onLoan = false): Promise<void> {
+    if (isHousekeepingQueue(this.#env, this.#state.id)) return this.#queue.run();
+    if (!onLoan) noteRoomAwake(this.#env, this.#state.id);
     this.#alarmArmed = false;
     // (b) TTL expiry — if configured and the room is stale, drop it and
     // do NOT re-arm (the room is gone).
@@ -3818,20 +5230,28 @@ export class RoomDO implements DurableObject {
     if (ttlMs !== null) {
       const updatedAt = await this.#state.storage.get<number>(STORAGE_KEYS.metaUpdatedAt);
       if (typeof updatedAt !== "number") {
-        // Chat and cursor writes arm this alarm without a snapshot write, so
-        // a room holding nothing else has no timestamp. Start its TTL here
-        // instead of reading "no timestamp" as "never stale". An empty room
-        // stays empty: any key would make it occupied.
+        // Chat, cursor and append-reservation writes arm this alarm without
+        // a snapshot write, so a room holding nothing else has no timestamp.
+        // Start its TTL here instead of reading "no timestamp" as "never
+        // stale". An empty room stays empty: any key would make it occupied.
         // Stryker disable next-line ObjectLiteral : removing `limit: 1` reads
-        // more keys but cannot change the only observed predicate, `size > 0`.
-        if ((await this.#state.storage.list({ limit: 1 })).size > 0) {
-          await this.#state.storage.put(STORAGE_KEYS.metaUpdatedAt, Date.now());
-        }
+        // more keys but cannot change the only observed predicate, `size === 0`.
+        if ((await this.#state.storage.list({ limit: 1 })).size === 0) return;
+        await this.#state.storage.put(STORAGE_KEYS.metaUpdatedAt, Date.now());
       } else if (Date.now() - updatedAt >= ttlMs) {
         // Expire this room only. `meta:updated_at` says nothing about the
         // `_formdata` sibling, which `submitform` keeps writing without
         // touching the form; the sibling expires on its own alarm.
-        await this.#deleteAllAndUnindex(this.#ownName ?? null);
+        // Rooms last written before `meta:name` was introduced fall back to
+        // `id.name`, which is `encodeRoom(name)` and which the runtime
+        // leaves out when it is longer than 1024 bytes.
+        const idName = this.#state.id.name;
+        await this.#deleteAllAndUnindex(
+          this.#ownName ??
+            (await this.#state.storage.get<string>(STORAGE_KEYS.metaName)) ??
+            (idName === undefined ? null : decodeRoom(idName)),
+          true,
+        );
         return;
       }
     }
@@ -3842,11 +5262,19 @@ export class RoomDO implements DurableObject {
     // Invariant: write paths call `#armAlarm()`; this gate only decides
     // whether the idle cadence continues. See method doc above for the
     // three re-arm conditions.
-    const hasSockets = this.#state.getWebSockets().length > 0;
+    const hasSockets = this.#peers().length > 0;
     const ttlConfigured = ttlMs !== null;
     const trimmed = chatTrimmed || auditTrimmed;
     if (hasSockets || ttlConfigured || trimmed) {
-      await this.#armAlarm();
+      if (queuesHousekeeping(this.#env)) {
+        await this.#armAlarm();
+        await this.#queueing;
+        return;
+      }
+      // Set the alarm directly instead of via `#armAlarm()`, which could
+      // write `meta:name` into an empty room (making it occupied) and would
+      // mark this instance armed, so its next write would not store the name.
+      await this.#state.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
     }
   }
 

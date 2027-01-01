@@ -7,13 +7,16 @@
  */
 /* istanbul ignore file */
 import { MAX_WS_FRAME_CHARS } from '@ethercalc/shared/messages';
+import { withImportCapacity } from './lib/import-capacity.ts';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 
 import { websocketAuthority } from './lib/csp.ts';
-import { RoomBusyError, doUnavailableResponse } from './lib/do-dispatch.ts';
+import { recountRoomSockets, RoomBusyError, doUnavailableResponse } from './lib/do-dispatch.ts';
+import { logText, withLoggableErrors } from './lib/log-text.ts';
+import { asErrand, requestClient } from './lib/live-rooms.ts';
 import {
   isIndexablePath,
   ROBOTS_NOINDEX,
@@ -31,9 +34,11 @@ import {
   isRoomCreationRoute,
   roomCreateLimitFromEnv,
 } from './lib/room-create-limit.ts';
+import { getFreshSessionPrincipal } from './lib/session-middleware.ts';
 import { parseSessionCookie } from './lib/session.ts';
 import { core as sheetCore } from './lib/sheet-core.ts';
 import { sandstormBlocksMutation } from './lib/sandstorm-access.ts';
+import { disableSplitCache } from './lib/uncached-split.ts';
 import { registerAuth } from './routes/auth.ts';
 import { registerAssets, registerRoomCatchAll, serveAsset } from './routes/assets.ts';
 import { registerExports } from './routes/exports.ts';
@@ -50,6 +55,9 @@ import type { EtherCalcHonoEnv } from './env.ts';
 export { RoomDO } from './room.ts';
 export { AuthDO } from './auth-do.ts';
 export { scheduled } from './scheduled.ts';
+
+// Once per isolate, which the Durable Objects share with the Worker.
+disableSplitCache();
 
 /**
  * Build the root Hono app. Exported for tests so they can construct it
@@ -72,12 +80,30 @@ const roomCreateStore = createRoomCreateStore();
 export function buildApp(): Hono<EtherCalcHonoEnv> {
   const app = new Hono<EtherCalcHonoEnv>();
   // Hono's default error handling, except that an unreachable RoomDO
-  // (`DoUnavailableError` from `doFetch`) is a retryable 503, not a 500.
+  // (`DoUnavailableError` from `doFetch`) is a retryable 503, not a 500, and
+  // that the error is escaped and bounded for the log: it may quote the request.
   app.onError((err, c) => {
     if (err instanceof HTTPException) return err.getResponse();
     // A room the live-room budget refused is load shedding, not a fault.
-    if (!(err instanceof RoomBusyError)) console.error(err);
+    if (!(err instanceof RoomBusyError)) {
+      console.error(logText(err.stack ?? String(err)));
+      if (err.cause !== undefined) {
+        const cause = err.cause;
+        console.error('Caused by:', logText(cause instanceof Error && cause.stack ? cause.stack : String(cause)));
+      }
+    }
     return doUnavailableResponse(err) ?? c.text('Internal Server Error', 500);
+  });
+  app.use('*', async (c, next) => {
+    // `cors()` copies this list of header names into its answer, and workerd
+    // writes a non-ASCII header value to the log unescaped.
+    if (/[^\t\x20-\x7e]/.test(c.req.header('Access-Control-Request-Headers') ?? '')) {
+      return c.text('Bad Request', 400);
+    }
+    // Only an `Error` reaches `onError`; Hono leaves any other thrown value
+    // to the runtime, and SheetJS and SocialCalc throw bare strings too.
+    for (const ping of recountRoomSockets(c.env)) c.executionCtx.waitUntil(ping);
+    await withLoggableErrors(next);
   });
   // APIs remain CORS-friendly for external embeds and dashboards.
   app.use('*', cors());
@@ -115,6 +141,8 @@ export function buildApp(): Hono<EtherCalcHonoEnv> {
       "base-uri 'self'",
       "form-action 'self'",
     ];
+    // Without the cookie the page may still be embedded; from then on the
+    // clients themselves keep that frame signed out (shared `framing.ts`).
     if (hasSession) csp.push("frame-ancestors 'self'");
     if (secureTransport) csp.push('upgrade-insecure-requests');
     if (!hasRouteCsp) c.header('Content-Security-Policy', csp.join('; '));
@@ -214,7 +242,7 @@ export function buildApp(): Hono<EtherCalcHonoEnv> {
       return;
     }
     const result = rateLimitStore.consume(
-      clientIpFromHeaders(c.req.raw.headers),
+      clientIpFromHeaders(c.req.raw.headers, c.env),
       config,
     );
     if (!result.allowed) {
@@ -235,7 +263,7 @@ export function buildApp(): Hono<EtherCalcHonoEnv> {
       return;
     }
     const result = roomCreateStore.consume(
-      clientIpFromHeaders(c.req.raw.headers),
+      clientIpFromHeaders(c.req.raw.headers, c.env),
       config,
     );
     if (!result.allowed) {
@@ -243,6 +271,14 @@ export function buildApp(): Hono<EtherCalcHonoEnv> {
       return c.text('Too Many Requests', 429);
     }
     await next();
+  });
+  // The rooms a request wakes count against the live-room share of its client.
+  app.use('*', (c, next) => {
+    const client = requestClient(c.env, c.req.raw.headers);
+    if (client === undefined) return next();
+    const reads = c.req.method === 'GET' || c.req.method === 'HEAD';
+    const kind = c.req.header('Upgrade') ? 'upgrade' : reads ? 'read' : 'write';
+    return asErrand({ client, kind, principal: () => getFreshSessionPrincipal(c) }, next);
   });
   // SH-6: Sandstorm viewer role — block mutations without `modify`.
   app.use('*', async (c, next) => {
@@ -257,6 +293,27 @@ export function buildApp(): Hono<EtherCalcHonoEnv> {
       return c.text('Forbidden', 403);
     }
     await next();
+  });
+  // The same converter is reached via raw sheets, command POSTs and
+  // workbook replace/append. Admit it before reading even a chunked body.
+  app.use('*', (c, next) => {
+    const { method, path } = c.req;
+    if ((method === 'GET' || method === 'POST') && path.startsWith('/_from/')) {
+      return withImportCapacity(next, 'append', c.req.raw.signal);
+    }
+    if (method === 'PUT' && path.startsWith('/_migrate/')) {
+      return withImportCapacity(next, 'csv', c.req.raw.signal);
+    }
+    if (method !== 'PUT' && method !== 'POST') return next();
+    const single = /^\/_\/[^/]+$/.test(path);
+    if (single && method === 'POST') {
+      const type = (c.req.header('content-type') ?? '').split(';', 1)[0]!.trim().toLowerCase();
+      if (type === 'text/csv') return withImportCapacity(next, 'csv', c.req.raw.signal);
+      if (type !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' &&
+          type !== 'application/vnd.oasis.opendocument.spreadsheet') return next();
+    } else if (!single && path !== '/_' && !/^\/_\/(?:=|%3d)[^/]+\/[^/]+$/i.test(path) &&
+               !/^\/(?:=|%3d)[^/]+$/i.test(path)) return next();
+    return withImportCapacity(next, method === 'POST' && path !== '/_' ? 'append' : 'replace', c.req.raw.signal);
   });
   // Bound every public buffering path before its route reads the body.
   // General snapshots and workbook imports may use 25 MiB; ordinary command

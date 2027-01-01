@@ -17,7 +17,8 @@
 #   3. Run until Sandstorm signals exit, then shut the worker down
 #      cleanly so DO storage gets a chance to flush.
 #
-# The one-shot migrator and its temporary workerd share a fresh bearer.
+# The one-shot migrator and its temporary workerd share a fresh bearer
+# and talk over a loopback port that the bridge does not forward.
 # Normal grain operation runs workerd without the bearer.
 set -euo pipefail
 
@@ -60,21 +61,28 @@ fi
 # Every awake room holds three file descriptors (config.capnp:
 # durableObjectStorage) and workerd exits when accept() finds none left.
 # Take all the hard limit allows, then tell the Worker how many rooms fit:
-# nine tenths of the descriptors, three per room.
+# eight for every 29 descriptors. The rooms use 24 of those, the Worker
+# grants WebSockets three more, and the last two cover workerd's own files
+# and the requests in flight. At 1024 the WebSockets' part is larger than
+# the number of connections deploy/nginx allows a single address.
 ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || true
 if [ -z "${ETHERCALC_LIVE_ROOM_LIMIT:-}" ]; then
   nofile="$(ulimit -Sn)"
   if [ "$nofile" = "unlimited" ]; then nofile=1048576; fi
-  export ETHERCALC_LIVE_ROOM_LIMIT="$(( nofile * 3 / 10 ))"
+  export ETHERCALC_LIVE_ROOM_LIMIT="$(( nofile * 8 / 29 ))"
 fi
 
 WORKER_PID=""
+# The migration worker stays off the bridge's 33411, so users cannot reach
+# it and the bridge goes on waiting for its port until the data is seeded.
+MIGRATE_ADDR="127.0.0.1:33412"
 
 start_workerd() {
   local migrate_token="${1:-}"
-  local -a extra_env=()
+  local -a extra_env=() extra_args=()
   if [ -n "$migrate_token" ]; then
     extra_env+=(ETHERCALC_MIGRATE_TOKEN="$migrate_token")
+    extra_args+=(--socket-addr "http=$MIGRATE_ADDR")
   fi
   # sandstorm.capnp = config.capnp plus the V8 flags Sandstorm's seccomp
   # filter needs (see the comment in that file).
@@ -83,6 +91,7 @@ start_workerd() {
     "$APP_DIR/packages/worker/workerd/sandstorm.capnp" \
     -ddo="/var/do-storage" \
     -dassets="$APP_DIR/assets" \
+    "${extra_args[@]}" \
     &
   WORKER_PID=$!
 }
@@ -90,6 +99,14 @@ start_workerd() {
 stop_workerd() {
   if [ -n "$WORKER_PID" ]; then
     kill -TERM "$WORKER_PID" 2>/dev/null || true
+    # After SIGTERM workerd drains its connections before it exits, and an
+    # idle WebSocket never drains: its peer decides when it closes. Give it
+    # five seconds, then kill; acknowledged writes are already on disk.
+    for _ in $(seq 1 50); do
+      kill -0 "$WORKER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$WORKER_PID" 2>/dev/null || true
     wait "$WORKER_PID" 2>/dev/null || true
     WORKER_PID=""
   fi
@@ -101,7 +118,7 @@ trap 'stop_workerd; exit 0' TERM INT
 
 wait_for_health() {
   for _ in $(seq 1 60); do
-    if curl -sf http://127.0.0.1:33411/_health > /dev/null 2>&1; then
+    if curl -sf "http://$MIGRATE_ADDR/_health" > /dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -139,7 +156,7 @@ if [ ! -f /var/.migrated ]; then
     wait_for_health
     if ETHERCALC_MIGRATE_TOKEN="$MIGRATE_TOKEN" "$NODE_BIN" "$MIGRATOR" \
         --source "$LEGACY_SOURCE" \
-        --target http://127.0.0.1:33411; then
+        --target "http://$MIGRATE_ADDR"; then
       echo "run_grain: legacy migration complete" >&2
       touch /var/.migrated
     else

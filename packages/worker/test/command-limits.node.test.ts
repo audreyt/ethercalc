@@ -65,6 +65,12 @@ describe('isCommandBatchWithinLimits', () => {
     expect(isCommandBatchWithinLimits('set sheet lastcol 702.5')).toBe(false);
     expect(isCommandBatchWithinLimits('set sheet usermaxcol -1')).toBe(false);
     expect(isCommandBatchWithinLimits('set sheet lastrow')).toBe(false);
+    // The engine takes its number from the whole remainder: 5000 in each case.
+    for (const attribute of ['lastcol', 'lastrow', 'usermaxcol', 'usermaxrow']) {
+      for (const blank of ['\t', '\r', '\u00a0']) {
+        expect(isCommandBatchWithinLimits(`set sheet ${attribute} ${blank} 5000`), attribute).toBe(false);
+      }
+    }
     expect(
       isCommandBatchWithinLimits(`pane row ${MAX_SOCIALCALC_ROW + 1}`),
     ).toBe(false);
@@ -448,9 +454,8 @@ describe('isCommandBatchWithinLimits', () => {
   });
 
   it('keeps a reported size beyond the addressable maximum instead of resetting it', () => {
-    // `movepaste A1:B1 ZZ1` leaves SocialCalc with lastcol 703, and its
-    // structural loops run to that column. The next batch must be judged
-    // against 703 columns, not against a one-column sheet.
+    // Whatever lastcol SocialCalc reports is how far its structural loops run,
+    // so a 703-column sheet is judged as 703 columns wide and not as one.
     expect(isCommandBatchWithinLimits('movepaste A1:B1 ZZ1 all')).toBe(true);
     const pastZZ = { rows: 1, columns: MAX_SOCIALCALC_COL + 1 };
     const grow = 'set sheet lastrow 100000\ninsertrow A1';
@@ -1129,6 +1134,7 @@ describe('isSnapshotWithinSheetLimits', () => {
   });
 
   it('counts the declared area and named ranges a stored save holds', () => {
+    expect(storedSnapshotEntries("cell:A1:t:note\rname:part\nsheet:c:1:r:1")).toBe(1);
     expect(storedSnapshotEntries('')).toBe(0);
     expect(storedSnapshotEntries('sheet:')).toBe(0);
     expect(storedSnapshotEntries('sheet:c:3:r:4')).toBe(12);

@@ -38,6 +38,7 @@ import '@m3e/icons/outlined/person';
 // need this file.
 import './ui.css';
 
+import { frameAwareFetch } from '@ethercalc/shared';
 import type { M3eDialogElement } from '@m3e/web/dialog';
 
 import {
@@ -46,21 +47,26 @@ import {
   decideMount,
   logout,
   newPrivateSheet,
+  pageWindow,
   type PasskeyLogicHost,
   type RoomAccessVerdict,
   register,
   roomAccess,
   roomEditLocation,
   signIn,
+  strayFrame,
   type WhoamiState,
   whoami,
 } from './logic.ts';
 
 function createHost(): PasskeyLogicHost {
   return {
-    fetch: window.fetch.bind(window),
+    fetch: frameAwareFetch(window),
     navigator: window.navigator,
-    location: window.location,
+    location: {
+      pathname: window.location.pathname,
+      assign: (url) => pageWindow(window).location.assign(url),
+    },
   };
 }
 
@@ -414,6 +420,26 @@ function mountRoomAccess(
       contextActions.push({ label: 'Make a private copy', run: () => copyToPrivate(host, room) });
     } else if (verdict?.canWrite) {
       contextActions.push({ label: 'Sheet access', run: () => showSheetAccessDialog() });
+      const book = currentRoom(pageWindow(window).location.pathname);
+      const destination = book?.startsWith('=') ? book.slice(1) : room;
+      for (const allow of [true, false]) {
+        contextActions.push({
+          label: allow ? 'Link public values…' : 'Unlink public values…',
+          run: async () => {
+            const source = window.prompt('Public sheet name (not a URL)')?.trim();
+            if (!source) return;
+            const message = allow
+              ? `Allow ${destination} to use saved values from ${source}? Anyone who can edit that public sheet can change these values. They refresh on read or recalculation.`
+              : `Stop loading ${source} in ${destination}? This does not erase values already copied.`;
+            if (!window.confirm(message)) return;
+            const result = await host.fetch(`/_/${encodeURIComponent(destination)}/source/${encodeURIComponent(source)}`, {
+              method: allow ? 'POST' : 'DELETE',
+            });
+            if (!result.ok) return showNotice(await result.text());
+            showNotice('Link updated. Recalculate or reopen the sheet to refresh existing cells.');
+          },
+        });
+      }
     }
     trigger = buildAccountMenu(host, 'avatar', contextActions);
   } else {
@@ -518,6 +544,13 @@ async function mount(): Promise<void> {
   }
 
   const verdict = await roomAccess(host, room);
+  const stray = verdict?.isPrivate ? strayFrame(window) : null;
+  if (stray) {
+    // A private room sitting in a page that is not its own, by whatever route,
+    // takes over the page first; no `Private` chrome is drawn inside the frame.
+    pageWindow(window).location.replace(stray.location.href);
+    return;
+  }
   const decision = decideMount(room, verdict);
   if (!decision || decision.kind === 'landing') return;
   if (decision.kind === 'private-denied') {

@@ -4,6 +4,9 @@
  * `ETHERCALC_RATELIMIT` bucket — creation paths get a stricter default.
  */
 
+import { isTemplateFormPath } from './clone-navigation.ts';
+import { tryDecodeURIComponent } from 'hono/utils/url';
+
 import {
   createRateLimitStore,
   type RateLimitConfig,
@@ -104,11 +107,28 @@ export function isRoomCreationRoute(method: string, pathname: string): boolean {
   if (method === 'POST' && /^\/_from\/[^/]+\/private$/.test(pathname)) {
     return true;
   }
-  if (isGet && /^\/[^/]+\/form$/.test(pathname)) return true;
+  if (isGet && isTemplateFormPath(pathname)) return true;
+  // `routes/multi-import.ts` picks the workbook routes out of `c.req.param()`,
+  // where every segment has been percent-decoded one time more than in
+  // `c.req.path`, and it compares the format without regard to case. Match on
+  // that same view. A decoded `/` is re-escaped so it cannot split a segment.
+  const workbookPath = pathname
+    .split('/')
+    .map((segment) => tryDecodeURIComponent(segment).replaceAll('/', '%2F'))
+    .join('/')
+    .toLowerCase();
   if (
     method === 'PUT' &&
-    (/^\/=[^/]+\.(?:xlsx|ods|fods)$/.test(pathname) ||
-      /^\/_\/=[^/]+\/(?:xlsx|ods|fods)$/.test(pathname))
+    (/^\/=[^/]+\.(?:xlsx|ods|fods)$/.test(workbookPath) ||
+      /^\/_\/=[^/]+\/(?:xlsx|ods|fods)$/.test(workbookPath))
+  ) {
+    return true;
+  }
+  // Appending to a workbook creates one child room for each imported sheet.
+  if (
+    method === 'POST' &&
+    (/^\/=[^/]+\.(?:xlsx|ods|fods|csv|tsv|txt|socialcalc)$/.test(workbookPath) ||
+      /^\/_\/=[^/]+\/(?:xlsx|ods|fods|csv|tsv|txt|socialcalc)$/.test(workbookPath))
   ) {
     return true;
   }

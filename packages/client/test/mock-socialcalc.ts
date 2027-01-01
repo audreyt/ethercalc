@@ -32,7 +32,6 @@ export function makeSocialCalc(): SocialCalcGlobal {
     GetEditorCellElement: (_e, _r, _c): CellElement | undefined => ({
       element: { className: '' },
     }),
-    RecalcLoadedSheet: () => {},
     EditorSheetStatusCallback: () => {},
   };
   return sc;

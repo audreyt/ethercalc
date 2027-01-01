@@ -40,7 +40,7 @@ import { buildFormPartPath } from "../handlers/static-form.ts";
 import { buildRoomEntry, buildTemplateFormRedirect } from "../handlers/room-entry.ts";
 import { computeAuth } from "../lib/auth.ts";
 import { allowsCloneNavigation } from "../lib/clone-navigation.ts";
-import { doFetch } from "../lib/do-dispatch.ts";
+import { doFetch, unavailableResponse } from "../lib/do-dispatch.ts";
 import { isViewerRequest } from "../lib/live-rooms.ts";
 import { getSessionPrincipal } from "../lib/session-middleware.ts";
 import { encodeRoom, encodeRoomPath, generateRoomId } from "../lib/room-name.ts";
@@ -108,7 +108,11 @@ export async function serveAsset(env: Env, pathname: string): Promise<Response> 
       headers: { "Content-Type": "text/plain; charset=utf-8" },
     });
   }
-  if (decodedPath.toLowerCase().endsWith(".map")) {
+  // `pathname` is decoded request text that gets parsed as a URL below. The
+  // parser stops at `?` or `#`, treats `\` as `/`, discards controls and
+  // spaces and folds `.`/`..` segments, and DiskDirectory skips a trailing
+  // `/`: refuse anything that would fetch an asset the request did not name.
+  if (/[\\?#\u0000-\u0020]|\/\.\.?(?:\/|$)|\.map\/*$/i.test(decodedPath)) {
     return new Response("Not Found", {
       status: 404,
       headers: { "Content-Type": "text/plain; charset=utf-8" },
@@ -153,7 +157,7 @@ async function getWorkbookKind(
       return body.kind;
     }
   } catch {
-    // A failed classifier must not break the deployment root.
+    // No answer is "unknown"; the root handler decides what that permits.
   }
   return "unknown";
 }
@@ -180,7 +184,7 @@ export function registerAssets(app: Hono<EtherCalcHonoEnv>): void {
       const basepath = c.env.BASEPATH ?? "";
       const explicitlyMulti = defaultRoom.startsWith("=");
       const room = explicitlyMulti ? defaultRoom.slice(1) : defaultRoom;
-      const viewer = isViewerRequest(c.env, c.req.raw.headers, null);
+      const viewer = await isViewerRequest(c.env, c.req.raw, null, room);
       let targetRoom = room;
       let multi = explicitlyMulti;
       if (!multi) {
@@ -189,11 +193,15 @@ export function registerAssets(app: Hono<EtherCalcHonoEnv>): void {
 
         // Rewrite releases before #838 stored new Sandstorm grains in
         // `sheet1`. If the restored `sheet` default is absent, keep opening
-        // that existing room so an upgrade never hides user data.
-        if (kind === "absent" && isSandstormEnforced(c.env)) {
+        // that existing room so an upgrade never hides user data. Opening an
+        // absent `sheet` as an editor creates it, and from then on this
+        // fallback is never taken again. So a check that failed must not
+        // settle which room to open: answer 503 and let the client retry.
+        if ((kind === "absent" || kind === "unknown") && isSandstormEnforced(c.env)) {
           const fallbackRoom = `${room}1`;
           const fallbackKind = await getWorkbookKind(c.env, fallbackRoom, viewer);
-          if (fallbackKind === "single" || fallbackKind === "multi") {
+          if (fallbackKind !== "absent") {
+            if (kind === "unknown" || fallbackKind === "unknown") return unavailableResponse();
             targetRoom = fallbackRoom;
             multi = fallbackKind === "multi";
           }
@@ -245,7 +253,7 @@ export function registerAssets(app: Hono<EtherCalcHonoEnv>): void {
   // `/l10n/:lang.json` — curated per-locale bundles. Explicitly registered
   // so Hono doesn't treat the path segment as the `/:room` entry page.
   // Any lang file missing from `assets/l10n/` yields a 404 from ASSETS.
-  app.get("/l10n/:lang{.+\\.json}", async (c) => {
+  app.get("/l10n/:lang{[^/]+\\.json}", async (c) => {
     const lang = c.req.param("lang");
     return serveAsset(c.env, `/l10n/${lang}`);
   });
@@ -270,10 +278,10 @@ export function registerAssets(app: Hono<EtherCalcHonoEnv>): void {
   // `/static/form<part>.js` — literal-colon segment route (§7 item 26).
   // Hono's trie splits on `/`, so `form:part.js` (the legacy syntax from
   // zappa/express) isn't recognized as a param; we instead register a
-  // constrained segment `:file{form.+\.js}` that captures the whole
+  // constrained segment `:file{form[^/]+\.js}` that captures the whole
   // filename and then peel off the `form`/`.js` wrappers ourselves.
   // `buildFormPartPath` does the extraction + rebuild.
-  app.get("/static/:file{form.+\\.js}", async (c) => {
+  app.get("/static/:file{form[^/]+\\.js}", async (c) => {
     const file = c.req.param("file");
     const part = file.slice("form".length, -".js".length);
     const target = buildFormPartPath(part);
@@ -292,10 +300,19 @@ export function registerAssets(app: Hono<EtherCalcHonoEnv>): void {
   // `/:template/form` — duplicate template snapshot into `<template>_<id>`
   // and redirect to `/app` (legacy main.ls:287-293).
   app.get("/:template/form", async (c) => {
-    if (!allowsCloneNavigation(c.req.header("Sec-Fetch-Site"), c.req.header("Sec-Fetch-Mode"))) {
+    if (
+      !allowsCloneNavigation(
+        c.req.header("Sec-Fetch-Site"),
+        c.req.header("Sec-Fetch-Mode"),
+        c.req.header("Sec-Purpose") ?? c.req.header("Purpose"),
+        c.req.header("Origin"),
+      )
+    ) {
+      // `no-store`: the browser must not serve this refusal of a prefetch
+      // to the real navigation that may follow it.
       return new Response("Forbidden", {
         status: 403,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
     const template = c.req.param("template") ?? "";
@@ -353,21 +370,26 @@ export function registerAssets(app: Hono<EtherCalcHonoEnv>): void {
 export function registerRoomCatchAll(app: Hono<EtherCalcHonoEnv>): void {
   app.get("/:room", async (c) => {
     const roomParam = c.req.param("room") ?? "";
-    const authQuery = c.req.query("auth");
+    // Parse the query exactly as the page's `parseQuery` does. The gate
+    // below is only as good as the agreement between the `auth` / `view` /
+    // `app` seen here and the ones the served page will act on.
+    const query = new URL(c.req.url).searchParams;
+    const authQuery = query.get("auth") ?? undefined;
     // `view=1` is terminal: it initializes SpreadsheetViewer, so
     // re-probing a private room here would redirect `/:room/view` back to
     // itself forever. App mode remains capability-checked because its
     // form-data surface is intentionally interactive.
-    const viewerMode = c.req.query("view") !== undefined;
+    const viewerMode = query.has("view");
     if (!viewerMode) {
       const principal = await getSessionPrincipal(c);
+      // The workbook page `/=book` keeps its data in the TOC room `book`; ask that room.
       const accessRes = await doFetch(
         c.env,
-        roomParam,
+        roomParam.replace(/^=/, ""),
         "/_do/access",
         {},
         principal,
-        isViewerRequest(c.env, c.req.raw.headers, principal),
+        await isViewerRequest(c.env, c.req.raw, principal, roomParam),
       );
       const access: unknown = accessRes.ok ? await accessRes.json().catch(() => null) : null;
       let redirectMode: "edit" | "view" | null = null;
@@ -378,7 +400,7 @@ export function registerRoomCatchAll(app: Hono<EtherCalcHonoEnv>): void {
         "canRead" in access &&
         "canWrite" in access
       ) {
-        if (access.isPrivate === true && c.req.query("app") !== undefined) {
+        if (access.isPrivate === true && query.has("app")) {
           // `submitform` writes through a `<room>_formdata` sibling. Phase A
           // creates ACL metadata only for the main room, so private app mode
           // would declassify submissions into its public sibling.

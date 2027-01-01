@@ -1,6 +1,6 @@
 {
   "name": "ethercalc",
-  "version": "0.20261227.0",
+  "version": "0.20270101.0",
   "description": "Multi-User Spreadsheet Server — TypeScript rewrite (Cloudflare fullstack)",
   "homepage": "http://ethercalc.net/",
   "author": "Audrey Tang <audreyt@audreyt.org>",
@@ -142,5 +142,9 @@
     "vitest": "4.1.10",
     "vite-plus": "0.2.4"
   },
-  "packageManager": "bun@1.3.14"
+  "packageManager": "bun@1.3.14",
+  "patchedDependencies": {
+    "@e965/xlsx@0.20.3": "third-party/patches/@e965%2Fxlsx@0.20.3.patch",
+    "miniflare@4.20260714.0": "third-party/patches/miniflare@4.20260714.0.patch"
+  }
 }

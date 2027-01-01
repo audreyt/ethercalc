@@ -86,7 +86,7 @@ describe('rateLimitConfigFromEnv', () => {
 describe('clientIpFromHeaders', () => {
   it('returns a trimmed CF-Connecting-IP when present', () => {
     const headers = new Headers({ 'CF-Connecting-IP': '203.0.113.1' });
-    expect(clientIpFromHeaders(headers)).toBe('203.0.113.1');
+    expect(clientIpFromHeaders(headers, {})).toBe('203.0.113.1');
   });
 
   it('prefers CF-Connecting-IP over X-Forwarded-For', () => {
@@ -94,18 +94,18 @@ describe('clientIpFromHeaders', () => {
       'CF-Connecting-IP': ' 203.0.113.1 ',
       'X-Forwarded-For': '198.51.100.2, 203.0.113.9',
     });
-    expect(clientIpFromHeaders(headers)).toBe('203.0.113.1');
+    expect(clientIpFromHeaders(headers, {})).toBe('203.0.113.1');
   });
 
   it('uses the rightmost X-Forwarded-For hop when CF header is absent', () => {
     const headers = new Headers({
       'X-Forwarded-For': '198.51.100.2, 203.0.113.9',
     });
-    expect(clientIpFromHeaders(headers)).toBe('203.0.113.9');
+    expect(clientIpFromHeaders(headers, {})).toBe('203.0.113.9');
   });
 
   it('falls back to unknown when no client IP headers are present', () => {
-    expect(clientIpFromHeaders(new Headers())).toBe('unknown');
+    expect(clientIpFromHeaders(new Headers(), {})).toBe('unknown');
   });
 
   it('skips blank CF-Connecting-IP and uses X-Forwarded-For', () => {
@@ -113,16 +113,16 @@ describe('clientIpFromHeaders', () => {
       'CF-Connecting-IP': '   ',
       'X-Forwarded-For': '10.0.0.1',
     });
-    expect(clientIpFromHeaders(headers)).toBe('10.0.0.1');
+    expect(clientIpFromHeaders(headers, {})).toBe('10.0.0.1');
   });
 
-  it('trims the selected forwarded hop', () => { expect(clientIpFromHeaders(new Headers({'X-Forwarded-For': '198.51.100.2, 203.0.113.9 ' }))).toBe('203.0.113.9'); });
+  it('trims the selected forwarded hop', () => { expect(clientIpFromHeaders(new Headers({'X-Forwarded-For': '198.51.100.2, 203.0.113.9 ' }), {})).toBe('203.0.113.9'); });
 
   it('falls back to unknown when X-Forwarded-For has no client hop', () => {
     const headers = new Headers({
       'X-Forwarded-For': ' , ',
     });
-    expect(clientIpFromHeaders(headers)).toBe('unknown');
+    expect(clientIpFromHeaders(headers, {})).toBe('unknown');
   });
 
   it.each([
@@ -130,7 +130,46 @@ describe('clientIpFromHeaders', () => {
     ['CF-Connecting-IP', '1'.repeat(65)],
     ['X-Forwarded-For', 'unknown'],
   ])('rejects malformed %s values', (name, value) => {
-    expect(clientIpFromHeaders(new Headers({ [name]: value }))).toBe('unknown');
+    expect(clientIpFromHeaders(new Headers({ [name]: value }), {})).toBe('unknown');
+  });
+
+  describe.each([null, '', '0', 'fallback'])('with the trust flag %j', (flag) => {
+    it.each([
+      ['198.51.100.2, 203.0.113.9', '203.0.113.9'],
+      ['unix:', 'unknown'],
+      ['', 'unknown'],
+    ])('keeps a sent CF-Connecting-IP from replacing X-Forwarded-For %j', (forwarded, ip) => {
+      const headers = new Headers({
+        'CF-Connecting-IP': '10.0.0.1',
+        'X-Forwarded-For': forwarded,
+      });
+      expect(
+        clientIpFromHeaders(headers, { ETHERCALC_TRUST_CF_CONNECTING_IP: flag }),
+      ).toBe(ip);
+    });
+  });
+
+  it.each([
+    [null, 'unknown'],
+    ['', 'unknown'],
+    ['0', 'unknown'],
+    ['fallback', '10.0.0.1'],
+    ['1', '10.0.0.1'],
+  ])('with the trust flag %j, reads a CF-Connecting-IP sent alone as %s', (flag, ip) => {
+    const headers = new Headers({ 'CF-Connecting-IP': '10.0.0.1' });
+    expect(
+      clientIpFromHeaders(headers, { ETHERCALC_TRUST_CF_CONNECTING_IP: flag }),
+    ).toBe(ip);
+  });
+
+  it('puts CF-Connecting-IP first again once a self-host opts in', () => {
+    const headers = new Headers({
+      'CF-Connecting-IP': '203.0.113.1',
+      'X-Forwarded-For': '198.51.100.2',
+    });
+    expect(
+      clientIpFromHeaders(headers, { ETHERCALC_TRUST_CF_CONNECTING_IP: '1' }),
+    ).toBe('203.0.113.1');
   });
 });
 
@@ -304,7 +343,7 @@ describe('rate-limit parsing and bucket boundaries', () => {
 
   it('rejects a client IP that is empty, overlong, or not address-shaped', () => {
     const ipFor = (value: string): string =>
-      clientIpFromHeaders(new Headers({ 'CF-Connecting-IP': value }));
+      clientIpFromHeaders(new Headers({ 'CF-Connecting-IP': value }), {});
     expect(ipFor('203.0.113.7')).toBe('203.0.113.7');
     expect(ipFor('  203.0.113.7  ')).toBe('203.0.113.7');
     expect(ipFor('2001:db8::1')).toBe('2001:db8::1');
@@ -322,10 +361,11 @@ describe('rate-limit parsing and bucket boundaries', () => {
           'CF-Connecting-IP': 'not an ip',
           'X-Forwarded-For': '10.0.0.1, 203.0.113.9',
         }),
+        {},
       ),
     ).toBe('203.0.113.9');
     expect(
-      clientIpFromHeaders(new Headers({ 'X-Forwarded-For': '10.0.0.1, bogus!' })),
+      clientIpFromHeaders(new Headers({ 'X-Forwarded-For': '10.0.0.1, bogus!' }), {}),
     ).toBe('unknown');
   });
 

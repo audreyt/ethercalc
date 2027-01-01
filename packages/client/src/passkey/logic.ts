@@ -15,9 +15,19 @@
 
 /** Browser capabilities this module needs, injected rather than global. */
 export interface PasskeyLogicHost {
-  readonly fetch: typeof fetch;
+  readonly fetch: (url: string, init?: RequestInit) => Promise<Response>;
   readonly navigator: { readonly credentials: CredentialsContainer };
   readonly location: { readonly pathname: string; readonly assign: (url: string) => void };
+}
+
+/**
+ * The slice of a window needed to look at the frames enclosing a document.
+ * `frameElement` is null at the top and whenever the parent is another origin.
+ */
+export interface FramedWindow {
+  readonly location: Pick<Location, 'href' | 'pathname' | 'assign' | 'replace'>;
+  readonly frameElement: object | null;
+  readonly parent: FramedWindow;
 }
 
 export interface WhoamiState {
@@ -213,7 +223,8 @@ export async function signIn(host: PasskeyLogicHost): Promise<string> {
 }
 
 export async function logout(host: PasskeyLogicHost): Promise<void> {
-  await postJson(host, '/_auth/logout', {});
+  const res = await postJson(host, '/_auth/logout', {});
+  if (!res.ok) throw new Error('logout failed');
 }
 
 export function roomEditLocation(room: string): string {
@@ -250,6 +261,41 @@ export function currentRoom(pathname: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The window whose address bar the user is looking at, as far as this origin
+ * reaches: the workbook page for a sheet shown in one of its tabs, the
+ * document itself when it is not framed or is embedded by another origin.
+ * Navigating to a private room must happen in that window; loaded into the
+ * tab's frame instead, the room would say `Private` under an address, tabs,
+ * Add and Import that are still the (public) workbook's.
+ */
+export function pageWindow(win: FramedWindow): FramedWindow {
+  return win.frameElement ? pageWindow(win.parent) : win;
+}
+
+/**
+ * Walks outwards from `win` and returns the first framed document that is out
+ * of place in the page holding it, or null when every level fits. Under a
+ * `/=<workbook>` page only that workbook's `<workbook>.<n>` sheets fit, since
+ * those are the rooms bound to its access; a room whose name starts with `=`
+ * is a workbook page of its own, never a sheet. Under any other page a frame
+ * fits as long as it still shows the room its `src` named.
+ */
+export function strayFrame(win: FramedWindow): FramedWindow | null {
+  if (!win.frameElement) return null;
+  const room = currentRoom(win.location.pathname);
+  const around = win.parent.location.pathname;
+  let belongs: boolean;
+  if (/\/(?:=|%3D)/i.test(around)) {
+    const workbook = /^([^=].*)\.[1-9]\d*$/.exec(room ?? '')?.[1];
+    belongs = workbook !== undefined && currentRoom(around) === `=${workbook}`;
+  } else {
+    const { src = '' } = win.frameElement as { readonly src?: string };
+    belongs = currentRoom(new URL(src, win.location.href).pathname) === room;
+  }
+  return belongs ? strayFrame(win.parent) : win;
 }
 
 export async function roomAccess(host: PasskeyLogicHost, room: string): Promise<RoomAccessVerdict | null> {

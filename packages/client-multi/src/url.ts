@@ -13,7 +13,9 @@
  *     `foobar`. A `/=` in the query or fragment is not the workbook. The
  *     server decodes the path before it picks this page (and its own
  *     redirects emit `/%3D<index>`), so an encoded `=` names the same
- *     workbook and must not reach the fallback.
+ *     workbook and must not reach the fallback. Index holds the decoded
+ *     room name, the form TOC links are compared with; anything that puts
+ *     it back into a URL has to encode it first.
  *
  *   IsReadOnly = true when `auth=0` appears anywhere in the href.
  *     When `auth` is present in the query, IsReadOnly matches only `auth=0`.
@@ -56,6 +58,15 @@ export function resolveViteApiBase(
   return typeof envValue === 'string' ? envValue : '';
 }
 
+function decodeIndex(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    // Malformed escapes (`/=50%`) throw; the text as written is the name.
+    return segment;
+  }
+}
+
 export function parseMultiEnv(
   loc: { href: string; search: string },
   /** Test seam — production callers omit this. */
@@ -72,7 +83,7 @@ export function parseMultiEnv(
         : '.';
 
   const indexMatch = INDEX_RE.exec(loc.href);
-  const index = indexMatch ? (indexMatch[1] as string) : DEFAULT_INDEX;
+  const index = indexMatch ? decodeIndex(indexMatch[1] as string) : DEFAULT_INDEX;
 
   const auth = new URLSearchParams(loc.search).get('auth');
   const isReadOnly = auth === null ? AUTH_IN_HREF_RE.test(loc.href) : auth === '0';
@@ -84,7 +95,7 @@ export function parseMultiEnv(
     if (basePath === '.') {
       basePath = '..';
     }
-    pushStatePath = withAuthQuery(`./=${index}${suffix}`, auth);
+    pushStatePath = withAuthQuery(`./=${encodeURIComponent(index)}${suffix}`, auth);
   }
 
   return { basePath, index, auth, isReadOnly, suffix, pushStatePath };

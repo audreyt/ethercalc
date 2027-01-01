@@ -175,10 +175,8 @@ describe('buildMultiSheetImport', () => {
     const readFn = read as unknown as typeof XLSX.read;
     buildMultiSheetImport(bytes, 'room', readFn);
     prepareAppendImportPlan(bytes, 'fods', undefined, readFn);
-    expect(read.mock.calls.map(([data]) => new TextDecoder().decode(data))).toEqual([
-      '<?xml version="1.0"?><office:document></office:document>',
-      '<?xml version="1.0"?><office:document></office:document>',
-    ]);
+    const flat = `${'<?xml version="1.0"?>'.padEnd(1024)}<office:document></office:document>`;
+    expect(read.mock.calls.map(([data]) => new TextDecoder().decode(data))).toEqual([flat, flat]);
     expect(buildMultiSheetImport(bytes, 'room').subSheets).toEqual([]);
   });
 
@@ -1149,6 +1147,11 @@ describe('multi-sheet-import mutation pins', () => {
       'T',
     ).materializeSaves('room', 1)[0]!;
     expect(tsvSave).toBe(csvSave);
+    const commaSave = prepareAppendImportPlan(
+      new TextEncoder().encode('one,two\tthree'), 'tsv', 'T',
+    ).materializeSaves('room', 1, true)[0]!;
+    expect(commaSave).toContain('cell:A1:t:one,two');
+    expect(commaSave).toContain('cell:B1:t:three');
 
     // socialcalc path rewrites; csv path does not look like socialcalc formulas.
     const sc = prepareAppendImportPlan(
@@ -1528,4 +1531,10 @@ describe('workbook sheets that may share one archive member', () => {
     );
     expect(buildMultiSheetImport(withMedia, 'room').subSheets).toHaveLength(6);
   });
+});
+
+it('only rebinds the sheet operand beside literal references and doubled quotes', () => {
+  const text = `"Prices!A1 and ""Prices!C3"" and 'Prices'!D4"`;
+  expect(rewriteSheetReferences(`${text}&Prices!B2`, ['Prices'], 'book', 2))
+    .toBe(`${text}&'book.2'!B2`);
 });

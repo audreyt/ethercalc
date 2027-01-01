@@ -2,7 +2,7 @@
 #
 #   workerd serve sandstorm.capnp -ddo=/var/do-storage -dassets=<app>/assets
 #
-# Same services and sockets as config.capnp, plus V8 flags for Sandstorm's
+# Same services, sockets and V8 flags as config.capnp, plus one for Sandstorm's
 # sandbox. Sandstorm's default seccomp filter allows pkey_alloc but answers
 # pkey_mprotect with ENOSYS. On CPUs with memory protection keys (PKU), V8
 # allocates a key for JIT write protection, then fails a release CHECK when
@@ -16,5 +16,5 @@ using Base = import "config.capnp";
 const config :Workerd.Config = (
   services = Base.services,
   sockets = Base.sockets,
-  v8Flags = ["--no-memory-protection-keys"],
+  v8Flags = ["--expose-gc", "--rehash-snapshot", "--json-parse-max-heuristically-internalized-strings=0", "--no-memory-protection-keys"],
 );

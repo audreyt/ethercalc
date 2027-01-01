@@ -327,11 +327,10 @@ describe('POST /_/:room — command execution', () => {
     expect(snapshotCalls).toHaveLength(0);
   });
 
-  it('auto-enriches loadclipboard with paste A2 all when snapshot is empty', async () => {
-    const { env, calls } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) return new Response('', { status: 404 });
-      return new Response(null, { status: 202 });
-    });
+  it('leaves the loadclipboard row to the DO and echoes the paste it ran', async () => {
+    const { env, calls } = makeFakeRoomNamespace(
+      () => new Response('paste A6 all', { status: 202 }),
+    );
     const app = buildApp();
     const res = await app.fetch(
       new Request('https://t.test/_/r', {
@@ -345,21 +344,18 @@ describe('POST /_/:room — command execution', () => {
     const body = (await res.json()) as { command: string[] };
     expect(body.command).toEqual([
       'loadclipboard cell:A1:t:hi\\ncopiedfrom:A1:A1\\n',
-      'paste A2 all',
+      'paste A6 all',
     ]);
-    const dispatch = calls.find((c) => c.url.includes('/_do/commands'));
-    expect(dispatch!.bodyText).toBe(
-      'loadclipboard cell:A1:t:hi\\ncopiedfrom:A1:A1\\n\npaste A2 all',
-    );
+    // A single DO request: the write is not preceded by a read of the last row.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toContain('/_do/append-rows');
+    expect(calls[0]!.bodyText).toBe('loadclipboard cell:A1:t:hi\\ncopiedfrom:A1:A1\\n');
   });
 
-  it('auto-enriches loadclipboard with paste A(lastrow+1) when snapshot has sheet dim', async () => {
-    const { env } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) {
-        return new Response('version:1.5\nsheet:c:3:r:5:tvf:g\n');
-      }
-      return new Response(null, { status: 202 });
-    });
+  it('answers a retryable 503 while the DO does not know the append path yet', async () => {
+    const { env } = makeFakeRoomNamespace(
+      () => new Response('Not implemented', { status: 501 }),
+    );
     const app = buildApp();
     const res = await app.fetch(
       new Request('https://t.test/_/r', {
@@ -369,17 +365,12 @@ describe('POST /_/:room — command execution', () => {
       }),
       env as never,
     );
-    const body = (await res.json()) as { command: string[] };
-    expect(body.command).toEqual(['loadclipboard foo', 'paste A6 all']);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Retry-After')).toBe('5');
   });
 
   it('loadclipboard with ?row=N prepends insertrow + paste at that row', async () => {
-    const { env, calls } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) {
-        return new Response('version:1.5\nsheet:c:3:r:5:tvf:g\n');
-      }
-      return new Response(null, { status: 202 });
-    });
+    const { env, calls } = makeFakeRoomNamespace(() => new Response(null, { status: 202 }));
     const app = buildApp();
     const res = await app.fetch(
       new Request('https://t.test/_/r?row=7', {
@@ -541,16 +532,16 @@ describe('POST /_/:room — command execution', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('?row=abc (non-numeric) falls back to snapshot-derived row', async () => {
+  it.each(['notanumber', '0', 'Infinity'])('?row=%s falls back to snapshot-derived row', async (row) => {
     const { env } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) {
-        return new Response('', { status: 404 });
+      if (call.url.includes('/_do/append-rows')) {
+        return new Response('paste A2 all', { status: 202 });
       }
       return new Response(null, { status: 202 });
     });
     const app = buildApp();
     const res = await app.fetch(
-      new Request('https://t.test/_/r?row=notanumber', {
+      new Request(`https://t.test/_/r?row=${row}`, {
         method: 'POST',
         headers: { 'content-type': 'text/x-socialcalc' },
         body: 'loadclipboard foo',
@@ -695,14 +686,10 @@ describe('POST /_/:room — command execution', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('POST text/csv converts to loadclipboard+paste and dispatches enriched array (202)', async () => {
-    // Snapshot ends at row 5 → paste at A6.
-    const { env, calls } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) {
-        return new Response('version:1.5\nsheet:c:3:r:5:tvf:g\n');
-      }
-      return new Response(null, { status: 202 });
-    });
+  it('POST text/csv converts to loadclipboard and echoes the enriched array (202)', async () => {
+    const { env, calls } = makeFakeRoomNamespace(
+      () => new Response('paste A6 all', { status: 202 }),
+    );
     const app = buildApp();
     const csv = '"#url","#title"\n"/r.1","Sheet1"\n';
     const res = await app.fetch(
@@ -719,10 +706,10 @@ describe('POST /_/:room — command execution', () => {
     expect(body.command).toHaveLength(2);
     expect(body.command[0]).toMatch(/^loadclipboard /);
     expect(body.command[1]).toBe('paste A6 all');
-    // Exactly one DO commands dispatch, body is the array joined by \n.
-    const dispatches = calls.filter((c) => c.url.includes('/_do/commands'));
+    // Exactly one DO append dispatch, and its body is the loadclipboard alone.
+    const dispatches = calls.filter((c) => c.url.includes('/_do/append-rows'));
     expect(dispatches).toHaveLength(1);
-    expect(dispatches[0]!.bodyText).toBe(body.command.join('\n'));
+    expect(dispatches[0]!.bodyText).toBe(body.command[0]);
     // Raw CSV must NOT be sent to the DO.
     expect(dispatches[0]!.bodyText).not.toContain('"#url"');
   });
@@ -732,10 +719,9 @@ describe('POST /_/:room — command execution', () => {
     // allocates every row up to <row> (Y999999999 exhausts the heap). The
     // CSV route must treat the body as three one-column rows of text. Keep
     // the row small here so a regression fails the assertions, not the run.
-    const { env, calls } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) return new Response('');
-      return new Response(null, { status: 202 });
-    });
+    const { env, calls } = makeFakeRoomNamespace(
+      () => new Response('paste A2 all', { status: 202 }),
+    );
     const res = await buildApp().fetch(
       new Request('https://t.test/_/r', {
         method: 'POST',
@@ -751,16 +737,15 @@ describe('POST /_/:room — command execution', () => {
     expect(body.command[0]).toContain('cell\\cA2\\ct\\cC;Y5;X1;K1');
     expect(body.command[0]).toContain('copiedfrom\\cA1\\cA3');
     expect(body.command[0]).not.toContain('cell\\cA5');
-    const dispatches = calls.filter((c) => c.url.includes('/_do/commands'));
+    const dispatches = calls.filter((c) => c.url.includes('/_do/append-rows'));
     expect(dispatches).toHaveLength(1);
-    expect(dispatches[0]!.bodyText).toBe(body.command.join('\n'));
+    expect(dispatches[0]!.bodyText).toBe(body.command[0]);
   });
 
   it('POST text/csv decodes the body as UTF-8', async () => {
-    const { env } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) return new Response('');
-      return new Response(null, { status: 202 });
-    });
+    const { env } = makeFakeRoomNamespace(
+      () => new Response('paste A2 all', { status: 202 }),
+    );
     const res = await buildApp().fetch(
       new Request('https://t.test/_/r', {
         method: 'POST',
@@ -800,6 +785,7 @@ describe('POST /_/:room — command execution', () => {
       'xlsx',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       'paste A1 all',
+      '\npaste A1 all',
       (): Uint8Array => {
         const text = 'x'.repeat(32_767);
         const ws: XLSX.WorkSheet = { '!ref': 'A1:A40' };
@@ -815,11 +801,12 @@ describe('POST /_/:room — command execution', () => {
       'csv',
       'text/csv',
       'paste A2 all',
+      'copiedfrom\\cA1\\cA40\\n',
       (): Uint8Array => new TextEncoder().encode(`${'x'.repeat(32_767)}\n`.repeat(40)),
     ],
-  ])('runs a %s import larger than a posted command in full but does not echo it back', async (_name, contentType, paste, body) => {
+  ])('runs a %s import larger than a posted command in full but does not echo it back', async (_name, contentType, paste, tail, body) => {
     const { env, calls } = makeFakeRoomNamespace((call) => {
-      if (call.url.includes('/_do/snapshot')) return new Response('', { status: 404 });
+      if (call.url.includes('/_do/append-rows')) return new Response(paste, { status: 202 });
       return new Response(null, { status: 202 });
     });
     const response = await buildApp().fetch(
@@ -832,10 +819,10 @@ describe('POST /_/:room — command execution', () => {
     );
     expect(response.status).toBe(202);
     expect(await response.json()).toEqual({ command: ['loadclipboard', paste] });
-    const dispatches = calls.filter((c) => c.url.includes('/_do/commands'));
+    const dispatches = calls.filter((c) => c.method === 'POST');
     expect(dispatches).toHaveLength(1);
     expect(dispatches[0]!.bodyText!.startsWith('loadclipboard version\\c1.5\\n')).toBe(true);
-    expect(dispatches[0]!.bodyText!.endsWith(`\n${paste}`)).toBe(true);
+    expect(dispatches[0]!.bodyText!.endsWith(tail)).toBe(true);
     expect(dispatches[0]!.bodyText!.length).toBeGreaterThan(40 * 32_767);
   });
 });

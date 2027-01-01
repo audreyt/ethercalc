@@ -8,10 +8,10 @@ alongside the worker:
     `a0n6hwm32zjsrzes8gnjg734dh6jwt7x83xdgytspe761pe2asw0`.
   - `DESCRIPTION.mkdn`, `CHANGELOG.mkdn` — App Market metadata embedded
     in the package definition.
-  - `run_grain.sh` — the grain's boot script. Starts standalone
-    `workerd` on port 33411 (the port sandstorm-http-bridge proxies),
-    waits for `/_health`, then migrates any legacy `/var/dump*` content
-    into the Worker's Durable Object storage on first boot.
+  - `run_grain.sh` — the grain's boot script. On first boot it migrates
+    any legacy `/var/dump*` content into the Worker's Durable Object
+    storage, and only then starts standalone `workerd` on port 33411
+    (the port sandstorm-http-bridge proxies).
   - `sandstorm-migrate.mjs` — bundled Node migration entrypoint produced
     by `scripts/build-sandstorm-migrate.sh`.
   - `sandstorm-files.list` — runtime dependency list traced with
@@ -109,7 +109,9 @@ room and its links identify the worksheet rooms (legacy grains normally use
 `/sheet1` directly, hiding the tab bar. The root handler now classifies the
 configured `sheet` room: migrated TOCs and fresh grains open with tabs. If
 `sheet` is absent but a rewrite-era `sheet1` room exists, the root falls back
-to `/sheet1` so the upgrade never hides user data.
+to `/sheet1` so the upgrade never hides user data. If a room check fails and
+`sheet1` is not known to be absent, the root answers a retryable 503 rather
+than pick a room blindly.
 
 What carries over:
 
@@ -146,8 +148,8 @@ listens.
 
   - `config.capnp`  — Cap'n Proto config checked in; declares the
                        worker, bindings, DO namespace, HTTP socket.
-  - `sandstorm.capnp` — the grain's config: `config.capnp`'s services
-                       and sockets plus `--no-memory-protection-keys`.
+  - `sandstorm.capnp` — the grain's config: `config.capnp`'s services,
+                       sockets and V8 flags plus `--no-memory-protection-keys`.
                        Sandstorm's default seccomp filter allows
                        `pkey_alloc` but returns ENOSYS for
                        `pkey_mprotect`, so on CPUs with memory
@@ -216,5 +218,7 @@ app key and a test against a legacy grain before App Market publication.
 When a grain contains legacy data, `run_grain.sh` creates a fresh bearer
 for that migration attempt and gives it to the temporary worker and
 migrator. The worker accepts the bearer on migration routes during that
-attempt. Normal grain operation starts without a migration bearer, so
-the seed routes are disabled.
+attempt. That temporary worker listens on `127.0.0.1:33412`, a port the
+bridge does not proxy, so users wait until the migration has finished
+instead of reaching it. Normal grain operation starts without a
+migration bearer, so the seed routes are disabled.

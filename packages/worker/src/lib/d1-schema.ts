@@ -22,9 +22,12 @@ const CHAT_TABLE_SQL =
 const CHAT_INDEX_SQL =
   'CREATE INDEX IF NOT EXISTS chat_log_room ON chat_log(room)';
 
-function isMissingTableError(err: unknown, table: string): boolean {
+function isMissingSchemaError(err: unknown, table: string): boolean {
   const message = err instanceof Error ? err.message : String(err);
-  return message.includes(`no such table: ${table}`);
+  // A query pinned with `INDEXED BY` is refused, not replanned, while the
+  // table's index is still missing.
+  return message.includes(`no such table: ${table}`) ||
+    message.includes(`no such index: ${table}_`);
 }
 
 async function ensureSchema(
@@ -45,7 +48,7 @@ async function withSchemaRetry<T>(
   try {
     return await op();
   } catch (err) {
-    if (!isMissingTableError(err, table)) throw err;
+    if (!isMissingSchemaError(err, table)) throw err;
     await ensureSchema(db, statements);
     return await op();
   }

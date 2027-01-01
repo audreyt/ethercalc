@@ -7,6 +7,7 @@
  * /`socialcalc-callbacks.ts`.
  */
 
+import { frameAwareFetch } from '@ethercalc/shared';
 import DOMPurify from 'dompurify';
 
 import { installFormulaLimits } from '../../socialcalc-headless/src/formula-limits.ts';
@@ -69,15 +70,14 @@ export interface BootHost extends MainHost {
    * blocker). Instead we expose a dedicated override field that tests
    * set explicitly; production code ignores it.
    */
-  __exportOpen?: (url: string) => unknown;
+  __exportOpen?: (url: string, format: ExportFormat) => unknown;
+  /**
+   * Absolute URL of the directory that serves the app, ending in `/`.
+   * Captured at boot, ahead of the location rewrite in `runMain`.
+   */
+  __ETHERCALC_BASE__?: string;
   /** @deprecated legacy alias — keep `window.open` addressable for type. */
   open?: (url: string) => unknown;
-  parent?: {
-    location: {
-      href?: string;
-      pathname: string;
-    };
-  };
   __ETHERCALC_EXPORT_BOUND__?: boolean;
   /**
    * Test-only override for the logo-click opener. Production uses a
@@ -101,6 +101,14 @@ const SOCIALCALC_ATTRIBUTION_URL =
 
 type ExportFormat = 'xlsx' | 'csv' | 'html' | 'ods';
 
+/** What the Worker answers per format (`FORMATS`, worker/src/routes/exports.ts). */
+const EXPORT_TYPES: Record<ExportFormat, string> = {
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv: 'text/csv',
+  html: 'text/html',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+};
+
 interface ExportCellLike {
   closest?: (selector: string) => unknown;
   setAttribute?: (name: string, value: string) => void;
@@ -114,25 +122,36 @@ function findExportCell(target: EventTarget | null | undefined): ExportCellLike 
   return cell && typeof cell === 'object' ? (cell as ExportCellLike) : null;
 }
 
+/**
+ * Absolute export URL for the room shown on this page, resolved against
+ * the page's own served URL. Nothing is taken from a framing page: a cell
+ * link can load any room into the frame of an unrelated workbook.
+ */
 export function buildLegacyExportUrl(
   format: ExportFormat,
   room: string,
   opts: {
     isMultiple: boolean;
-    parentHref?: string | undefined;
-    parentPathname: string;
+    base: string;
   },
 ): string {
-  const relBase = /\/.*\/(?:view|edit)$/.test(opts.parentPathname) ? '..' : '.';
-
   if ((format === 'xlsx' || format === 'ods') && opts.isMultiple) {
-    const hrefMatch = opts.parentHref ? /(^.*\/=[^?/]+)/.exec(opts.parentHref) : null;
-    if (hrefMatch) return `${hrefMatch[1]}.${format}`;
     const baseRoom = room.replace(/\.[1-9]\d*$/, '');
-    return `${relBase}/=${baseRoom}.${format}`;
+    return `${opts.base}=${baseRoom}.${format}`;
   }
 
-  return `${relBase}/${room}.${format}`;
+  return `${opts.base}${room}.${format}`;
+}
+
+/**
+ * Tells whether a successful answer really is the requested export. Behind
+ * a proxy that strips a path prefix, `%2F` in the room may be decoded before
+ * the Worker routes the request; another route's answer has been neither
+ * defanged nor sanitized, so it must not be saved with the export's
+ * extension.
+ */
+export function isExportType(format: ExportFormat, contentType: string | null): boolean {
+  return contentType?.split(';')[0] === EXPORT_TYPES[format];
 }
 
 /**
@@ -166,33 +185,9 @@ export function openLegacyExportDialog(host: BootHost): void {
       : undefined);
   if (!dialogDocument) return;
 
-  // `window.parent.location` throws a SecurityError in cross-origin
-  // iframe embeds (Sandstorm, notion integrations, etc.). Fall back to
-  // the current document's location when that happens — the export-URL
-  // builder handles both shapes.
-  const readParentLocation = (): { href?: string; pathname: string } | undefined => {
-    try {
-      const location = host.parent?.location ??
-        (typeof window !== 'undefined' ? window.parent.location : undefined);
-      if (!location) return undefined;
-      // A cross-origin Location object can be obtained, but reading any of
-      // its properties throws. Copy the values while still inside the guard.
-      const href = location.href;
-      const pathname = location.pathname;
-      return href === undefined ? { pathname } : { href, pathname };
-    } catch {
-      return undefined;
-    }
-  };
-  const parentLocation =
-    readParentLocation() ?? { pathname: host.location.pathname };
-  const multiRows =
-    (host as BootHost & { __MULTI__?: { rows?: unknown[] } }).__MULTI__?.rows ??
-    (typeof window !== 'undefined'
-      ? (window as Window & { __MULTI__?: { rows?: unknown[] } }).__MULTI__?.rows
-      : undefined);
-  // Empty `rows: []` is truthy — must check length (#232 viewer export).
-  const isMultiple = (multiRows?.length ?? 0) > 0 || /\.[1-9]\d*$/.test(room);
+  // A workbook's sheets are always called `<workbook>.<n>`
+  // (`isWorkbookChildLink`); the room name is all we need to look at.
+  const isMultiple = /\.[1-9]\d*$/.test(room);
   // Production path: synthetic `<a>` click. `window.open()` is
   // popup-blocked in Chrome when called from inside the dialog's
   // button handler (it's one async tick removed from the direct user
@@ -220,9 +215,10 @@ export function openLegacyExportDialog(host: BootHost): void {
   const open =
     host.__exportOpen ??
     (typeof document !== 'undefined' && typeof fetch !== 'undefined'
-      ? (url: string) => {
+      ? (url: string, format: ExportFormat) => {
           void (async () => {
-            const res = await fetch(url);
+            const res = await frameAwareFetch(globalThis)(url);
+            if (res.ok && !isExportType(format, res.headers.get('Content-Type'))) return;
             const blob = await res.blob();
             const objectUrl = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -248,9 +244,9 @@ export function openLegacyExportDialog(host: BootHost): void {
     open(
       buildLegacyExportUrl(format, room, {
         isMultiple,
-        parentHref: parentLocation.href,
-        parentPathname: parentLocation.pathname,
+        base: host.__ETHERCALC_BASE__ ?? './',
       }),
+      format,
     );
   };
 
@@ -422,30 +418,25 @@ export function initializeSpreadsheet(host: BootHost): void {
 }
 
 function createSessionBanner(
-  onSignIn: () => void,
-  onRetry: () => void,
+  actions: Record<'sign-in' | 'retry' | 'dismiss', () => void>,
 ): (view: SessionGuardView | null) => void {
-  let root: HTMLDivElement | null = null;
+  const root = document.createElement('div');
+  root.id = 'ec-session-banner';
+  root.setAttribute('role', 'alert');
+  root.style.cssText =
+    'position:fixed;left:0;right:0;bottom:0;z-index:2147483000;display:flex;' +
+    'gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;' +
+    'padding:10px 16px;font:14px/1.4 system-ui,sans-serif;color:#fff;';
   return (view) => {
     if (view === null) {
-      root?.remove();
-      root = null;
+      root.remove();
       return;
     }
     const copy = describeSessionGuardView(view);
-    if (!root) {
-      root = document.createElement('div');
-      root.id = 'ec-session-banner';
-      root.setAttribute('role', 'alert');
-      root.style.cssText =
-        'position:fixed;left:0;right:0;bottom:0;z-index:2147483000;display:flex;' +
-        'gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;' +
-        'padding:10px 16px;font:14px/1.4 system-ui,sans-serif;color:#fff;';
-      document.body.appendChild(root);
-    }
+    if (!root.isConnected) document.body.appendChild(root);
     root.dataset['kind'] = view.kind;
     root.dataset['reason'] = view.kind === 'sign-in' ? view.reason : '';
-    root.style.background = view.kind === 'reconnecting' ? '#5f6368' : '#b3261e';
+    root.style.backgroundColor = view.kind === 'reconnecting' ? '#5f6368' : '#b3261e';
     const message = document.createElement('span');
     message.textContent = copy.message;
     root.replaceChildren(message);
@@ -457,7 +448,7 @@ function createSessionBanner(
       button.style.cssText =
         'padding:6px 14px;border:0;border-radius:16px;background:#fff;color:#b3261e;' +
         'font:inherit;font-weight:600;cursor:pointer;';
-      button.addEventListener('click', copy.action.kind === 'sign-in' ? onSignIn : onRetry);
+      button.addEventListener('click', actions[copy.action.kind]);
       root.appendChild(button);
     }
   };
@@ -465,7 +456,7 @@ function createSessionBanner(
 
 function installSessionGuard(adapter: WsAdapter): SessionGuard {
   const passkeyHost: PasskeyLogicHost = {
-    fetch: window.fetch.bind(window),
+    fetch: frameAwareFetch(window),
     navigator: window.navigator,
     location: window.location,
   };
@@ -475,10 +466,11 @@ function installSessionGuard(adapter: WsAdapter): SessionGuard {
     setTimeout: (fn, ms) => window.setTimeout(fn, ms),
     clearTimeout: (id) => window.clearTimeout(id),
     now: () => Date.now(),
-    render: createSessionBanner(
-      () => void guard.signIn(),
-      () => guard.retry(),
-    ),
+    render: createSessionBanner({
+      'sign-in': () => void guard.signIn(),
+      retry: () => guard.retry(),
+      dismiss: () => guard.dismiss(),
+    }),
   });
   window.addEventListener('beforeunload', (event) => {
     if (!guard.shouldWarnOnUnload()) return;
@@ -524,6 +516,7 @@ async function autoBoot(): Promise<void> {
   // The adapter (created inside runMain) needs onStatus before the guard,
   // which needs the adapter, exists.
   const statusSink: { guard?: SessionGuard } = {};
+  w.__ETHERCALC_BASE__ = new URL('.', document.baseURI).href;
   const handle = runMain({ host: w, onStatus: (status) => statusSink.guard?.onStatus(status) });
   if (!handle) return;
   statusSink.guard = installSessionGuard(handle.adapter);

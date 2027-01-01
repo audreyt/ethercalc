@@ -16,7 +16,7 @@ import { buildNewRoomRedirect } from '../handlers/new-room.ts';
 import { buildRoomRedirect, type RoomMode } from '../handlers/room-redirects.ts';
 import { computeAuth, verifyAuth } from '../lib/auth.ts';
 import { doFetch } from '../lib/do-dispatch.ts';
-import { isViewerRequest } from '../lib/live-rooms.ts';
+import { claimedWorkbook, endRoomLoan, isViewerRequest } from '../lib/live-rooms.ts';
 import { encodeRoom, encodeRoomPath } from '../lib/room-name.ts';
 import { getSessionPrincipal } from '../lib/session-middleware.ts';
 import type { EtherCalcHonoEnv } from '../env.ts';
@@ -79,17 +79,23 @@ export function registerStateless(app: Hono<EtherCalcHonoEnv>): void {
   // URL-decoded by Hono; our `buildRoomRedirect` re-encodes via encodeURI.
   const handleRoomRedirect = (mode: RoomMode) => async (c: AppContext): Promise<Response> => {
     const room = c.req.param('room') ?? '';
+    // `/_from/<mode>` belongs to the template-copy route. Only a path with a
+    // malformed escape (`/%%35Ffrom/edit`) gets here under that name, and it
+    // must not be redirected onto the copy route.
+    if (room === '_from') return c.text('Not Found', 404);
     const key = c.env.ETHERCALC_KEY;
     let authorizedAuth: string | undefined;
     if (mode === 'edit') {
       const principal = await getSessionPrincipal(c);
+      // The workbook page `/=book` keeps its data in the TOC room `book`; ask that room.
       const accessRes = await doFetch(
         c.env,
-        room,
+        room.replace(/^=/, ''),
         '/_do/access',
         {},
         principal,
-        isViewerRequest(c.env, c.req.raw.headers, principal),
+        await isViewerRequest(c.env, c.req.raw, principal, room),
+        await claimedWorkbook(c.env, c.req.raw, room),
       );
       const access: unknown = accessRes.ok
         ? await accessRes.json().catch(() => null)
@@ -118,6 +124,7 @@ export function registerStateless(app: Hono<EtherCalcHonoEnv>): void {
           /^[1-9]\d*$/.test(room.slice(access.parent.length + 1)) &&
           await verifyAuth(key, encodeRoom(`=${access.parent}`), supplied)
         ) {
+          endRoomLoan(c.env.ROOM.idFromName(encodeRoom(room)));
           authorizedAuth = await computeAuth(key, encodeRoom(room));
         } else if (
           principal &&

@@ -43,3 +43,13 @@ export function isWorkbookChildLink(link: string, workbook: string): boolean {
   const prefix = `${workbook}.`;
   return room.startsWith(prefix) && /^[1-9]\d*$/.test(room.slice(prefix.length));
 }
+
+/**
+ * True when a stored SocialCalc cell contains `value` exactly as somebody
+ * typed it. The `datavalue` of a formula is merely its most recent result,
+ * and that result is chosen by other cells and by other rooms.
+ */
+export function holdsLiteral(cell: unknown, value: string): boolean {
+  const stored = cell as { datatype?: unknown; datavalue?: unknown } | null | undefined;
+  return stored?.datavalue === value && stored.datatype !== 'f';
+}

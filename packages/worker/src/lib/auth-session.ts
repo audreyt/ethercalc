@@ -1,4 +1,5 @@
 import type { Env } from '../env.ts';
+import { bufferedResponse } from './do-dispatch.ts';
 import { flagEnabled } from './room-index-access.ts';
 import type { SessionPrincipal } from './session.ts';
 
@@ -20,7 +21,7 @@ async function postSession(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session }),
-  });
+  }).then(bufferedResponse);
   // Stryker disable next-line StringLiteral : callers map every throw to null; the message is never observed
   if (!response.ok) throw new Error(`AuthDO refused session (${response.status})`);
   return response.json();

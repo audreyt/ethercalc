@@ -30,8 +30,10 @@ import type { Hono } from 'hono';
 import type { Env, EtherCalcHonoEnv } from '../env.ts';
 import { roomStubForId } from '../lib/do-dispatch.ts';
 import { isViewerRequest } from '../lib/live-rooms.ts';
+import { sandstormCanModify } from '../lib/sandstorm-access.ts';
 import { getSessionPrincipal } from '../lib/session-middleware.ts';
 import { parseSessionCookie } from '../lib/session.ts';
+import { forwardUpgrade } from '../lib/ws-lifeline.ts';
 import { isAllowedWebSocketOrigin } from '../lib/ws-origin.ts';
 
 const JS_CT = 'application/javascript; charset=utf-8';
@@ -53,6 +55,9 @@ function ensureShim(): SocketIoShim {
       /* xhr-poll executes are not room-routed; see file header */
     },
     getNativeWebSocket: () => null,
+    // No push ever reaches a waiting poll in this Worker, and the session
+    // table lives longer than the request that would be stored in it.
+    holdPolls: false,
   });
   return shimInstance;
 }
@@ -105,11 +110,12 @@ export function registerLegacySocketIo(app: Hono<EtherCalcHonoEnv>): void {
     // hibernation API (`upgradeLegacySocketIo`) so the socket does not pin
     // any room DO — or this Worker isolate — awake between frames.
     const principal = await getSessionPrincipal(c);
-    const viewer = isViewerRequest(c.env, c.req.raw.headers, principal);
+    const viewer = await isViewerRequest(c.env, c.req.raw, principal, null);
     const stub = legacySidStub(c.env, sid, viewer);
     const headers = new Headers({ Upgrade: 'websocket' });
-    const sandstormPerms = c.req.header('X-Sandstorm-Permissions');
-    if (sandstormPerms) headers.set('X-Sandstorm-Permissions', sandstormPerms);
+    // Forward the verdict and not what the client sent: workerd writes a
+    // non-ASCII header value to the log unescaped.
+    if (sandstormCanModify(c.req.raw.headers)) headers.set('X-Sandstorm-Permissions', 'modify');
     if (principal) {
       headers.set('X-EC-Uid', principal.uid);
       headers.set('X-EC-Session-Exp', String(principal.exp));
@@ -119,7 +125,7 @@ export function registerLegacySocketIo(app: Hono<EtherCalcHonoEnv>): void {
       method: 'GET',
       headers,
     });
-    return stub.fetch(req);
+    return forwardUpgrade(c, stub, req);
   });
 
   app.on(['GET', 'POST'], '/socket.io/1/xhr-polling/:sid', async (c) => {

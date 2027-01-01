@@ -68,6 +68,13 @@ export const TabBar: FC<TabBarProps> = ({
     ...mounted.current.filter((link) => links.includes(link) && !shown.includes(link)),
   ].slice(0, MAX_MOUNTED_SHEETS);
 
+  // The panels are laid over each other by CSS, so where they sit in the DOM
+  // does not matter. Keep that order apart from the TOC's: when a keyed row
+  // changes places React moves its node, and a moved iframe starts over.
+  const panels = rows
+    .map((row, i) => ({ row, i }))
+    .sort((a, b) => (a.row.link < b.row.link ? -1 : 1));
+
   return (
     <Tabs.Root
       value={activeValue}
@@ -95,7 +102,7 @@ export const TabBar: FC<TabBarProps> = ({
           );
         })}
       </Tabs.List>
-        {rows.map((row, i) => {
+        {panels.map(({ row, i }) => {
         const title = row.title;
         const value = `tab-${i}`;
         const link = row.link || `/${encodeURIComponent(title)}`;

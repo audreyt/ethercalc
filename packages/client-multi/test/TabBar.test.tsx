@@ -82,7 +82,7 @@ describe('<TabBar />', () => {
     const { rerender, container } = render(bar(rows, 0));
     for (let i = 1; i < rows.length; i++) rerender(bar(rows, i));
     expect(frameSrcs(container)).toEqual(
-      rows.slice(2).map((row) => `..${row.link}/edit?auth=a%2Bb`),
+      rows.slice(2).map((row) => `..${row.link}/edit?auth=a%2Bb`).sort(),
     );
     // Going back to a sheet that is still mounted does not evict anything.
     rerender(bar(rows, 2));
@@ -101,6 +101,27 @@ describe('<TabBar />', () => {
     }
     expect(container.querySelectorAll('iframe')).toHaveLength(MAX_MOUNTED_SHEETS);
     expect(container.querySelectorAll('[data-state="active"] iframe')).toHaveLength(1);
+  });
+
+  it('does not move mounted frames in the DOM when the TOC is reordered', () => {
+    const [a, b, c, d] = ['/a', '/b', '/c', '/d'].map((link, i) => ({
+      link,
+      title: link,
+      row: i + 2,
+    })) as [FoldrRow, FoldrRow, FoldrRow, FoldrRow];
+    const { rerender, container } = render(bar([a, b, c], 0));
+    rerender(bar([a, b, c], 1));
+    const panels = container.querySelector('[role="tabpanel"]')!.parentElement!;
+    const observer = new MutationObserver(() => {});
+    observer.observe(panels, { childList: true });
+    // React moves a node by taking it out first, and an iframe taken out loses its document.
+    rerender(bar([c, b, a], 1, 1));
+    rerender(bar([d, b, c, a], 3, 2));
+    expect(observer.takeRecords().flatMap((record) => [...record.removedNodes])).toEqual([]);
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['/d', '/b', '/c', '/a']);
+    expect(container.querySelector('[data-state="active"] iframe')?.getAttribute('src')).toBe(
+      '../a/edit?auth=a%2Bb',
+    );
   });
 
   it('forgets a row that left the TOC, so it is not remounted unseen', () => {

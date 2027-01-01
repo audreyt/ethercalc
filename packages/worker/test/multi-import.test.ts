@@ -751,3 +751,101 @@ describe('canonical two-sheet workbook: TOC + child contract', () => {
     expect(cells2.A3?.datavalue).toBe(30);
   });
 });
+
+it.each(['xlsx', 'ods', 'fods'])('keeps sibling formulas local across a %s round trip', async format => {
+  const source = `round-${format}-${Math.random().toString(36).slice(2, 8)}`;
+  const copy = `copy-${source}`;
+  expect((await request('PUT', `/=${source}.xlsx`, twoSheetXlsx())).status).toBe(201);
+  expect((await postCommand(`${source}.1`, `set C1 formula '${source}.2'!A3`)).status).toBe(202);
+  const file = await request('GET', `/=${source}.${format}`);
+  expect(file.status).toBe(200);
+  const imported = await request('PUT', `/=${copy}.${format}`, await file.arrayBuffer());
+  expect(imported.status).toBe(201);
+  expect((await postCommand(`${copy}.2`, 'set A1 value n 22')).status).toBe(202);
+  expect((await postCommand(`${copy}.1`, 'set D1 value n 1')).status).toBe(202);
+  const cell = async (base: string) => (await request('GET', `/_/${base}.1/cells/C1`)).json();
+  expect(await cell(copy)).toMatchObject({ formula: `'${copy}.2'!A3`, datavalue: 42 });
+  expect(await cell(source)).toMatchObject({ formula: `'${source}.2'!A3`, datavalue: 30 });
+});
+it("matches the saved sibling through a negotiated editor read without returning the referring sheet", async () => {
+  const room = "editor-saved-copy";
+  expect((await request("PUT", `/=${room}.xlsx`, twoSheetXlsx())).status).toBe(201);
+  const own = `${room}.1`;
+  const sibling = `${room}.2`;
+  expect((await postCommand(own, `set C1 formula '${sibling}'!A3`)).status).toBe(202);
+  const e = env as unknown as Env;
+  const stub = e.ROOM.get(e.ROOM.idFromName(own));
+  const response = await stub.fetch(`https://do.local/_do/ws?user=u&room=${own}`, {
+    headers: { Upgrade: "websocket" },
+  });
+  const socket = response.webSocket!;
+  socket.accept();
+  const ask = (msg: object) =>
+    new Promise<Record<string, unknown>>((resolve) => {
+      socket.addEventListener("message", (ev) => resolve(JSON.parse(String(ev.data))), {
+        once: true,
+      });
+      socket.send(JSON.stringify(msg));
+    });
+  try {
+    expect((await ask({ type: "ask.log", user: "u", room: own, receipts: true })).receipts).toBe(
+      true,
+    );
+    const reply = await ask({ type: "ask.recalc", room: sibling });
+    expect(reply.savedCopy).toBe(true);
+    expect(reply.snapshot).toContain("cell:A3:vtf:n:30:");
+    expect(reply.snapshot).not.toContain("cell:C1:");
+    expect((await ask({ type: "ask.recalc", room: "other" })).snapshot).toBe("");
+  } finally {
+    socket.close();
+  }
+});
+
+it('round trips multilingual raw child uploads for both replace and append',async()=>{
+  const book=XLSX.utils.book_new();
+  const rows=Array.from({length:240},(_,i)=>[String(i)+'家園🌱'.repeat(90)]);
+  XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet(rows),'Green');
+  const bytes=new Uint8Array(XLSX.write(book,{type:'array',bookType:'xlsx'}) as ArrayBuffer);
+  const base=`raw-${Math.random().toString(36).slice(2,9)}`;
+  for(const [method,index] of [['PUT',1],['POST',2]] as const){
+    expect((await request(method,`/=${base}.xlsx`,bytes)).status).toBe(201);
+    const value=await (await request('GET',`/_/${base}.${index}/cells/A240`)).json();
+    expect(value).toMatchObject({datavalue:rows[239]![0]});
+  }
+});
+it('automatically updates approved public values in a private destination and honors revocation',async()=>{
+ const source='liveprices',dest='privatecalc';
+ const e=env as unknown as Env;
+ const owner={uid:AUTH_UID,exp:AUTH_EXP};
+ expect((await doFetch(e,dest,'/_do/init-private',{method:'POST',body:JSON.stringify({snapshot:'version:1.5\n',acl:{owner:AUTH_UID,readers:[],writers:[]}})},owner)).status).toBe(201);
+ const cell=async()=>await(await requestWithAuth('GET',`/_/${dest}/cells/B1`)).json() as {datavalue:unknown};
+ expect((await postCommand(source,'set A1 formula 38+2')).status).toBe(202);
+ expect((await doFetch(e,dest,'/_do/commands',{method:'POST',body:`set B1 formula '${source}'!A1+2`},owner)).status).toBe(202);
+ expect((await cell()).datavalue).not.toBe(42);
+ const link=`/_/${dest}/source/${source}`;
+ expect((await requestWithAuth('POST',link)).status).toBe(200);
+ expect((await cell()).datavalue).toBe(42);
+ expect((await postCommand(source,'set A1 value n 49')).status).toBe(202);
+ expect((await cell()).datavalue).toBe(51);
+ expect((await requestWithAuth('DELETE',link)).status).toBe(200);
+ expect((await cell()).datavalue).not.toBe(51);
+});
+
+it('keeps managed private siblings live and uses the owner grant of the workbook for external values',async()=>{
+ const base='linkedbook',src='bookrates',sheet=base+'.1';
+ const e=env as unknown as Env,owner={uid:AUTH_UID,exp:AUTH_EXP};
+ expect((await doFetch(e,base,'/_do/init-private',{method:'POST',body:JSON.stringify({snapshot:'version:1.5\n',acl:{owner:AUTH_UID,readers:[],writers:[]}})},owner)).status).toBe(201);
+ expect((await requestWithAuth('PUT',`/=${base}.xlsx`,twoSheetXlsx())).status).toBe(201);
+ expect((await postCommand(src,'set A1 value n 12')).status).toBe(202);
+ const cell=async(coord:string)=>await (await requestWithAuth('GET',`/_/${sheet}/cells/${coord}`)).json() as {datavalue:unknown};
+ const edit=(body:string)=>doFetch(e,sheet,'/_do/commands',{method:'POST',body},owner);
+ expect((await edit(`set C1 formula '${base}.2'!A3`)).status).toBe(202);
+ expect((await cell('C1')).datavalue).toBe(30);
+ expect((await edit(`set D1 formula '${src}'!A1+C1`)).status).toBe(202);
+ expect((await cell('D1')).datavalue).not.toBe(42);
+ expect((await requestWithAuth('POST',`/_/${base}/source/${src}`)).status).toBe(200);
+ expect((await cell('D1')).datavalue).toBe(42);
+ expect((await requestWithAuth('DELETE',`/_/${base}/source/${src}`)).status).toBe(200);
+ expect((await cell('D1')).datavalue).not.toBe(42);
+ expect((await cell('C1')).datavalue).toBe(30);
+});

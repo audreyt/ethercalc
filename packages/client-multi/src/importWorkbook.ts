@@ -1,4 +1,4 @@
-import type { HackFoldr } from './Foldr.ts';
+import type { FetchImpl, HackFoldr } from './Foldr.ts';
 import { withAuthQuery } from './url.ts';
 
 /**
@@ -24,7 +24,7 @@ export interface ImportWorkbookOptions {
   readonly basePath: string;
   readonly auth?: string | null;
   readonly file: File;
-  readonly fetchImpl: typeof fetch;
+  readonly fetchImpl: FetchImpl;
   readonly alertImpl: (message: string) => void;
 }
 
@@ -72,7 +72,7 @@ export async function appendImportedWorkbook({
   const base = basePath.replace(/\/+$/, '');
   const stem = file.name.replace(/\.[^/.]+$/, '');
   const params = stem.trim() ? `?title=${encodeURIComponent(stem.trim().slice(0, 256))}` : '';
-  const url = withAuthQuery(`${base}/_/=${index}/${ext}${params}`, auth);
+  const url = withAuthQuery(`${base}/_/=${encodeURIComponent(index)}/${ext}${params}`, auth);
 
   let response: Response;
   try {

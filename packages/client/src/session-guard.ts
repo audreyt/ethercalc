@@ -16,6 +16,12 @@
  *      a missed deadline) and says the most recent edit may be gone.
  *   3. Surfaces a lost connection and a reconnect give-up, and lets the page
  *      warn before unload while edits are still queued.
+ *   4. Reports an edit that was too large to send. The grid has applied it
+ *      and the server never will, so both the notice and the unload warning
+ *      last until the page is reloaded.
+ *   5. Tells the user when the server, too busy to authorize an edit, threw
+ *      it away, and keeps telling them until they dismiss the notice: the
+ *      edit does not come back with the reconnect.
  *
  * DOM-free: `boot.ts` supplies whoami/sign-in/timers and renders the view.
  */
@@ -49,7 +55,9 @@ export type SessionGuardView =
       readonly signInFailed: boolean;
     }
   | { readonly kind: 'unreachable' }
-  | { readonly kind: 'reconnecting' };
+  | { readonly kind: 'unsaved' }
+  | { readonly kind: 'reconnecting' }
+  | { readonly kind: 'edit-too-large' };
 
 export interface SessionGuardHost {
   readonly whoami: () => Promise<WhoamiState>;
@@ -67,7 +75,8 @@ export interface SessionGuard {
   /** Passkey sign-in from the banner; reconnects and flushes on success. */
   signIn(): Promise<void>;
   retry(): void;
-  /** True while sheet edits are queued that the server has not received. */
+  dismiss(): void;
+  /** True while this tab displays edits the server may not hold. */
   shouldWarnOnUnload(): boolean;
 }
 
@@ -80,7 +89,9 @@ export function createSessionGuard(
   let signInReason: 'expiring' | 'signed-out' | null = null;
   let signInFailed = false;
   let unreachable = false;
+  let unsaved = false;
   let reconnecting = false;
+  let editTooLarge = false;
   let timer: number | null = null;
   // When the session ends, on the client clock, per the last whoami that
   // reported it. A failed whoami keeps it, so monitoring and the hold
@@ -93,8 +104,12 @@ export function createSessionGuard(
       host.render({ kind: 'sign-in', reason: signInReason, signInFailed });
     } else if (unreachable) {
       host.render({ kind: 'unreachable' });
+    } else if (unsaved) {
+      host.render({ kind: 'unsaved' });
     } else if (reconnecting) {
       host.render({ kind: 'reconnecting' });
+    } else if (editTooLarge) {
+      host.render({ kind: 'edit-too-large' });
     } else {
       host.render(null);
     }
@@ -178,12 +193,18 @@ export function createSessionGuard(
         }
         signInReason = 'signed-out';
         break;
+      case 'edit_refused':
+        unsaved = true;
+        break;
       case 'reconnecting':
         if (status.attempt < RECONNECTING_NOTICE_ATTEMPT) return;
         reconnecting = true;
         break;
       case 'reconnect_failed':
         unreachable = true;
+        break;
+      case 'edit_too_large':
+        editTooLarge = true;
         break;
       case 'error':
         return;
@@ -211,18 +232,24 @@ export function createSessionGuard(
     adapter.reconnectNow();
   }
 
+  function dismiss(): void {
+    unsaved = false;
+    render();
+  }
+
   return {
     onStatus,
     refresh,
     signIn,
     retry,
-    shouldWarnOnUnload: () => adapter.queuedEditCount > 0,
+    dismiss,
+    shouldWarnOnUnload: () => editTooLarge || unsaved || adapter.queuedEditCount > 0,
   };
 }
 
 export function describeSessionGuardView(view: SessionGuardView): {
   readonly message: string;
-  readonly action: { readonly kind: 'sign-in' | 'retry'; readonly label: string } | null;
+  readonly action: { readonly kind: 'sign-in' | 'retry' | 'dismiss'; readonly label: string } | null;
 } {
   switch (view.kind) {
     case 'sign-in': {
@@ -240,9 +267,21 @@ export function describeSessionGuardView(view: SessionGuardView): {
         message: "Can't reach the EtherCalc server. Your changes are held in this tab; keep it open.",
         action: { kind: 'retry', label: 'Retry' },
       };
+    case 'unsaved':
+      return {
+        message:
+          'The server was busy and may not have saved some of your edits. Open this sheet in a new tab to check, and continue there.',
+        action: { kind: 'dismiss', label: 'Dismiss' },
+      };
     case 'reconnecting':
       return {
         message: "Connection lost. Reconnecting; your changes are held in this tab until it's back.",
+        action: null,
+      };
+    case 'edit-too-large':
+      return {
+        message:
+          'One of your changes was too large to save, so this tab is now out of step with the saved sheet. Copy what you need, then reload the page before making more edits.',
         action: null,
       };
   }

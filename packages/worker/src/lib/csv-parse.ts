@@ -1,8 +1,7 @@
 /**
  * Minimal inline CSV parser — takes the CSV text SocialCalc emits via
- * `exportCSV()` and returns a `string[][]` grid. Used by the `csv.json`
- * export route to mirror the legacy `csv-parse(csv, delimiter: ',')` call
- * in `src/main.ls:156-160`.
+ * `exportCSV()` and returns a `string[][]` grid, as the legacy
+ * `csv-parse(csv, delimiter: ',')` call in `src/main.ls:156-160` did.
  *
  * Why inline instead of importing `csv-parse`:
  *   1. The legacy version (`csv-parse@0.0.6`) has an ancient callback API we
@@ -35,6 +34,8 @@
  *   - A lone CR (not followed by LF) is field data, never a line terminator:
  *     SocialCalc ends rows with LF and does not quote a field for containing
  *     a CR, so splitting there would invent rows the sheet does not have.
+ *   - With `delimiter` `'\t'` the same grammar reads TSV: fields end at a tab
+ *     and `,` is ordinary field data.
  *
  * The parser is a small state machine — five states (FIELD_START, UNQUOTED,
  * QUOTED, QUOTE_IN_QUOTED, AFTER_QUOTED). The state is encoded implicitly in
@@ -46,19 +47,19 @@
  * reachable through `rows` until the whole document is parsed, which costs
  * tens of heap bytes per input character on a large export.
  */
-export function parseCSV(csv: string): string[][] {
+export function parseCSV(csv: string, delimiter: ',' | '\t' = ','): string[][] {
   if (csv.length === 0) return [];
 
   const rows: string[][] = [];
   let currentRow: string[] = [];
   let field = '';
   let justExitedQuote = false;
-  const fieldEnd = /,|\r\n|\n/g;
+  const fieldEnd = new RegExp(`${delimiter}|\r\n|\n`, 'g');
 
   for (let i = 0; i < csv.length; i++) {
     const ch = csv[i];
 
-    if (ch === ',') {
+    if (ch === delimiter) {
       currentRow.push(field);
       field = '';
       justExitedQuote = false;

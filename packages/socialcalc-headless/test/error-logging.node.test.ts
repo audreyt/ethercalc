@@ -36,8 +36,21 @@ describe('logging of SocialCalc errors', () => {
     expect(errors).toHaveBeenCalledTimes(1);
     const [label, detail] = errors.mock.calls[0] as [string, string];
     expect(label).toBe('Error in ExecuteSheetCommand:');
-    expect(detail).toMatch(/^Error: Invalid cell coordinate\n\s+at /);
-    expect(detail.length).toBeLessThanOrEqual(503);
+    expect(detail).toMatch(/^Error: Invalid cell coordinate\\n\s+at [^\n]+$/);
+    expect(detail.replaceAll('\\n', '\n').length).toBeLessThanOrEqual(503);
+  });
+
+  it('escapes everything but printable ASCII in the input it quotes', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    createSpreadsheet().executeCommand('set A1 all :~\r\x1b\x7f\x85\u2028  at x\u2029');
+    // NormalizeLineBreaks converts CR, LS and PS to escaped LF before parsing.
+    expect(errors.mock.calls[0]?.[1]).not.toMatch(/[^\x20-\x7e]/);
+    expect(errors.mock.calls).toEqual([
+      [
+        'Error in ExecuteSheetCommand:',
+        String.raw`Unknown cell type item '~\n\u001b\u007f\u0085\n  at x\n'`,
+      ],
+    ]);
   });
 
   it('bounds the error logged for a snapshot that does not parse', () => {

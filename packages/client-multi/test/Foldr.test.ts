@@ -20,7 +20,8 @@ interface FakeRequest {
 
 function makeFetch(
   responses: Array<
-    { ok?: boolean; status?: number; json?: unknown; throwError?: boolean } | undefined
+    | { ok?: boolean; status?: number; json?: unknown; etag?: string; throwError?: boolean }
+    | undefined
   >,
 ): { fetchImpl: FetchImpl; calls: FakeRequest[] } {
   const calls: FakeRequest[] = [];
@@ -42,6 +43,7 @@ function makeFetch(
     return {
       ok,
       status: r.status ?? (ok ? 200 : 500),
+      headers: new Headers(r.etag ? { etag: r.etag } : {}),
       async json() {
         if (jsonPayload === '__THROW__') throw new Error('bad json');
         return jsonPayload;
@@ -50,6 +52,11 @@ function makeFetch(
   };
   return { fetchImpl, calls };
 }
+
+const HEADER_CELLS = {
+  A1: { datatype: 't', datavalue: '#url' },
+  B1: { datatype: 't', datavalue: '#title' },
+};
 
 describe('HackFoldr', () => {
   beforeEach(() => {
@@ -94,7 +101,7 @@ describe('HackFoldr', () => {
     await foldr.postCsv('/r.3', 'Sheet3');
 
     expect(calls.map((call) => call.url)).toEqual([
-      'http://x/_/r/csv.json?auth=a%2Bb',
+      'http://x/_/r/csv.json?toc=1&auth=a%2Bb',
       'http://x/_/=r/sheet?auth=a%2Bb',
       'http://x/_/r?auth=a%2Bb',
       'http://x/_/r?auth=a%2Bb',
@@ -128,7 +135,7 @@ describe('HackFoldr', () => {
       ]);
       const f = new HackFoldr('http://x', { fetchImpl });
       await f.fetch('r');
-      expect(calls[0]?.url).toBe('http://x/_/r/csv.json');
+      expect(calls[0]?.url).toBe('http://x/_/r/csv.json?toc=1');
       expect(f.rows).toEqual([
         { link: '/r.1', title: 'Sheet1', row: 2 },
         { link: '/r.2', title: 'Sheet2', row: 3 },
@@ -234,7 +241,7 @@ describe('HackFoldr', () => {
         expect(f.wasNonExistent).toBe(false);
         expect(f.wasEmpty).toBe(false);
         expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
-          'GET http://x/_/r/csv.json?auth=k',
+          'GET http://x/_/r/csv.json?toc=1&auth=k',
           'GET http://x/_/r/cells?auth=k',
         ]);
       }
@@ -252,6 +259,60 @@ describe('HackFoldr', () => {
       expect(f.rows).toEqual([]);
       expect(f.wasEmpty).toBe(false);
       expect(calls.every((call) => call.method === 'GET')).toBe(true);
+    });
+
+    it('never seeds a sheet whose stored cells only render the TOC header', async () => {
+      // A formula shows whatever the room it reads holds, header and blanks
+      // included, and that room may be open to anyone.
+      const { A1, B1 } = HEADER_CELLS;
+      const stored: unknown[] = [
+        { A1: { ...A1, datatype: 'f' }, B1: { ...B1, datatype: 'f' } },
+        { A1: { ...A1, datatype: 'f' }, B1 },
+        { A1, B1: { ...B1, datatype: 'f' } },
+        { A1, B1, A2: { datatype: 'f', datavalue: '' } },
+        { A1, B1, C3: { datatype: 'v', datavalue: 7 } },
+        { A1: B1, B1: A1 },
+        { A1 },
+        { B1 },
+        null,
+      ];
+      for (const json of stored) {
+        const { fetchImpl, calls } = makeFetch([{ json: [['#url', '#title']] }, { json }]);
+        const f = new HackFoldr('http://x', { fetchImpl });
+        await f.fetch('r');
+
+        expect(f.rows).toEqual([]);
+        expect(f.wasEmpty).toBe(false);
+        expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+          'GET http://x/_/r/csv.json?toc=1',
+          'GET http://x/_/r/cells',
+        ]);
+      }
+    });
+
+    it('never seeds a sheet that only renders as the header', async () => {
+      const stored: Array<Record<string, unknown>> = [
+        { A1: { datatype: 'f', datavalue: '#url' } },
+        { B1: { datatype: 'f', datavalue: '#title' } },
+        { B1: undefined },
+        { A2: { datatype: 'f', datavalue: '' } },
+        { D4: { datatype: 'v', datavalue: 12 } },
+      ];
+      for (const cells of stored) {
+        const { fetchImpl, calls } = makeFetch([
+          { json: [['#url', '#title'], ['', '']] },
+          { json: { ...HEADER_CELLS, ...cells } },
+        ]);
+        const f = new HackFoldr('http://x', { fetchImpl });
+        await f.fetch('r');
+
+        expect(f.rows).toEqual([]);
+        expect(f.wasEmpty).toBe(false);
+        expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+          'GET http://x/_/r/csv.json?toc=1',
+          'GET http://x/_/r/cells',
+        ]);
+      }
     });
 
     it('never seeds when the room cannot be shown to be unused', async () => {
@@ -278,6 +339,7 @@ describe('HackFoldr', () => {
     it('auto-seeds a header-only workbook through the guarded sheet route', async () => {
       const { fetchImpl, calls } = makeFetch([
         { json: [['#url', '#title']] },
+        { json: { ...HEADER_CELLS, A2: { datatype: null, datavalue: '' } } },
         {
           status: 201,
           json: {
@@ -293,9 +355,9 @@ describe('HackFoldr', () => {
 
       expect(f.rows).toEqual([{ link: '/r.2', title: 'Sheet1', row: 2 }]);
       expect(f.wasEmpty).toBe(false);
-      expect(calls).toHaveLength(2);
-      expect(calls[1]?.url).toBe('http://x/_/=r/sheet');
-      expect(JSON.parse(calls[1]?.body ?? '')).toEqual({
+      expect(calls).toHaveLength(3);
+      expect(calls[2]?.url).toBe('http://x/_/=r/sheet');
+      expect(JSON.parse(calls[2]?.body ?? '')).toEqual({
         title: 'Sheet1',
         requestId: 'seed_empty',
       });
@@ -308,6 +370,7 @@ describe('HackFoldr', () => {
       try {
         const { fetchImpl, calls } = makeFetch([
           { json: [['#url', '#title']] },
+          { json: HEADER_CELLS },
           {
             status: 201,
             json: { sheet: { subroom: 'r.1', link: '/r.1', title: 'Sheet1', row: 2 } },
@@ -317,7 +380,7 @@ describe('HackFoldr', () => {
         await f.fetch('r');
 
         expect(f.rows).toEqual([{ link: '/r.1', title: 'Sheet1', row: 2 }]);
-        expect(JSON.parse(calls[1]?.body ?? '').requestId).toMatch(/^[0-9a-f]{32}$/);
+        expect(JSON.parse(calls[2]?.body ?? '').requestId).toMatch(/^[0-9a-f]{32}$/);
       } finally {
         vi.unstubAllGlobals();
       }
@@ -370,6 +433,7 @@ describe('HackFoldr', () => {
 
       const malformed = makeFetch([
         { json: [['#url', '#title']] },
+        { json: HEADER_CELLS },
         {
           status: 201,
           json: {
@@ -392,6 +456,7 @@ describe('HackFoldr', () => {
 
       const throwing = makeFetch([
         { json: [['#url', '#title']] },
+        { json: HEADER_CELLS },
         { throwError: true },
       ]);
       const throwingFoldr = new HackFoldr('http://x', {
@@ -928,17 +993,54 @@ describe('HackFoldr', () => {
       await expect(f.refreshToc()).resolves.toBe(false);
     });
 
-    it('returns false and keeps rows on fetch failure', async () => {
-      const { fetchImpl } = makeFetch([{ throwError: true }]);
+    it.each([{ throwError: true }, { ok: false }, { json: '__THROW__' }, { json: {} }])(
+      'returns null and keeps rows when %j carries no TOC',
+      async (response) => {
+        const { fetchImpl } = makeFetch([response]);
+        const f = new HackFoldr('http://x', { fetchImpl });
+        f.id = 'r';
+        f.rows = [{ link: '/r.1', title: 'Sheet1', row: 2 }];
+        await expect(f.refreshToc()).resolves.toBeNull();
+        expect(f.rows).toEqual([{ link: '/r.1', title: 'Sheet1', row: 2 }]);
+      },
+    );
+
+    it('sends the version it last read as `since`', async () => {
+      const json = [['#url', '#title'], ['/r.1', 'Sheet1']];
+      const { fetchImpl, calls } = makeFetch([
+        { json, etag: 'W/"10"' },
+        { status: 204 },
+        { json: '__THROW__', etag: 'W/"11"' },
+        { json, etag: '"12-gzip"' },
+        { json },
+        { json },
+      ]);
+      const f = new HackFoldr('http://x', { fetchImpl, auth: 'k' });
+      f.id = 'r';
+      const results: Array<boolean | null> = [];
+      for (let i = 0; i < 6; i++) results.push(await f.refreshToc());
+      expect(results).toEqual([true, false, null, false, false, false]);
+      expect(calls.map((call) => call.url)).toEqual(
+        ['', '10', '10', '10', '12', ''].map((v) => `http://x/_/r/csv.json?toc=1&since=${v}&auth=k`),
+      );
+    });
+
+    it('reverts a local edit the server refused although nothing was saved since', async () => {
+      const { fetchImpl } = makeFetch([
+        { json: [['#url', '#title'], ['/r.1', 'Sheet1']], etag: 'W/"10"' },
+        { ok: false, status: 403 },
+        { status: 204 },
+      ]);
       const f = new HackFoldr('http://x', { fetchImpl });
       f.id = 'r';
-      f.rows = [{ link: '/r.1', title: 'Sheet1', row: 2 }];
-      await expect(f.refreshToc()).resolves.toBe(false);
-      expect(f.rows).toEqual([{ link: '/r.1', title: 'Sheet1', row: 2 }]);
+      await f.refreshToc();
+      await f.setAt(0, { title: 'Refused' });
+      await expect(f.refreshToc()).resolves.toBe(true);
+      expect(f.titles()).toEqual(['Sheet1']);
     });
 
     it('returns false when the server TOC is unchanged', async () => {
-      const { fetchImpl } = makeFetch([
+      const { fetchImpl, calls } = makeFetch([
         { json: [['#url', '#title'], ['/r.1', 'Sheet1'], ['/r.2', 'Sheet2']] },
       ]);
       const f = new HackFoldr('http://x', { fetchImpl });
@@ -948,6 +1050,7 @@ describe('HackFoldr', () => {
         { link: '/r.2', title: 'Sheet2', row: 3 },
       ];
       await expect(f.refreshToc()).resolves.toBe(false);
+      expect(calls[0]?.url).toBe('http://x/_/r/csv.json?toc=1&since=');
     });
 
     it('updates rows and returns true when a peer adds a tab', async () => {
@@ -1014,4 +1117,18 @@ describe('HackFoldr', () => {
     });
   });
 
+  describe('ping()', () => {
+    it.each([
+      [{}, true],
+      [{ ok: false, status: 404 }, true],
+      [{ ok: false, status: 500 }, false],
+      [{ throwError: true }, false],
+    ])('reads %j as responded: %s', async (response, responded) => {
+      const { fetchImpl, calls } = makeFetch([response]);
+      const f = new HackFoldr('http://x', { fetchImpl });
+      f.id = 'r';
+      await expect(f.ping()).resolves.toBe(responded);
+      expect(calls[0]?.url).toBe('http://x/_/r/access');
+    });
+  });
 });

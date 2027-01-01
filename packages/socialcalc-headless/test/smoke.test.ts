@@ -179,3 +179,29 @@ describe('socialcalc headless (Phase 1 spike — Plan A)', () => {
     expect(ss.exportCSV()).toBe('a,b,c\n1,2,3\n');
   });
 });
+
+it('retains a formula at the saved edge even when its result is blank', () => {
+  const ss = createSpreadsheet();
+  ss.executeCommand('set D8 formula A1\nrecalc');
+  const cell = ss.exportCell('D8') as { valuetype: string; datatype: string; datavalue: unknown };
+  expect(cell.datatype).toBe('f');
+  cell.valuetype = 'b';
+  cell.datavalue = '';
+  expect(ss.saveDimensions()).toMatchObject({ rows: 8, columns: 4 });
+  const reopened = createSpreadsheet({ snapshot: ss.createSpreadsheetSave() });
+  expect(reopened.exportCell('D8')).toMatchObject({ datatype: 'f', formula: 'A1' });
+});
+
+it('round trips a styled sheet through the live cache supplement', () => {
+  const ss = createSpreadsheet();
+  expect(ss.executeCommand('set A1 text t hello\nset A1 color rgb(20,30,40)\nset B2 value n 17')).toBe(true);
+  const saved = ss.saveDimensions();
+  const snapshot = ss.createSpreadsheetSave();
+  const unsaved = ss.exportUnsaved(saved, 4 * 1024 * 1024);
+  expect(unsaved).not.toBeNull();
+  expect(ss.exportUnsaved(saved, 1)).toBeNull();
+  const restored = createSpreadsheet({ snapshot, unsaved: unsaved! });
+  expect(restored.exportGrid()).toEqual(ss.exportGrid());
+  expect(restored.exportCell('A1')).toMatchObject({ datavalue: 'hello', color: 1 });
+  expect(restored.createSpreadsheetSave()).toContain('rgb(20,30,40)');
+});

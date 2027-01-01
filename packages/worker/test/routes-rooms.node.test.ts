@@ -1,4 +1,5 @@
 import { STORAGE_KEYS } from '@ethercalc/shared/storage-keys';
+import { csvToSave } from '@ethercalc/socialcalc-headless';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 /**
@@ -18,11 +19,6 @@ import { buildApp } from '../src/index.ts';
 import { computeAuth } from '../src/lib/auth.ts';
 import { MAX_SOCIALCALC_COL } from '../src/lib/command-limits.ts';
 import { resetLiveRooms } from '../src/lib/live-rooms.ts';
-import {
-  MAX_SNAPSHOT_BYTES_IN_FLIGHT,
-  setSnapshotBytesInFlightLimit,
-  withSnapshotBody,
-} from '../src/lib/snapshot-budget.ts';
 import { RoomDO } from '../src/room.ts';
 
 interface Call {
@@ -164,15 +160,18 @@ function makePrivateRoomDoNamespace(snapshot = 'PRIVATE-SECRET'): {
     },
     async list(opts?: {
       prefix?: string;
+      startAfter?: string;
       end?: string;
       reverse?: boolean;
       limit?: number;
     }): Promise<Map<string, unknown>> {
       const out = new Map<string, unknown>();
       const prefix = opts?.prefix ?? '';
+      const startAfter = opts?.startAfter;
       const end = opts?.end;
       let keys = Array.from(record.map.keys())
         .filter((key) => key.startsWith(prefix) && (end === undefined || key < end))
+        .filter((key) => startAfter === undefined || key > startAfter)
         .sort();
       if (opts?.reverse) keys.reverse();
       if (opts?.limit !== undefined) keys = keys.slice(0, opts.limit);
@@ -1754,55 +1753,35 @@ describe('GET /_/:room forwards Content-Length', () => {
     expect(res.headers.get('Content-Length')).toBe('4');
     expect(await res.text()).toBe('SNAP');
   });
+});
 
-  it('returns 503 on POST /_/:room loadclipboard when snapshot budget is full', async () => {
-    // Filling the production ceiling means reading a 32 MiB body through the
-    // instrumented saver. A few bytes against a narrowed ceiling is the same
-    // refusal.
-    const budget = 8;
-    setSnapshotBytesInFlightLimit(budget);
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let held!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      held = resolve;
-    });
-    const blocker = withSnapshotBody(
-      new Request('https://do/_do/snapshot', {
-        method: 'PUT',
-        body: new Uint8Array(budget),
+describe('POST /_/:room append rows', () => {
+  it('stores every row of overlapping appends', async () => {
+    const { env } = makePrivateRoomDoNamespace(csvToSave('order,amount\n'));
+    const app = buildApp();
+    const rows = ['order-1,10', 'order-2,20', 'order-3,30'];
+    const pastes = await Promise.all(
+      rows.map(async (row) => {
+        const res = await app.request(
+          '/_/existing-private',
+          {
+            method: 'POST',
+            headers: { Cookie: AUTH_COOKIE, 'Content-Type': 'text/csv' },
+            body: `${row}\n`,
+          },
+          withAuth(env),
+        );
+        expect(res.status).toBe(202);
+        return ((await res.json()) as { command: string[] }).command[1];
       }),
-      async () => {
-        held();
-        await gate;
-        return new Response('OK', { status: 201 });
-      },
     );
-    await entered;
-    try {
-      const { env } = makeFakeRoomNamespace((call) =>
-        call.url.includes('/_do/snapshot')
-          ? new Response('cell:A1:t:hi\n')
-          : new Response('OK', { status: 200 }),
-      );
-      const res = await buildApp().request(
-        '/_/r',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/csv' },
-          body: 'a,b\n',
-        },
-        env,
-      );
-      expect(res.status).toBe(503);
-      expect(res.headers.get('Retry-After')).toBe('5');
-    } finally {
-      release();
-      await blocker;
-      setSnapshotBytesInFlightLimit(MAX_SNAPSHOT_BYTES_IN_FLIGHT);
-    }
+    expect(pastes.sort()).toEqual(['paste A2 all', 'paste A3 all', 'paste A4 all']);
+    const csv = await app.request(
+      '/_/existing-private/csv',
+      { headers: { Cookie: AUTH_COOKIE } },
+      withAuth(env),
+    );
+    expect((await csv.text()).trim().split('\n').sort()).toEqual(['order,amount', ...rows]);
   });
 });
 
@@ -1827,4 +1806,13 @@ describe('single-sheet formats on a multi-sheet workbook (#861)', () => {
     expect(res.status).toBe(200);
     expect(calls[0]?.url).toContain('/_do/csv?name=r.1');
   });
+});
+it('forwards public source decisions with the verified destination principal',async()=>{
+ const {env,calls}=makeFakeRoomNamespace(()=>new Response('OK'));const app=buildApp();
+ for(const method of ['POST','DELETE']){
+ const url='https://t.test/_/book/source/rates';
+ expect((await app.fetch(new Request(url,{method}),withAuth(env) as never)).status).toBe(403);
+ expect((await app.fetch(new Request(url,{method,headers:{Cookie:AUTH_COOKIE}}),withAuth(env) as never)).status).toBe(200);
+ expect(calls.at(-1)).toMatchObject({method,uid:AUTH_UID,url:'https://do.local/_do/source?source=rates&name=book'});
+ }
 });

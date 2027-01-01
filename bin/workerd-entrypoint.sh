@@ -98,12 +98,15 @@ fi
 # Every awake room holds three file descriptors (config.capnp:
 # durableObjectStorage) and workerd exits when accept() finds none left.
 # Take all the hard limit allows, then tell the Worker how many rooms fit:
-# nine tenths of the descriptors, three per room.
+# eight for every 29 descriptors. The rooms use 24 of those, the Worker
+# grants WebSockets three more, and the last two cover workerd's own files
+# and the requests in flight. At 1024 the WebSockets' part is larger than
+# the number of connections deploy/nginx allows a single address.
 ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || true
 if [[ -z "${ETHERCALC_LIVE_ROOM_LIMIT:-}" ]]; then
   nofile="$(ulimit -Sn)"
   if [[ "$nofile" == "unlimited" ]]; then nofile=1048576; fi
-  export ETHERCALC_LIVE_ROOM_LIMIT="$(( nofile * 3 / 10 ))"
+  export ETHERCALC_LIVE_ROOM_LIMIT="$(( nofile * 8 / 29 ))"
 fi
 
 # Privilege drop (SH-8). The image deliberately has no `USER` directive:

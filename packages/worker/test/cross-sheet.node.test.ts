@@ -450,3 +450,40 @@ describe('cross-sheet fetch guards', () => {
     expect(ss.added).toEqual(['fine']);
   });
 });
+
+it('keeps UTF-8 decoder state across internal and transport boundaries', async () => {
+  const text = 'a'.repeat(16382) + '🌱一' + 'b'.repeat(32768);
+  const bytes = new TextEncoder().encode(text);
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, 16383));
+      controller.enqueue(new Uint8Array());
+      controller.enqueue(bytes.subarray(16383));
+      controller.close();
+    },
+  }));
+  expect(await readBoundedResponseText(response, bytes.length)).toBe(text);
+});
+import { MAX_SIBLING_RECORDS } from "@ethercalc/shared/messages";
+import { SiblingBusyError } from "../src/lib/snapshot-budget.ts";
+it("prevents partial recomputation and clears parsed copies at the combined record limit", () => {
+  const ss = {
+    findCrossSheetRefs: () => [],
+    addSiblingSheet: vi.fn(),
+    resetSiblingSheets: vi.fn(),
+    recalc: vi.fn(),
+  };
+  const saves = new Map([
+    ["first", "\n".repeat(MAX_SIBLING_RECORDS)],
+    ["second", "another"],
+  ]);
+  expect(() => applySiblingSaves(ss, ["first", "second"], saves)).toThrow(SiblingBusyError);
+  expect(ss.resetSiblingSheets).toHaveBeenCalledTimes(2);
+  expect(ss.addSiblingSheet).toHaveBeenCalledTimes(1);
+  expect(ss.recalc).not.toHaveBeenCalled();
+  ss.recalc.mockImplementationOnce(() => {
+    throw new Error("stopped");
+  });
+  expect(() => applySiblingSaves(ss, ["first"], saves)).toThrow("stopped");
+  expect(ss.resetSiblingSheets).toHaveBeenCalledTimes(4);
+});

@@ -1,4 +1,6 @@
 import {
+  frameAwareFetch,
+  holdsLiteral,
   isSafeMultiSheetLink,
   isWorkbookChildLink,
   MAX_MULTI_SHEETS,
@@ -11,12 +13,13 @@ import { withAuthQuery } from './url.ts';
  *
  * Semantics preserved:
  *   - Strip trailing slashes from `base` on construction.
- *   - `fetch(id)` GETs `{base}/_/{id}/csv.json`, drops the header row, and
+ *   - `fetch(id)` GETs `{base}/_/{id}/csv.json?toc=1`, drops the header row, and
  *     builds `rows = [{link, title, row}]` for each body row where `link` is
  *     non-empty and not `#…`-prefixed. Missing titles become `SheetN` where
  *     `N = idx+2` in the source sheet (row `2` onwards, matching legacy).
+ *     With `toc=1` a private room omits every link that was not typed.
  *   - If the TOC is empty and the room is unused (no stored cells, or only
- *     the `#url/#title` header), seeds the first sheet through the guarded
+ *     a typed `#url/#title` header), seeds the first sheet through the guarded
  *     `POST /_/=:room/sheet` endpoint. A room that holds anything else is
  *     somebody's sheet: loading the page never writes to it.
  *   - `push(row)` asks that endpoint to allocate and initialize the child
@@ -42,7 +45,7 @@ export interface FoldrPushResponse {
   command?: unknown;
 }
 
-export type FetchImpl = typeof fetch;
+export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
 export type RequestIdFactory = () => string;
 
 export interface FoldrOptions {
@@ -61,6 +64,7 @@ export interface FoldrOptions {
  */
 export class HackFoldr {
   readonly base: string;
+  /** The room name, decoded. Use `segment` when building a request URL. */
   id = '';
   rows: FoldrRow[] = [];
   wasNonExistent = false;
@@ -68,12 +72,18 @@ export class HackFoldr {
   private readonly fetchImpl: FetchImpl;
   private readonly requestIdFactory: RequestIdFactory;
   private readonly auth: string | null;
+  /** The server's TOC as `refreshToc` last read it; an empty export has no rows. */
+  private synced: { version: string; rows: readonly FoldrRow[] | null } = { version: '', rows: null };
 
   constructor(base: string, options: FoldrOptions = {}) {
     this.base = base.replace(/\/+$/, '');
-    this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
+    this.fetchImpl = options.fetchImpl ?? frameAwareFetch(globalThis);
     this.requestIdFactory = options.requestIdFactory ?? defaultRequestId;
     this.auth = options.auth ?? null;
+  }
+
+  private get segment(): string {
+    return encodeURIComponent(this.id);
   }
 
   size(): number {
@@ -105,7 +115,7 @@ export class HackFoldr {
    */
   async fetch(id: string): Promise<this> {
     this.id = id;
-    const body = await this.loadJson('csv.json');
+    const body = await this.loadJson('csv.json?toc=1');
     if (Array.isArray(body) && body.length > 0) {
       this.rows = parseTocBody(body, this.id);
     } else {
@@ -117,7 +127,7 @@ export class HackFoldr {
       // none either. Loading the page is a plain navigation, so it may only
       // initialize a room that verifiably holds nobody's data. Otherwise
       // leave it alone, lazy `initIfNeeded` included.
-      if (!isHeaderOnlyToc(body) && !(await this.hasNoCells())) {
+      if (!(await this.isUnused())) {
         this.wasNonExistent = false;
         return this;
       }
@@ -131,40 +141,74 @@ export class HackFoldr {
 
   /**
    * Re-fetch the TOC without seeding or touching init flags. Returns `true`
-   * when the in-memory row list changed (add/rename/delete from a peer).
+   * when the in-memory row list changed (add/rename/delete from a peer), and
+   * `null` when the request brought no TOC back. The server is told which
+   * version was read last: it answers 204 instead of exporting the sheet
+   * again for as long as nothing newer has been saved.
    */
-  async refreshToc(): Promise<boolean> {
+  async refreshToc(): Promise<boolean | null> {
     if (!this.id) return false;
-    const body = await this.loadJson('csv.json');
-    if (!Array.isArray(body) || body.length === 0) return false;
-    const next = parseTocBody(body, this.id);
-    if (tocRowsEqual(this.rows, next)) return false;
-    this.rows = next;
+    let synced = this.synced;
+    try {
+      const res = await this.get(`csv.json?toc=1&since=${synced.version}`);
+      if (res.status !== 204) {
+        const body: unknown = res.ok ? await res.json() : null;
+        if (!Array.isArray(body)) return null;
+        synced = this.synced = {
+          // A proxy may weaken or suffix the ETag: only its digits count.
+          version: /\d+/.exec(res.headers?.get('etag') ?? '')?.[0] ?? '',
+          rows: body.length === 0 ? null : parseTocBody(body, this.id),
+        };
+      }
+    } catch {
+      return null;
+    }
+    if (!synced.rows || tocRowsEqual(this.rows, synced.rows)) return false;
+    // Copied: local edits mutate `this.rows` in place, and the server may refuse them.
+    this.rows = synced.rows.map((row) => ({ ...row }));
     return true;
   }
 
   /**
-   * `csv.json` carries display text only, so a sheet of formulas that
-   * currently render blank looks empty there. The stored cell map does not.
+   * Check reachability without loading sheet data. Use the access route
+   * so the request adds no work and only waits behind what the server is
+   * already busy with; a refusal counts as an answer too.
    */
-  private async hasNoCells(): Promise<boolean> {
+  async ping(): Promise<boolean> {
+    try {
+      const res = await this.get('access');
+      return res.ok || res.status < 500;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * `csv.json` carries display text only, so a sheet of formulas that
+   * currently render blank, or as the TOC header, looks unused there. The
+   * stored cell map does not.
+   */
+  private async isUnused(): Promise<boolean> {
     const cells = await this.loadJson('cells');
     return (
       cells !== null &&
       typeof cells === 'object' &&
       !Array.isArray(cells) &&
-      Object.keys(cells).length === 0
+      (Object.keys(cells).length === 0 || isHeaderOnlyToc(cells as Record<string, unknown>))
     );
   }
 
-  private async loadJson(resource: 'csv.json' | 'cells'): Promise<unknown> {
-    const url = withAuthQuery(`${this.base}/_/${this.id}/${resource}`, this.auth);
+  private async loadJson(resource: 'csv.json?toc=1' | 'cells'): Promise<unknown> {
     try {
-      const res = await this.fetchImpl(url);
+      const res = await this.get(resource);
       return res.ok ? await res.json() : null;
     } catch {
       return null;
     }
+  }
+
+  private get(resource: string): Promise<Response> {
+    return this.fetchImpl(withAuthQuery(`${this.base}/_/${this.segment}/${resource}`, this.auth));
   }
 
   /** Ask the server to create and append a new sheet, preserving the `this` API. */
@@ -204,7 +248,7 @@ export class HackFoldr {
 
   private async postSheet(title: string, requestId: string): Promise<FoldrRow | null> {
     try {
-      const res = await this.fetchImpl(withAuthQuery(`${this.base}/_/=${this.id}/sheet`, this.auth), {
+      const res = await this.fetchImpl(withAuthQuery(`${this.base}/_/=${this.segment}/sheet`, this.auth), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -252,7 +296,7 @@ export class HackFoldr {
   async sendCmd(cmd: string): Promise<void> {
     await this.initIfNeeded();
     try {
-      await this.fetchImpl(withAuthQuery(`${this.base}/_/${this.id}`, this.auth), {
+      await this.fetchImpl(withAuthQuery(`${this.base}/_/${this.segment}`, this.auth), {
         method: 'POST',
         headers: { 'content-type': 'text/plain' },
         body: cmd,
@@ -302,7 +346,7 @@ export class HackFoldr {
 
   private async postCsvBody(body: string): Promise<FoldrPushResponse | null> {
     try {
-      const res = await this.fetchImpl(withAuthQuery(`${this.base}/_/${this.id}`, this.auth), {
+      const res = await this.fetchImpl(withAuthQuery(`${this.base}/_/${this.segment}`, this.auth), {
         method: 'POST',
         headers: {
           'content-type': 'text/csv',
@@ -365,15 +409,11 @@ function parseCreatedSheet(body: unknown, workbook: string): FoldrRow | null {
 }
 
 /** A workbook whose sheet rows were all removed: only `#url/#title` is left. */
-function isHeaderOnlyToc(body: unknown): boolean {
-  if (!Array.isArray(body)) return false;
-  const [header, ...rest] = body as unknown[];
+function isHeaderOnlyToc({ A1, B1, ...rest }: Record<string, unknown>): boolean {
   return (
-    Array.isArray(header) &&
-    header[0] === '#url' &&
-    header[1] === '#title' &&
-    header.slice(2).every((cell) => cell === '') &&
-    rest.every((row) => Array.isArray(row) && row.every((cell) => cell === ''))
+    holdsLiteral(A1, '#url') &&
+    holdsLiteral(B1, '#title') &&
+    Object.values(rest).every((cell) => holdsLiteral(cell, ''))
   );
 }
 

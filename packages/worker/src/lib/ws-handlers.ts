@@ -23,12 +23,14 @@
  *   - AGENTS.md §6.4 — auth gate (rejected writes silently drop)
  *   - `src/lib/ws-dispatch.ts` — the pure builder helpers reused here
  */
+import { SiblingBusyError } from './snapshot-budget.ts';
 import type {
   ClientMessage,
   ExecuteClientMessage,
   ServerMessage,
 } from '@ethercalc/shared/messages';
 
+import { decodeRoom } from './room-name.ts';
 import {
   buildAskEcellBroadcast,
   buildChatBroadcast,
@@ -100,8 +102,10 @@ export interface WsContext {
    * True iff the supplied auth matches the configured HMAC. When no
    * `ETHERCALC_KEY` is set, falls back to identity compare. Callers pass
    * `ctx.auth` (cached at handshake) to avoid a per-frame hash.
+   * Pass `isEdit` for a frame its sender displays as already applied: if
+   * no verdict can be had, the socket is closed so that the loss shows.
    */
-  readonly verifyAuth: () => Promise<boolean>;
+  readonly verifyAuth: (isEdit?: boolean) => Promise<boolean>;
   readonly verifyDeleteAuth: () => Promise<boolean>;
   /**
    * Whether this room may forward `submitform` data to its legacy public
@@ -129,7 +133,7 @@ export async function handleChat(
   ctx: WsContext,
   msg: Extract<ClientMessage, { type: 'chat' }>,
 ): Promise<void> {
-  if (!(await ctx.verifyAuth())) return;
+  if (!(await ctx.verifyAuth(true))) return;
   await ctx.storage.appendLog('chat:', msg.msg);
   await ctx.broadcast(buildChatBroadcast(msg), false);
 }
@@ -171,8 +175,13 @@ export async function handleExecute(
   ctx: WsContext,
   msg: ExecuteClientMessage,
 ): Promise<void> {
-  if (!(await ctx.verifyAuth())) return;
+  // The filter comes first: every editor page sends this command when it
+  // loads, whether or not anything was typed, and it is discarded anyway.
   if (isFilteredExecuteCommand(msg.cmdstr)) return;
+  if (!(await ctx.verifyAuth(true))) {
+    if (msg.receipt) await ctx.reply({ type: 'ignore', receipt: msg.receipt, outcome: 'refused' });
+    return;
+  }
 
   if (isSubmitForm(msg.cmdstr)) {
     if (!(await ctx.allowSubmitForm())) return;
@@ -183,8 +192,11 @@ export async function handleExecute(
     if (siblingCommands.length > 0) {
       const stub = ctx.siblingDo(siblingRoom);
       try {
+        // `siblingRoom` comes from a frame and is therefore encoded, whereas
+        // `?name=` expects the raw name: the one the sibling's D1 rows are
+        // keyed by, on write and on delete alike.
         await stub.fetch(
-          `https://do.local/_do/commands?name=${encodeURIComponent(siblingRoom)}`,
+          `https://do.local/_do/commands?name=${encodeURIComponent(decodeRoom(siblingRoom))}`,
           {
             method: 'POST',
             body: siblingCommands,
@@ -197,7 +209,18 @@ export async function handleExecute(
     return;
   }
 
-  if (!(await ctx.applyCommand(msg.cmdstr))) return;
+  // A sibling turn can fail before the write transaction commits. No
+  // transport failure or ambiguous storage error authorizes replay.
+  let applied: boolean;
+  try {
+    applied = await ctx.applyCommand(msg.cmdstr);
+  } catch (error) {
+    if (!msg.receipt || !(error instanceof SiblingBusyError)) throw error;
+    await ctx.reply({ type: 'ignore', receipt: msg.receipt, outcome: 'busy' });
+    return;
+  }
+  if (msg.receipt) await ctx.reply({ type: 'ignore', receipt: msg.receipt, outcome: applied ? 'stored' : 'refused' });
+  if (!applied) return;
   await ctx.broadcast(buildExecuteBroadcast(msg, false), false);
 }
 
@@ -225,7 +248,9 @@ export async function handleAskLog(
   // just to discard it let a few tiny anonymous `ask.log` frames stall the
   // isolate for every room.
   const replayLog = snapshot ? [] : await ctx.storage.listPrefix('log:');
-  await ctx.reply(buildLogReply(msg, replayLog, chat, snapshot ?? ''));
+  const reply = buildLogReply(msg, replayLog, chat, snapshot ?? '');
+  if (msg.receipts) reply.receipts = true;
+  await ctx.reply(reply);
 }
 
 /**

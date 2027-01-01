@@ -33,7 +33,8 @@ export default defineConfig({
       main: './src/index.ts',
       miniflare: {
         compatibilityDate: '2024-11-12',
-        compatibilityFlags: ['nodejs_compat'],
+        // lib/sheet-cache.ts needs `WeakRef`, which this date predates (default from 2025-05-05).
+        compatibilityFlags: ['nodejs_compat', 'enable_weak_ref'],
         // Hand workerd the compiled module as Wrangler does, not Vite's
         // filesystem-based WebAssembly loader.
         modulesRules: [{ type: 'CompiledWasm', include: ['**/*.wasm'] }],

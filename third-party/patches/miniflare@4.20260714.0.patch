@@ -1,0 +1,13 @@
+diff --git a/dist/src/index.js b/dist/src/index.js
+index dc7b58d8ed39c7190ae18562e55cd74e004e6df4..15dc071deaf50736407e24399b8b8079dcb4d881 100644
+--- a/dist/src/index.js
++++ b/dist/src/index.js
+@@ -93500,7 +93500,7 @@ function getGlobalServices({
+       worker: {
+         modules: [{ name: "entry.worker.js", esModule: entry_worker_default() }],
+         compatibilityDate: "2025-03-17",
+-        compatibilityFlags: ["nodejs_compat", "service_binding_extra_handlers"],
++        compatibilityFlags: ["nodejs_compat", "service_binding_extra_handlers", "no_web_socket_compression"],
+         bindings: serviceEntryBindings,
+         durableObjectNamespaces: [
+           {

@@ -1,5 +1,13 @@
+import { createSocialCalcFactory } from '../src/socialcalc.bundled.js';
 import { describe, expect, it, vi } from 'vitest';
-import { HeadlessSpreadsheet, HtmlSizeError, createSpreadsheet, csvToSave, loadSocialCalc } from '../src/index.js';
+import {
+  HeadlessSpreadsheet,
+  HtmlSizeError,
+  createSpreadsheet,
+  csvToSave,
+  loadSocialCalc,
+  newSocialCalcNamespace,
+} from '../src/index.js';
 
 const SC = loadSocialCalc() as unknown as {
   Sheet: new () => { cells: Record<string, Record<string, unknown>> };
@@ -13,6 +21,7 @@ const SC = loadSocialCalc() as unknown as {
   FormatCellForExport: (sheet: unknown, cell: unknown, coord: string) => string;
   ConvertSaveToOtherFormat: (save: string, format: string) => string;
   special_chars: (text: string) => string;
+  SafeFormatStyle: (style: string) => string;
   DetermineValueType: (value: string) => { value: unknown; type: string };
   LoadEditorSettings: (editor: SavedEditor, settings: string, flags?: unknown) => void;
   OffsetFormulaCoords: (formula: string, coloffset: number, rowoffset: number) => string;
@@ -128,15 +137,14 @@ describe('SocialCalc runtime boundaries', () => {
 
   it('quotes CSV fields that contain a carriage return', () => {
     // An unquoted CR reads as a record terminator downstream (RFC 4180), so a
-    // CR-filled cell would otherwise export as one row per CR. Direct saves
-    // with raw CRs keep them quoted; executeCommand saves normalize CR to LF
-    // before CSV quoting.
+    // CR-filled cell would otherwise export as one row per CR. Both a loaded
+    // save and a command have their CRs turned into LFs before CSV quoting.
     expect(
       SC.ConvertSaveToOtherFormat(
         'version:1.5\ncell:A1:t:a\rb\ncell:B1:t:\r\r\rx\ncell:C1:t:end\nsheet:c:3:r:1\n',
         'csv',
       ),
-    ).toBe('"a\rb","\r\r\rx",end\n');
+    ).toBe('"a\nb","\n\n\nx",end\n');
     const sheet = createSpreadsheet();
     sheet.executeCommand('set A1 text t a\rb\nset B1 formula REPT("\r",3)\nset C1 text t end');
     expect(sheet.exportCSV()).toBe('"a\nb","\n\n\n",end\n');
@@ -145,15 +153,8 @@ describe('SocialCalc runtime boundaries', () => {
   it('checks a format style in linear time', () => {
     const blanks = ' '.repeat(200_000);
     const started = performance.now();
-    expect(SC.FormatNumber.formatNumberWithFormat(4, `[style=color:red${blanks}x]0`, '')).toBe('4');
-    expect(SC.FormatNumber.formatTextWithFormat('a', `[style=color:red${blanks}x]@`)).toBe('a');
-    expect(
-      SC.FormatNumber.formatNumberWithFormat(
-        4,
-        `[style=${blanks}color${blanks}:${blanks}red${blanks}]0`,
-        '',
-      ),
-    ).toBe('<span style="color:red;">4</span>');
+    expect(SC.SafeFormatStyle(`color:red${blanks}x`)).toBe('');
+    expect(SC.SafeFormatStyle(`${blanks}color${blanks}:${blanks}red${blanks}`)).toBe('color:red');
     expect(performance.now() - started).toBeLessThan(2_000);
   });
 
@@ -177,11 +178,41 @@ describe('SocialCalc runtime boundaries', () => {
     for (let serial = 0; serial < 2000; serial++) {
       expect(SC.FormatNumber.formatNumberWithFormat(4, `[<0]"${serial}";[<1]0`, '')).toBe('4');
     }
-    const long = `@"${'x'.repeat(40_000)}"`;
-    expect(SC.FormatNumber.formatTextWithFormat('a', long)).toBe(`a${'x'.repeat(40_000)}`);
-    expect(Object.keys(SC.FormatNumber.format_definitions)).toEqual([long]);
-    expect(SC.FormatNumber.formatNumberWithFormat(4, '0.00', '')).toBe('4.00');
-    expect(Object.keys(SC.FormatNumber.format_definitions)).toEqual(['0.00']);
+  });
+
+  it('ignores a number format longer than 255 characters', () => {
+    const longest = `0.0;0;0;@"${'x'.repeat(244)}"`;
+    expect(longest).toHaveLength(255);
+    expect(SC.FormatNumber.formatNumberWithFormat(4, longest, '')).toBe('4.0');
+    expect(SC.FormatNumber.formatNumberWithFormat('a', longest, '')).toBe(`a${'x'.repeat(244)}`);
+    for (const long of [`${longest}x`, `0.0;${'-'.repeat(33_000)}`]) {
+      expect(SC.FormatNumber.formatNumberWithFormat(4, long, '')).toBe('4');
+      expect(SC.FormatNumber.formatNumberWithFormat('<a>', long, '')).toBe('&lt;a&gt;');
+      expect(SC.FormatNumber.format_definitions[long]).toBeUndefined();
+    }
+  });
+
+  it('parses a number format without case-folding or backtracking per character', () => {
+    const lower = vi.spyOn(String.prototype, 'toLowerCase');
+    const upper = vi.spyOn(String.prototype, 'toUpperCase');
+    try {
+      for (const unit of ['İ', 'gİ', '[İ]', 'aİ']) {
+        SC.FormatNumber.parse_format_string({}, unit.repeat(80));
+      }
+      expect(lower.mock.calls.length + upper.mock.calls.length).toBeLessThan(5);
+    } finally {
+      lower.mockRestore();
+      upper.mockRestore();
+    }
+    const started = performance.now();
+    SC.FormatNumber.parse_format_string({}, `[$${'-'.repeat(100_000)}\n][${'<'.repeat(100_000)}\n]`);
+    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(SC.FormatNumber.formatNumberWithFormat(0.75, 'h:mm AM/PM', '')).toBe('6:00 PM');
+    expect(SC.FormatNumber.formatNumberWithFormat(0.25, 'h a/p', '')).toBe('6 a');
+    expect(SC.FormatNumber.formatNumberWithFormat(4, 'gEnErAl', '')).toBe('4');
+    expect(SC.FormatNumber.formatNumberWithFormat(2, '[Red][h]', '')).toBe(
+      '<span style="color:#FF0000;">48</span>',
+    );
   });
 
   it('renders status data as text', () => {
@@ -683,13 +714,101 @@ describe('SocialCalc runtime boundaries', () => {
     ss.executeCommand(
       [
         'set A1 formula localname+SUM(B1:B2)',
-        'set A2 formula localname+bare.room-1!B2+"text"',
+        'set A2 formula localname+bare.room_1!B2+"text"',
         'set A3 formula "quoted room"!B2&"not a room"',
-        "set A4 formula 'single room'!B2+bare.room-1!C3",
+        "set A4 formula 'single room'!B2+bare.room_1!C3",
       ].join('\n'),
     );
-    expect(ss.findCrossSheetRefs()).toEqual(['bare.room-1', 'quoted room', 'single room']);
-    expect(ss.findCrossSheetRefs(1)).toEqual(['bare.room-1']);
+    expect(ss.findCrossSheetRefs()).toEqual(['bare.room_1', 'quoted room', 'single room']);
+    expect(ss.findCrossSheetRefs(1)).toEqual(['bare.room_1']);
+  });
+
+  describe('sheets a formula makes the evaluator read', () => {
+    const SETUP = [
+      'set B1 text t book.1',
+      'set B2 text t B2',
+      'set B3 text t Prices',
+      'set B4 value n 4',
+      'name define prices B3',
+      'name define target B1',
+      'name define self ="self"',
+      'name define orphan =missing',
+      'name define area B1:B2',
+    ];
+
+    it.each<[string, string[]]>([
+      [`IF(B4>0,"Yes!",'No!')&"book.1"!A1`, ['book.1']],
+      ['"say ""hi""!"&Mixed!A1&"mixed!"', ['Mixed']],
+      ['#REF!+#value!+#DIV/0!+#two words!+#N/A+later!A1', ['later']],
+      ['#REF!!A1+#odd!!A1+#N/A!A1+""!A1', []],
+      ['B4-other!A1', ['other']],
+      [`B4 - spaced !A1+'it''s' !A1`, ['spaced', "it's"]],
+      ['SUM(first!A1:A2,second!(A1),third!total)', ['first', 'second', 'third']],
+      ['dash-1!A1', []],
+      ['B4-B1!A1+$B$1!A1+B4!A1+B9!A1+OK!A1', []],
+      ['B4-target!A1+area!A1', []],
+      ['b2!A1+prices!A1', ['b2', 'prices']],
+      ['Self!A1+orphan!A1+"book.1"!A1+"Self"!A1', ['book.1', 'Self', 'orphan']],
+      [`IF(B4,"Press 'Start!'","Mind 'Stop! Thief!'")`, []],
+      ['one!two!A1', []],
+      ['"trailing"!', []],
+      [`"Don't panic!"&broken!A1`, []],
+      ['SUM(unclosed!A1', []],
+    ])('%s', (formula, refs) => {
+      const edited = createSpreadsheet();
+      edited.executeCommand([...SETUP, `set A1 formula ${formula}`].join('\n'));
+      expect(edited.findCrossSheetRefs()).toEqual(refs);
+      const loaded = createSpreadsheet({ snapshot: edited.createSpreadsheetSave() });
+      expect(loaded.findCrossSheetRefs()).toEqual(refs);
+    });
+
+    it('ignores text left behind in cells that hold no formula', () => {
+      const ss = createSpreadsheet();
+      ss.executeCommand(
+        ['set A1 constant n 1 one!A1', 'set A2 formula gone!A1', 'set A2 text t plain'].join('\n'),
+      );
+      expect(ss.findCrossSheetRefs()).toEqual([]);
+    });
+
+    it('fills the limit with names defined as formulas last', () => {
+      const ss = createSpreadsheet();
+      ss.executeCommand([...SETUP, 'set A1 formula self!A1+orphan!A1+other!A1'].join('\n'));
+      expect(ss.findCrossSheetRefs(2)).toEqual(['other', 'self']);
+    });
+
+    it('evaluates no name and survives one saved without a definition', () => {
+      const saved = createSpreadsheet();
+      saved.executeCommand('set A1 formula bad!A1+timer!A1+other!A1');
+      const ss = createSpreadsheet({
+        snapshot: saved
+          .createSpreadsheetSave()
+          .replace('cell:A1:', 'cell:B1:vtf:n:7:1+1\ncell:A1:')
+          .replace(/^sheet:/m, 'name:BAD\nname:TIMER::=EMAILAT(1,"a","b","c")\nsheet:'),
+      });
+      expect(ss.findCrossSheetRefs()).toEqual(['other', 'timer']);
+      expect((ss.exportCell('B1') as { datavalue: number }).datavalue).toBe(7);
+    });
+
+    it('deduplicates a repeated external name after reload', () => {
+      const saved = createSpreadsheet();
+      saved.executeCommand('set A1:A4 formula Prices!A1');
+      const ss = createSpreadsheet({ snapshot: saved.createSpreadsheetSave() });
+      expect(ss.findCrossSheetRefs()).toEqual(['Prices']);
+    });
+  });
+
+  it('distinguishes a bare column from a quoted sheet at evaluation time', () => {
+    const source = createSpreadsheet();
+    source.executeCommand('set B2 value n 42');
+    for (const formula of ['a!B2', '"a"!B2']) {
+      const ss = createSpreadsheet();
+      ss.executeCommand(`set A1 formula ${formula}`);
+      const quoted = formula.startsWith('"');
+      expect(ss.findCrossSheetRefs()).toEqual(quoted ? ['a'] : []);
+      ss.addSiblingSheet('a', source.createSheetSave());
+      ss.recalc();
+      expect(ss.exportCell('A1')).toMatchObject(quoted ? { datavalue: 42, valuetype: 'n' } : { valuetype: 'e#N/A' });
+    }
   });
 
   it('finds a cross-sheet reference only where `!` is the sheet operator', () => {
@@ -705,13 +824,15 @@ describe('SocialCalc runtime boundaries', () => {
     expect(refs('#N/A!B2')).toEqual([]);
     expect(refs('""!B2')).toEqual([]);
     // The scan picks up again behind a string or a special value.
-    expect(refs('"x!"&a!B2+#REF!+"b"!B2')).toEqual(['a', 'b']);
-    expect(refs('#n/a+a!B2+#Name?+b!B2')).toEqual(['a', 'b']);
+    expect(refs('"x!"&"a"!B2+#REF!+"b"!B2')).toEqual(['a', 'b']);
+    expect(refs('#n/a+"a"!B2+#Name?+"b"!B2')).toEqual(['a', 'b']);
     // A quoted name is the string as SocialCalc reads it: a quote of either
     // kind ends it, and a doubled quote stands for its second character.
     expect(refs('"a\'!B2&"!"')).toEqual(['a']);
     expect(refs('\'O\'\'Brien\'!B2+"a"\'b\'"c"!B2')).toEqual(["O'Brien", 'a\'b"c']);
-    expect(refs('"a"&"b"!B2+"c"!"d"!B2')).toEqual(['b', 'c', 'd']);
+    // A chain is not a pair of independent sheet references.
+    expect(refs('"a"&"b"!B2+"c"!"d"!B2')).toEqual(['b']);
+    expect(refs('"a"&"b"!B2+"c"!B2+"d"!B2')).toEqual(['b', 'c', 'd']);
   });
 
   it('scans long names and special values in linear time', () => {
@@ -886,7 +1007,7 @@ describe('SocialCalc runtime boundaries', () => {
         sheet.executeCommand(`sort A1:A3 ${key} up`);
         expect(errors).toHaveBeenLastCalledWith(
           'Error in ExecuteSheetCommand:',
-          expect.stringMatching(/^Error: Invalid sort column\n/),
+          expect.stringMatching(/^Error: Invalid sort column\\n/),
         );
         expect(Object.keys(sheet.exportCells()), key).toEqual(['A1', 'A2', 'A3']);
         expect(sheet.exportCSV(), key).toBe('3\n1\n2\n');
@@ -1291,6 +1412,131 @@ describe('SocialCalc save line boundaries', () => {
     expect(cellsOf(save).A1!.datavalue).toBe('a\nb\nc\nd\ne\nf');
   });
 
+  type LiveSheet = Record<'cellformats' | 'valueformats', string[]> & {
+    names: unknown;
+    cells: Record<string, SavedCell & { formula?: string; cssc?: string }>;
+    ParseSheetSave: (save: string) => void;
+    CreateSheetSave: () => string;
+    ScheduleSheetCommands: (commands: string, saveundo: boolean) => void;
+    RecalcSheet: () => void;
+    SheetUndo: () => void;
+  };
+  const engine = createSocialCalcFactory() as unknown as {
+    Sheet: new () => LiveSheet;
+    EditorSaveEdit: (editor: unknown, text: string) => void;
+    TriggerIoAction: Record<
+      'CopyFormulaToRange' | 'CopyValueToRange',
+      (source: unknown, destination: { col: number; row: number }) => string
+    >;
+  };
+  const load = (save: string) => {
+    const sheet = new engine.Sheet();
+    sheet.ParseSheetSave(save);
+    sheet.RecalcSheet();
+    return sheet;
+  };
+  const held = ({ cells, names, cellformats, valueformats }: LiveSheet) => [
+    cells,
+    names,
+    cellformats.slice(1),
+    valueformats.slice(1),
+  ];
+
+  it('sorts an uploaded save like the sheet rebuilt from its next save', () => {
+    for (const separator of SEPARATORS) {
+      for (const records of [
+        `cell:A1:t:${separator}c\n`,
+        `cell:A1:vtf:t:c:"${separator}c"\n`,
+        `cell:A1:vtf:t:c:LABEL\nname:LABEL::="${separator}c"\n`,
+        `cell:A1:vtf:t:c:#KEY${separator}!\nname:#KEY${separator}!::="\t"\n`,
+      ]) {
+        const open = load(`${records}cell:A2:t:\vb\ncell:A3:t:a\nsheet:c:1:r:3\n`);
+        const rebuilt = load(open.CreateSheetSave());
+        for (const sheet of [open, rebuilt]) sheet.ScheduleSheetCommands('sort A1:A3 A up', false);
+        expect(held(open), records).toEqual(held(rebuilt));
+      }
+    }
+  });
+
+  it('holds the text its next save stores', () => {
+    for (const separator of SEPARATORS) {
+      const text = `a${separator}b`;
+      const uploaded = load(
+        `cell:A1:vtc:t:${text}:${text}:e:${text}:cf:1:tvf:1:cssc:${text}:csss:${text}:comment:${text}\n` +
+          `cell:A2:vt:e${text}:0\nsheet:c:1:r:2\ncellformat:1:${text}\nvalueformat:1:${text}\n` +
+          `name:${text}\\c\\b:${text}:="${text}"\n`,
+      );
+      expect(uploaded.cells.A1).toMatchObject({ datavalue: 'a\nb', formula: 'a\nb', cssc: 'ab' });
+      expect(held(uploaded)).toEqual(held(load(uploaded.CreateSheetSave())));
+
+      for (const command of [
+        `set A1 value t ${text}`,
+        `set A1 text t ${text}`,
+        `set A1 text e${text} 0`,
+        `set A1 formula "${text}"`,
+        `set A1 constant n 1 ${text}`,
+        `set A1 all :vt:t:${text}:cssc:${text}`,
+        `set A1 csss ${text}`,
+        `set A1 comment ${text}`,
+        `set A1 cellformat ${text}`,
+        `set A1 textvalueformat ${text}`,
+        `set sheet defaultnontextvalueformat ${text}`,
+        `name define N ="${text}"\nname desc N ${text}`,
+        // A clipboard holds a complete save, so the break must remain within the field.
+        `loadclipboard cell\\cA1\\ct\\c${text}\\ncopiedfrom\\cA1\\cA1\\n\npaste A1 all`,
+      ]) {
+        const sheet = load('cell:A1:t:x\n');
+        sheet.ScheduleSheetCommands(command, false);
+        sheet.RecalcSheet();
+        expect(JSON.stringify(held(sheet)), command).not.toMatch(/\\r|[\u2028\u2029]/);
+        expect(held(sheet), command).toEqual(held(load(sheet.CreateSheetSave())));
+      }
+    }
+    // Saves from an encoder that escaped only LF hold CRLF as a raw CR plus the escape.
+    const legacy = load('cell:A1:t:a\r\\nb\n');
+    legacy.ScheduleSheetCommands('set A2 text t a\r\\nb\nset A3 formula "a\r\\nb"', false);
+    expect(legacy.cells.A1!.datavalue).toBe('a\nb');
+    expect(legacy.cells.A2!.datavalue).toBe('a\nb');
+    expect(legacy.cells.A3!.formula).toBe('"a\n\\nb"');
+  });
+
+  it('keeps a stored line break inside the commands built from it', () => {
+    const save =
+      'cell:A1:v:1\ncell:A2:vtf:t:x:"a\\nb"&A1\nsheet:c:1:r:2:tf:1:tvf:1\n' +
+      'cellformat:1:a\\nb\nvalueformat:1:a\\nb\nname:N:a\\nb:="a\\nb"&A1\n';
+    for (const command of [
+      'deleterow A1',
+      'movepaste A1 B1 all',
+      'name define N =1',
+      'name desc N x',
+      'set sheet defaulttextformat left',
+      'set sheet defaulttextvalueformat text-plain',
+    ]) {
+      const sheet = load(save);
+      const before = sheet.CreateSheetSave();
+      sheet.ScheduleSheetCommands(command, true);
+      sheet.SheetUndo();
+      sheet.RecalcSheet();
+      expect(sheet.CreateSheetSave(), command).toBe(before);
+    }
+
+    const sheet = load('cell:A1:vtf:t:x:"a\\nb"\ncell:A2:vtc:n:1:a\\nb\n');
+    for (const [copy, from] of [['CopyFormulaToRange', 'A1'], ['CopyValueToRange', 'A2']] as const) {
+      const source = { ncols: 1, nrows: 1, col1num: 1, row1num: 1, celldata: [[sheet.cells[from]]] };
+      sheet.ScheduleSheetCommands(engine.TriggerIoAction[copy](source, { col: 2, row: 1 }), false);
+      expect(sheet.cells.B1!.formula!.trim()).toBe(sheet.cells[from]!.formula);
+    }
+    // A multi-line formula stays a formula when edited; multi-line input elsewhere is still text.
+    for (const [ecoord, formula] of [['A1', '"a\nc"'], ['C1', '']] as const) {
+      const EditorScheduleSheetCommands = (commands: string) => sheet.ScheduleSheetCommands(commands, false);
+      engine.EditorSaveEdit(
+        { context: { sheetobj: sheet }, workingvalues: { ecoord }, EditorScheduleSheetCommands },
+        '="a\nc"',
+      );
+      expect(sheet.cells[ecoord]!.formula).toBe(formula);
+    }
+  });
+
   it('keeps the cells after imported text that ends in a line break and the part boundary', () => {
     for (const separator of SEPARATORS) {
       const save = csvToSave(`"note${separator}${BOUNDARY}"\nrow2\nrow3\n`);
@@ -1311,7 +1557,7 @@ describe('SocialCalc save line boundaries', () => {
       sheet.recalc();
       const cells = cellsOf(sheet.createSpreadsheetSave());
       expect(Object.keys(cells)).toEqual(['A1', 'A2', 'A3']);
-      expect(cells.A1!.errors).toBe(separator === '\r' ? '#VALUE!' : `x\n${BOUNDARY}`);
+      expect(cells.A1!.errors).toBe('#VALUE!');
     }
   });
 
@@ -1383,4 +1629,34 @@ describe('SocialCalc save line boundaries', () => {
       .NeutralizeClipboardCsv('sep=,\n\u0000=1+1,x;=2+2\n');
     expect(neutral).toBe("'sep=,\n'=1+1,x;'=2+2\n");
   });
+});
+
+it('preserves literal save escapes and normalizes all supported line breaks', () => {
+  const engine = newSocialCalcNamespace() as unknown as {
+    encodeForSave: (text: string) => string;
+    decodeFromSave: (text: string) => string;
+  };
+  const source = '臺:北\\x\r\n港\u2028島\u2029é\rY\\n';
+  const encoded = engine.encodeForSave(source);
+  expect(encoded).not.toMatch(/[:\r\n\u2028\u2029]/);
+  expect(engine.decodeFromSave(encoded)).toBe('臺:北\\x\n港\n島\né\nY\\n');
+});
+
+it('skips only the discarded sibling discovery pass and preserves named formula order', () => {
+  const source = newSocialCalcNamespace();
+  const control = new source.SpreadsheetControl();
+  const speculative = new HeadlessSpreadsheet(source, control);
+  const recalc = vi.spyOn(source, 'RecalcSheet');
+  const batch = ['name define Y =C1+1','set A1 formula Y','set C1 formula D1*2',
+    'set D1 value n 1','set H1 formula "rates"!A1'].join('\n');
+  expect(speculative.executeCommand(batch, false, () => speculative.findCrossSheetRefs().includes('rates'))).toBe(true);
+  expect(recalc).not.toHaveBeenCalled();
+  const committed = createSpreadsheet();
+  expect(committed.executeCommand(batch, false, () => false)).toBe(true);
+  committed.addSiblingSheet('rates', 'version:1.5\ncell:A1:v:42\nsheet:c:1:r:1\n');
+  committed.recalc();
+  expect(committed.exportCell('A1')).toMatchObject({datavalue:3});
+  expect(committed.exportCell('H1')).toMatchObject({datavalue:42});
+  const reopened = createSpreadsheet({snapshot:committed.createSpreadsheetSave()});
+  expect(reopened.exportCell('A1')).toMatchObject({datavalue:3});
 });

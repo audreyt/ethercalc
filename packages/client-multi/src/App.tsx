@@ -1,4 +1,5 @@
 import { useCallback, useReducer, useRef, type FC } from 'react';
+import { frameAwareFetch } from '@ethercalc/shared';
 import { HackFoldr } from './Foldr.ts';
 import { appendImportedWorkbook } from './importWorkbook.ts';
 import { Buttons } from './components/Buttons.tsx';
@@ -95,7 +96,7 @@ export const App: FC<AppProps> = ({
         basePath,
         auth: auth ?? null,
         file,
-        fetchImpl: fetchImpl ?? fetch.bind(globalThis),
+        fetchImpl: fetchImpl ?? frameAwareFetch(globalThis),
         alertImpl: alertImpl ?? ((message) => window.alert(message)),
       });
       if (ok) dispatch({ type: 'bumpRev+setActive', index: foldr.lastIndex() });

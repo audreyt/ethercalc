@@ -13,14 +13,25 @@
  * Frames published while the socket is not in `OPEN` are queued and flushed
  * on the next `open`. Frames submitted while permanently closed are dropped
  * (matches `return unless SocialCalc.isConnected` in the legacy callback).
+ * A frame longer than `MAX_WS_FRAME_CHARS` is neither sent nor queued; if it
+ * was a sheet edit, `onStatus` gets `edit_too_large`.
  *
  * `hold()` drops the socket and keeps queueing without reconnecting, so the
  * session guard can stop frames from reaching a server that would discard
  * them; `reconnectNow()` ends the hold (or a give-up) with a fresh socket.
+ *
+ * A close with code 1013 means the server had no way to authorize a frame
+ * and threw it away. If the socket had carried edits, the adapter reports
+ * `edit_refused`. After that, and any time edits wait in the queue, it
+ * connects with `edits=1`; the server turns such a handshake down for as
+ * long as it cannot accept writes, which keeps the queue from being flushed
+ * straight into another refusal.
  */
+import { anonymousWhenFramed } from '@ethercalc/shared';
 import {
   type ClientMessage,
   encodeMessage,
+  MAX_WS_FRAME_CHARS,
   parseServerMessage,
   type ServerMessage,
 } from '@ethercalc/shared/messages';
@@ -47,6 +58,8 @@ export type WsFactory = (url: string) => WsLike;
 // ─── Public options / return shape ────────────────────────────────────────
 
 export interface CreateWsAdapterOptions {
+  /** Negotiate per-edit receipts on the initial log exchange. */
+  receipts?: boolean;
   /**
    * Spreadsheet id in the page's spelling: the room's segment of the page
    * URL (`SocialCalc._room`), percent-escapes included.
@@ -74,16 +87,18 @@ export interface CreateWsAdapterOptions {
   setTimeoutFn?: ((fn: () => void, ms: number) => number) | undefined;
   /** Matching `clearTimeout`. */
   clearTimeoutFn?: ((id: number) => void) | undefined;
-  /** Hook fired on open/close/error/reconnect.  Tests observe this. */
+  /** Hook fired on open/close/error/reconnect and when an edit is refused.  Tests observe this. */
   onStatus?: ((status: WsStatus) => void) | undefined;
 }
 
 export type WsStatus =
   | { type: 'open' }
   | { type: 'close'; code?: number | undefined; reason?: string | undefined }
+  | { type: 'edit_refused' }
   | { type: 'error' }
   | { type: 'reconnecting'; attempt: number }
-  | { type: 'reconnect_failed' };
+  | { type: 'reconnect_failed' }
+  | { type: 'edit_too_large' };
 
 export interface WsAdapter {
   /**
@@ -101,7 +116,7 @@ export interface WsAdapter {
   reconnectNow(): void;
   /** For diagnostics/tests. */
   readonly queueLength: number;
-  /** Queued `execute` frames: sheet edits the server has not received yet. */
+  /** Sheet edits and chat messages in the queue, not yet received by the server. */
   readonly queuedEditCount: number;
   readonly connected: boolean;
   readonly reconnectAttempts: number;
@@ -110,6 +125,19 @@ export interface WsAdapter {
 // ─── Implementation ───────────────────────────────────────────────────────
 
 const WS_OPEN = 1;
+const CLOSE_TRY_AGAIN_LATER = 1013;
+
+/**
+ * Whether a frame is one the page displays as applied the moment it is sent.
+ * The text-wiki default is left out: `boot.ts` issues it on every page load
+ * and the server drops it unread.
+ */
+function isEdit(type: string, data: Record<string, unknown>): boolean {
+  return (
+    type === 'chat' ||
+    (type === 'execute' && data.cmdstr !== 'set sheet defaulttextvalueformat text-wiki')
+  );
+}
 
 /**
  * Fallbacks for when the caller doesn't pass factories.
@@ -122,7 +150,10 @@ function defaultWsFactory(url: string): WsLike {
   // Chrome 124 and other older browsers reject relative WebSocket URLs;
   // resolve against the page first, then translate the HTTP(S) scheme.
   const browserHref = typeof globalThis.location === 'undefined' ? undefined : globalThis.location.href;
-  const absoluteUrl = browserHref === undefined ? url : toWsUrl(new URL(url, browserHref).href);
+  const absoluteUrl =
+    browserHref === undefined
+      ? url
+      : toWsUrl(new URL(anonymousWhenFramed(url, globalThis), browserHref).href);
   const ctor = globalThis.WebSocket;
   if (!ctor) {
     throw new Error('ws-adapter: no global WebSocket; pass wsFactory explicitly');
@@ -156,7 +187,7 @@ export function toWsUrl(raw: string): string {
  * literally called `%61bc`, not `abc`). Only characters a browser never
  * leaves bare in a path segment are escaped.
  */
-function roomSegment(room: string): string {
+export function roomSegment(room: string): string {
   return room.replace(/[^\w.~!$&'()*+,;=:@%|[\]^-]+/g, encodeURIComponent);
 }
 
@@ -166,12 +197,16 @@ function roomSegment(room: string): string {
  * labelled otherwise, whatever spelling the page URL used.
  */
 function wireRoomLabel(room: string): string {
-  try {
-    return encodeURI(decodeURIComponent(room));
-  } catch {
-    // A stray `%` (`/50%`) does not decode; the server keeps it literally.
-    return encodeURI(room);
-  }
+  // The server decodes one run of escapes at a time, and whatever fails to
+  // decode (the stray `%` of `/50%`, invalid UTF-8) stays as it was written.
+  const name = room.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+  return encodeURI(name);
 }
 
 /**
@@ -221,8 +256,20 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
   const wireOpts = { room: wireRoom, user: opts.user, auth: opts.auth };
 
   const subscribers = new Set<(msg: ServerMessage) => void>();
-  const queue: string[] = [];
+  type Item = { frame: string; edit: boolean; receipt?: number; retried?: boolean };
+  const queue: Item[] = [];
+  let negotiated = false;
+  let supportsReceipts = false;
+  let editWindowStarted = 0;
+  let editWindowCount = 0;
+  let sequence = 0;
+  let pending: Item | null = null;
+  let receiptTimer: number | null = null;
+  let drainTimer: number | null = null;
   let queuedEdits = 0;
+  // Each of these covers the time since the most recent `open`.
+  let sentEdit = false;
+  let editRefused = false;
   let socket: WsLike | null = null;
   let closed = false;
   let held = false;
@@ -236,7 +283,7 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
   function connect(): void {
     let s: WsLike;
     try {
-      s = wsFactory(endpoint);
+      s = wsFactory(editRefused || queuedEdits > 0 ? `${endpoint}&edits=1` : endpoint);
     } catch {
       // Factory threw (network offline, test dummy) — schedule a retry just
       // like the socket.io client used to.
@@ -251,17 +298,26 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
       if (socket === s) onClose(ev);
     });
     s.addEventListener('error', onError);
-    s.addEventListener('message', onMessageFrame);
+    s.addEventListener('message', ev => { if (socket === s) onMessageFrame(ev); });
   }
 
   function onOpen(): void {
     reconnectAttempts = 0;
+    editRefused = false;
+    sentEdit = queuedEdits > 0;
     notifyStatus({ type: 'open' });
     flushQueue();
   }
 
   function onClose(ev: { code?: number | undefined; reason?: string | undefined }): void {
+    abandonReceipt();
     notifyStatus({ type: 'close', code: ev.code, reason: ev.reason });
+    cancelDrain();
+    if (!editRefused && sentEdit && (ev.code === CLOSE_TRY_AGAIN_LATER ||
+        (ev.code === 1008 && ev.reason === 'Command exceeds sheet limits'))) {
+      editRefused = true;
+      notifyStatus({ type: 'edit_refused' });
+    }
     socket = null;
     scheduleReconnect();
   }
@@ -275,6 +331,31 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
     if (typeof ev.data !== 'string') return;
     const parsed = parseServerMessage(ev.data);
     if (!parsed) return;
+    if (parsed.type === 'log' && opts.receipts) {
+      negotiated = supportsReceipts = parsed.receipts === true;
+    }
+    if (parsed.type === 'ignore' && negotiated && typeof parsed.checkpoint === 'string' && parsed.checkpoint.length === 36) {
+      // Receipt frames must not wait behind an edit awaiting its own reply.
+      socket!.send(encodeMessage({ type: 'ask.ecell', room: wireRoom, user: opts.user, received: parsed.checkpoint }));
+      return;
+    }
+    if (parsed.type === 'ignore' && pending && parsed.receipt === pending.receipt) {
+      const item = pending;
+      clearTimeoutFn(receiptTimer!);
+      receiptTimer = null;
+      pending = null;
+      if (parsed.outcome === 'busy' && !item.retried) {
+        item.retried = true;
+        queue.unshift(item);
+        queuedEdits++;
+        drainTimer = setTimeoutFn(() => { drainTimer = null; flushQueue(); }, 1_000);
+        return;
+      }
+      if (parsed.outcome !== 'stored') notifyStatus({ type: 'edit_refused' });
+      sentEdit = false;
+      flushQueue();
+      return;
+    }
     // `recalc` is exempt: its room names a cross-sheet reference.
     if (parsed.type !== 'recalc' && 'room' in parsed && parsed.room === wireRoom) {
       parsed.room = opts.room;
@@ -296,28 +377,105 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
     }, delay);
   }
 
-  function flushQueue(): void {
-    // Only called from the `open` event handler, so we know `socket` is set
-    // and in `OPEN` state.  No defensive guard needed.
-    while (queue.length > 0) {
-      const frame = queue.shift()!;
-      socket!.send(frame);
+  function abandonReceipt(): void {
+    negotiated = false;
+    if (!pending) return;
+    clearTimeoutFn(receiptTimer!);
+    receiptTimer = null;
+    pending = null;
+    editRefused = true;
+    notifyStatus({ type: 'edit_refused' });
+  }
+
+  // A quick succession of acknowledgements must not turn a backlog into
+  // an unpaced burst. Reserve most of the room window for other frames.
+  function throttle(item: Item): boolean {
+    if (!item.receipt) return false;
+    const now = Date.now();
+    if (!editWindowCount || now - editWindowStarted >= 10_100) {
+      editWindowStarted = now;
+      editWindowCount = 0;
     }
-    queuedEdits = 0;
+    if (editWindowCount < 100) return false;
+    drainTimer = setTimeoutFn(() => {
+      drainTimer = null;
+      editWindowCount = 0;
+      flushQueue();
+    }, Math.min(10_100, 10_100 - (now - editWindowStarted)));
+    return true;
+  }
+
+  function send(item: Item): void {
+    socket!.send(item.frame);
+    if (item.receipt) {
+      editWindowCount++;
+      pending = item;
+      receiptTimer = setTimeoutFn(() => {
+        abandonReceipt();
+        socket!.close(4000, 'Edit confirmation timed out');
+      }, 30_000);
+    }
+  }
+
+  function cancelDrain(): void {
+    if (drainTimer === null) return;
+    clearTimeoutFn(drainTimer);
+    drainTimer = null;
+  }
+
+  // Leave room in the socket's ten-second allowance for interactive work.
+  // Never replay a frame whose commit is uncertain. Only an explicit
+  // precommit busy receipt permits a single retry of the same item.
+  function flushQueue(): void {
+    if (pending || drainTimer !== null || socket?.readyState !== WS_OPEN) return;
+    const batch = Math.min(queue.length, 100);
+    let sent = 0;
+    try {
+      for (; sent < batch && !pending; sent++) {
+        const item = queue[sent]!;
+        if (throttle(item)) break;
+        send(item);
+        if (item.edit) queuedEdits--;
+      }
+    } finally {
+      queue.splice(0, sent);
+    }
+    if (queue.length && !pending && drainTimer === null) {
+      drainTimer = setTimeoutFn(() => {
+        drainTimer = null;
+        if (socket?.readyState === WS_OPEN) flushQueue();
+      }, 10_100);
+    }
   }
 
   function broadcast(type: string, data: Record<string, unknown> = {}): void {
     if (closed) return;
     const enveloped = envelope(type, data, wireOpts);
+    if (opts.receipts && type === 'ask.log') enveloped.receipts = true;
+    const edit = isEdit(type, data);
+    const item: Item = { frame: '', edit };
+    if (supportsReceipts && edit && type === 'execute' && !/^\s*submitform(?:\s|$)/.test(String(data.cmdstr))) {
+      enveloped.receipt = item.receipt = ++sequence;
+    }
     // Cast is safe — we accept arbitrary `type` strings at the broadcast
     // surface for parity (`ask.ecell` is emitted internally and isn't in the
     // `ClientMessage` union), but the JSON shape is a superset.
     const frame = encodeMessage(enveloped as unknown as ClientMessage);
-    if (socket && socket.readyState === WS_OPEN) {
-      socket.send(frame);
+    // Past this length the server answers with a 1009 close and throws away
+    // whatever edits follow on the socket. Sheet content can decide how big a
+    // frame is (an undo serialises computed values), and SocialCalc applies
+    // the edit to the grid regardless, so a refused edit must be reported.
+    if (frame.length > MAX_WS_FRAME_CHARS) {
+      if (type === 'execute') notifyStatus({ type: 'edit_too_large' });
+      return;
+    }
+    item.frame = frame;
+    if (socket && socket.readyState === WS_OPEN && !queue.length && !pending && !throttle(item)) {
+      send(item);
+      sentEdit ||= edit;
     } else {
-      queue.push(frame);
-      if (type === 'execute') queuedEdits += 1;
+      queue.push(item);
+      if (edit) queuedEdits += 1;
     }
   }
 
@@ -329,6 +487,8 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
   }
 
   function release(): void {
+    abandonReceipt();
+    cancelDrain();
     if (pendingTimer !== null) {
       clearTimeoutFn(pendingTimer);
       pendingTimer = null;
@@ -358,6 +518,8 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
   }
 
   function close(): void {
+    abandonReceipt();
+    cancelDrain();
     closed = true;
     if (pendingTimer !== null) {
       clearTimeoutFn(pendingTimer);
@@ -390,7 +552,7 @@ export function createWsAdapter(opts: CreateWsAdapterOptions): WsAdapter {
       return queue.length;
     },
     get queuedEditCount() {
-      return queuedEdits;
+      return queuedEdits + Number(pending !== null);
     },
     get connected() {
       return socket !== null && socket.readyState === WS_OPEN;

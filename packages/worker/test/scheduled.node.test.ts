@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vite-plus/test';
 
 import { MAX_CRON_ROWS_PER_RUN, runScheduled } from '../src/scheduled.ts';
+import { resetLiveRooms } from '../src/lib/live-rooms.ts';
 import type { Env } from '../src/env.ts';
 
 /**
@@ -322,4 +323,28 @@ describe('runScheduled', () => {
     const result = await runScheduled({ env, nowMinutes: 100 });
     expect(result).toEqual({ due: [], keep: [], fired: [] });
   });
+});
+
+it('does not claim a room refused locally, and leaves it dispatchable later', async () => {
+  const { db, state } = makeFakeDb([{room:'one',cell:'A1',fire_at:1},{room:'two',cell:'A1',fire_at:1}]);
+  const { namespace, fetches } = makeFakeRoomNamespace();
+  const env = {DB:db, ROOM:namespace, ETHERCALC_LIVE_ROOM_LIMIT:'1'} as unknown as Env;
+  resetLiveRooms();
+  try {
+    expect((await runScheduled({env, nowMinutes:2})).fired).toEqual([{room:'one',cell:'A1'}]);
+    expect(state.batchCalls[0]).toHaveLength(1);
+    state.rows.shift();
+    await runScheduled({env, nowMinutes:2});
+    expect(state.batchCalls).toHaveLength(1);
+    resetLiveRooms();
+    await runScheduled({env, nowMinutes:3});
+    expect(fetches.map(f => f.room)).toEqual(['one','two']);
+  } finally { resetLiveRooms(); }
+});
+
+it('keeps a due row when no local target could be constructed', async () => {
+  const { db, state } = makeFakeDb([{room:'one',cell:'A1',fire_at:1}]);
+  const env = {DB:db, ROOM:{idFromName(){throw new Error('unavailable');}}} as unknown as Env;
+  await runScheduled({env, nowMinutes:2});
+  expect(state.batchCalls).toEqual([]);
 });

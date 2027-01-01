@@ -1,5 +1,5 @@
 /**
- * Poll `GET /_/:room/csv.json` while a multi-sheet room is open so peer tab
+ * Poll `GET /_/:room/csv.json?toc=1` while a multi-sheet room is open so peer tab
  * add/rename/delete updates appear without a full reload.
  *
  * Chose polling over native WS: the multi-sheet shell does not own a socket
@@ -14,9 +14,12 @@ import type { HackFoldr } from './Foldr.ts';
 export const DEFAULT_TOC_POLL_MS = 3000;
 
 /**
- * After a poll settles, wait at least this multiple of its elapsed duration
- * before starting the next poll, capped at `MAX_TOC_POLL_REST_MS`, so one
- * tab cannot saturate the server even when `csv.json` exports are expensive.
+ * A poll together with the rest that follows it spans this multiple of the
+ * poll's duration, so one tab cannot saturate the server even when `csv.json`
+ * exports are expensive. The rest starts when the poll settles and is at most
+ * `MAX_TOC_POLL_REST_MS` for a single hung request; the cap doubles each time
+ * a poll runs into it. A prompt answer restores it, since after one the
+ * server exports again only once the room is written (`HackFoldr.refreshToc`).
  */
 export const TOC_POLL_REST_FACTOR = 20;
 export const MAX_TOC_POLL_REST_MS = 60_000;
@@ -35,8 +38,8 @@ export interface TocPollOptions {
 /**
  * Periodically calls `foldr.refreshToc()` and invokes `onChange` when the
  * server TOC differs from the in-memory copy. At most one poll is open at a
- * time, and slow polls are spaced out by `TOC_POLL_REST_FACTOR` up to
- * `MAX_TOC_POLL_REST_MS` using a monotonic clock.
+ * time, and slow polls are spaced out by `TOC_POLL_REST_FACTOR` using a
+ * monotonic clock.
  */
 export function useTocPoll(
   foldr: HackFoldr,
@@ -52,6 +55,12 @@ export function useTocPoll(
     let cancelled = false;
     let polling = false;
     let nextAllowedAt = Number.NEGATIVE_INFINITY;
+    let restCap = MAX_TOC_POLL_REST_MS;
+    // When a gateway times out, the request is over but the server keeps
+    // working on it: a poll that fails slowly is counted as running until the
+    // room answers a ping promptly.
+    let unanswered = false;
+    let polledAt = 0;
     const now = nowFn ?? (() => performance.now());
 
     // `setInterval` does not wait for the poll it starts: skip ticks while one
@@ -60,14 +69,25 @@ export function useTocPoll(
       const startedAt = now();
       if (cancelled || polling || startedAt < nextAllowedAt) return;
       polling = true;
-      let changed = false;
+      let changed: boolean | null = null;
+      let responded = true;
       try {
-        changed = await foldr.refreshToc();
+        if (unanswered) {
+          responded = await foldr.ping();
+        } else {
+          polledAt = startedAt;
+          changed = await foldr.refreshToc();
+        }
       } finally {
         polling = false;
-        const elapsed = Math.max(0, now() - startedAt);
-        const rest = Math.min(elapsed * TOC_POLL_REST_FACTOR, MAX_TOC_POLL_REST_MS);
-        nextAllowedAt = Math.max(nextAllowedAt, startedAt + rest);
+        const settledAt = Math.max(startedAt, now());
+        unanswered = changed === null && !(responded && settledAt - startedAt <= intervalMs);
+        if (!unanswered) {
+          const rest = (settledAt - polledAt) * (TOC_POLL_REST_FACTOR - 1);
+          nextAllowedAt = settledAt + Math.min(rest, restCap);
+          if (rest > restCap) restCap *= 2;
+          else if (changed !== null && rest <= MAX_TOC_POLL_REST_MS) restCap = MAX_TOC_POLL_REST_MS;
+        }
       }
       if (changed && !cancelled) onChange();
     };

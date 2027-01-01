@@ -6,6 +6,7 @@
  *   GET /_/:room/html, /:room.html
  *   GET /_/:room/csv,  /:room.csv           + Content-Disposition
  *   GET /_/:room/csv.json, /:room.csv.json
+ *   GET /_/:room/csv.json?since=<version>   204 while no newer save exists
  *   GET /_/:room/xlsx, /:room.xlsx          + Content-Disposition (binary)
  *   GET /_/:room/ods,  /:room.ods           + Content-Disposition (binary)
  *   GET /_/:room/fods, /:room.fods          + Content-Disposition (binary)
@@ -13,8 +14,9 @@
  *
  * Each route dispatches to the target DO's `/_do/<format>` endpoint and
  * streams the body back. Text bodies go through `Response.text()` (fine —
- * each DO response fits in memory by construction); binary bodies are read
- * as `ArrayBuffer` so we can re-emit them verbatim with the correct headers.
+ * each DO response fits in memory by construction, and what all of them hold
+ * at once is bounded by `lib/export-budget.ts`); binary bodies are read
+ * chunk by chunk so we can re-emit them verbatim with the correct headers.
  *
  * ─── Multi-sheet export (`GET /_/=:room/xlsx` etc.) ─────────────────────
  *
@@ -39,7 +41,13 @@ import {
 } from '@ethercalc/shared';
 
 import { MAX_LEGACY_SHEET_CELLS } from '../lib/command-limits.ts';
-import { doFetch } from '../lib/do-dispatch.ts';
+import { LOAD_MS_HEADER, doFetch } from '../lib/do-dispatch.ts';
+import {
+  EXPORT_HOLD_HEADER,
+  chargeExport,
+  exportBusyResponse,
+  withExportHold,
+} from '../lib/export-budget.ts';
 import { isViewerRequest } from '../lib/live-rooms.ts';
 import { readBoundedResponseText } from '../lib/cross-sheet.ts';
 import { getFreshSessionPrincipal, getSessionPrincipal } from '../lib/session-middleware.ts';
@@ -56,9 +64,12 @@ import {
   ALLOWED_ELEMENTS,
   DANGEROUS_ELEMENTS,
   MAX_ELEMENT_ATTRIBUTES,
+  MAX_HTML_EXPORT_DEPTH,
+  MAX_HTML_EXPORT_BYTES,
   attributesToRemove,
   escapeTextMarkup,
   exceedsHtmlExportElementLimit,
+  pinExportEncoding,
 } from '../lib/html-sanitize.ts';
 import { MAX_IMPORT_CELLS } from '../lib/xlsx-import.ts';
 import type { Env, EtherCalcHonoEnv } from '../env.ts';
@@ -77,6 +88,37 @@ const MAX_MULTI_EXPORT_TOC_BYTES = 1024 * 1024;
 const MAX_MULTI_EXPORT_SHEET_BYTES = 8 * 1024 * 1024;
 const MAX_MULTI_EXPORT_TOTAL_CHARS = 12 * 1024 * 1024;
 const MAX_MULTI_EXPORT_GRID_CELLS = MAX_LEGACY_SHEET_CELLS;
+/**
+ * How long a single request goes on loading sheets. The caps above bound what
+ * the sheets answer, not the seconds a room may compute before it answers,
+ * and workerd keeps the handler running after its client has hung up. Beyond
+ * this the client is sent back to the same URL, so the loading continues only
+ * for as long as somebody keeps asking. Kept below the 60 s for which the
+ * shipped nginx waits on an upstream answer.
+ */
+const MULTI_EXPORT_REQUEST_MS = 50_000;
+/**
+ * Load work from which an export is treated as slow. An export that is only
+ * waiting, on the network or behind other people's requests, is never
+ * redirected.
+ */
+const MULTI_EXPORT_SLOW_MS = 2_000;
+/** How long the sheets of a redirected export are kept for the request that resumes it. */
+const MULTI_EXPORT_HANDOVER_MS = 20_000;
+
+interface SheetAnswer {
+  readonly etag: string | null;
+  readonly chars: number;
+  readonly view: unknown;
+}
+
+/**
+ * Workbook → room → the answer that room gave an export which was then
+ * redirected; by the time it resumes, workerd has unloaded most of those
+ * rooms. An answer is used only after its room has let the new reader in
+ * and confirmed the ETag.
+ */
+const handedOver = new Map<string, ReadonlyMap<string, SheetAnswer>>();
 
 function multiExportTooLarge(): Response {
   return new Response('multi-sheet export exceeds resource limits', {
@@ -108,25 +150,34 @@ async function authVerdict(res: Response): Promise<Response | null> {
  *
  * Returns `null` when the TOC is missing or empty — caller emits 404.
  * Returns a `Response` when the DO denied a read (401/403) — caller
- * propagates the verdict instead of masking it as a 404.
+ * propagates the verdict instead of masking it as a 404 — or when a slow
+ * export hands the rest of its work to a follow-up request (307).
  */
 async function fetchMultiSheetBundle(
   c: Context<EtherCalcHonoEnv>,
   room: string,
-): Promise<Array<{ name: string; view: unknown }> | Response | null> {
+  hold: string,
+): Promise<Array<{ name: string; subroom: string; view: unknown }> | Response | null> {
   const env = c.env;
+  const startedAt = Date.now();
   let principal = await getSessionPrincipal(c);
-  const viewer = (p: SessionPrincipal | null): boolean =>
-    isViewerRequest(env, c.req.raw.headers, p);
-  const tocRes = await doFetch(env, room, '/_do/csv.json', {}, principal, viewer(principal));
+  const handoverKey = JSON.stringify([room, principal?.uid, principal?.exp]);
+  const inherited = handedOver.get(handoverKey);
+  const viewer = await isViewerRequest(env, c.req.raw, principal, room);
+  const held = { headers: { [EXPORT_HOLD_HEADER]: hold } };
+  const tocRes = await doFetch(env, room, TOC_FORMAT.doPath, held, principal, viewer);
   const tocDenied = await authVerdict(tocRes);
   if (tocDenied) return tocDenied;
+  if (tocRes.status === 503) return tocRes;
+  if (tocRes.status === 413) return multiExportTooLarge();
   if (tocRes.status !== 200) return null;
   const tocText = await readBoundedResponseText(
     tocRes,
     MAX_MULTI_EXPORT_TOC_BYTES,
   );
   if (tocText === null) return multiExportTooLarge();
+  // The text was charged by the DO; parsing adds a second copy next to it.
+  if (!chargeExport(hold, tocText.length)) return exportBusyResponse();
   let rows: unknown;
   try {
     rows = JSON.parse(tocText);
@@ -140,10 +191,12 @@ async function fetchMultiSheetBundle(
   // limits, so a hand-edited TOC cannot fan one request out across an
   // unbounded number of Durable Objects.
   const tocRows = rows.slice(1) as unknown[];
-  const bundle: Array<{ name: string; view: unknown }> = [];
+  const bundle: Array<{ name: string; subroom: string; view: unknown }> = [];
   let totalChars = 0;
   let totalCells = 0;
   let totalArea = 0;
+  let loadMs = 0;
+  const answers = new Map<string, SheetAnswer>();
   for (const raw of tocRows) {
     if (!Array.isArray(raw)) continue;
     const link = typeof raw[0] === 'string' ? raw[0] : '';
@@ -153,6 +206,17 @@ async function fetchMultiSheetBundle(
     const { promise: yielded, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, 0);
     await yielded;
+    if (loadMs >= MULTI_EXPORT_SLOW_MS && Date.now() - startedAt >= MULTI_EXPORT_REQUEST_MS) {
+      if (!handedOver.has(handoverKey) && handedOver.size >= 2) return exportBusyResponse();
+      handedOver.set(handoverKey, answers);
+      const { promise: expired, resolve: expire } = Promise.withResolvers<void>();
+      setTimeout(() => {
+        if (handedOver.get(handoverKey) === answers) handedOver.delete(handoverKey);
+        expire();
+      }, MULTI_EXPORT_HANDOVER_MS);
+      c.executionCtx.waitUntil(expired);
+      return c.redirect(new URL(c.req.url).search || '?', 307);
+    }
     const subroom = decodeURIComponent(link.slice(1));
     const rawTitle = typeof raw[1] === 'string' ? raw[1] : '';
     const title =
@@ -162,33 +226,43 @@ async function fetchMultiSheetBundle(
     // Each sheet answers in its own time, so the session is confirmed again
     // before every further read: a sign-out must stop what is still unsent.
     principal = await getFreshSessionPrincipal(c);
+    const known = answers.get(subroom) ?? inherited?.get(subroom);
     const sheetRes = await doFetch(
       env,
       subroom,
       '/_do/sheet-data',
-      {},
+      known?.etag ? { headers: { ...held.headers, 'If-None-Match': known.etag } } : held,
       principal,
-      viewer(principal),
+      // No room is named: a single token would otherwise let every sheet
+      // of the TOC be woken out of the reserve kept for editors.
+      await isViewerRequest(env, c.req.raw, principal, null),
     );
     const sheetDenied = await authVerdict(sheetRes);
     if (sheetDenied) return sheetDenied;
-    if (sheetRes.status !== 200) continue;
-    const sheetText = await readBoundedResponseText(
-      sheetRes,
-      MAX_MULTI_EXPORT_SHEET_BYTES,
-    );
-    if (
-      sheetText === null ||
-      totalChars + sheetText.length > MAX_MULTI_EXPORT_TOTAL_CHARS
-    ) {
-      return multiExportTooLarge();
+    if (sheetRes.status === 503) return sheetRes;
+    if (sheetRes.status === 413) return multiExportTooLarge();
+    let answer = sheetRes.status === 304 ? known : undefined;
+    if (!answer) {
+      if (sheetRes.status !== 200) continue;
+      loadMs += Number(sheetRes.headers.get(LOAD_MS_HEADER));
+      const sheetText = await readBoundedResponseText(
+        sheetRes,
+        MAX_MULTI_EXPORT_SHEET_BYTES,
+      );
+      if (sheetText === null) return multiExportTooLarge();
+      try {
+        answer = {
+          etag: sheetRes.headers.get('ETag'),
+          chars: sheetText.length,
+          view: JSON.parse(sheetText),
+        };
+      } catch {
+        continue;
+      }
     }
-    let view: unknown;
-    try {
-      view = JSON.parse(sheetText);
-    } catch {
-      continue;
-    }
+    const { chars, view } = answer;
+    if (!chargeExport(hold, chars)) return exportBusyResponse();
+    if (totalChars + chars > MAX_MULTI_EXPORT_TOTAL_CHARS) return multiExportTooLarge();
     const coords =
       view !== null &&
       typeof view === 'object' &&
@@ -206,11 +280,13 @@ async function fetchMultiSheetBundle(
     ) {
       return multiExportTooLarge();
     }
-    totalChars += sheetText.length;
+    totalChars += chars;
     totalCells += cells;
     totalArea += area;
-    bundle.push({ name: title, view });
+    answers.set(subroom, answer);
+    bundle.push({ name: title, subroom, view });
   }
+  if (handedOver.get(handoverKey) === inherited) handedOver.delete(handoverKey);
   return bundle.length > 0 ? bundle : null;
 }
 
@@ -219,7 +295,8 @@ async function dispatchMultiSheetExport(
   room: string,
   format: BinaryFormat,
 ): Promise<Response> {
-  const bundle = await fetchMultiSheetBundle(c, room);
+  // Nothing below waits before the workbook is built, so the hold can end here.
+  const bundle = await withExportHold(c, (hold) => fetchMultiSheetBundle(c, room, hold));
   if (bundle instanceof Response) return bundle;
   if (!bundle) {
     return new Response('', { status: 404, headers: { 'Content-Type': TEXT_CT } });
@@ -229,7 +306,7 @@ async function dispatchMultiSheetExport(
   let bytes: Uint8Array;
   try {
     bytes = buildMultiSheetWorkbookFromSheets(
-      bundle as ReadonlyArray<{ name: string; view: Parameters<typeof buildMultiSheetWorkbookFromSheets>[0][number]['view'] }>,
+      bundle as ReadonlyArray<{ name: string; subroom: string; view: Parameters<typeof buildMultiSheetWorkbookFromSheets>[0][number]['view'] }>,
       format,
     );
   } catch (err) {
@@ -282,7 +359,7 @@ interface ExportFormat {
   readonly doPath: string;
   /** Content type that overrides whatever the DO sent (for defensive sanity). */
   readonly contentType: string;
-  /** Whether this format is binary (read as ArrayBuffer) or text. */
+  /** Whether this format is binary (passed on as bytes) or text. */
   readonly binary: boolean;
   /** If set, emit `Content-Disposition: attachment; filename="<room>.<ext>"`. */
   readonly attachmentExt?: string;
@@ -350,19 +427,28 @@ async function sanitizeHtmlBody(
       }
     },
   });
+  // Selects an element that the rewriter itself holds MAX_HTML_EXPORT_DEPTH
+  // open ancestors for; throwing ends the transform below at once.
+  rewriter.on(`${'* > '.repeat(MAX_HTML_EXPORT_DEPTH)}*`, {
+    element() {
+      throw new RangeError('HTML export nested too deeply');
+    },
+  });
   rewriter.onDocument({
     text(chunk) {
       const escaped = escapeTextMarkup(chunk.text);
       if (escaped !== chunk.text) chunk.replace(escaped, { html: true });
     },
   });
-  let sanitized: string;
+  let sanitized: ArrayBuffer;
   try {
-    sanitized = await rewriter.transform(new Response(html)).text();
+    sanitized = await rewriter.transform(new Response(html)).arrayBuffer();
   } catch {
     return htmlExportTooLarge();
   }
-  return new Response(sanitized, { headers });
+  // The encoding pin adds a three-byte UTF-8 BOM. Count it before allocating.
+  if (sanitized.byteLength + 3 > MAX_HTML_EXPORT_BYTES) return htmlExportTooLarge();
+  return new Response(pinExportEncoding(new Uint8Array(sanitized)), { headers });
 }
 
 const FORMATS: Readonly<Record<string, ExportFormat>> = {
@@ -409,11 +495,37 @@ const FORMATS: Readonly<Record<string, ExportFormat>> = {
   },
 };
 
+/** `csv.json?toc=1`: the same grid, read as a workbook's table of contents. */
+const TOC_FORMAT: ExportFormat = { ...FORMATS['csv.json']!, doPath: '/_do/csv.json?toc=1' };
+
 function attachmentHeader(room: string, ext: string): string {
   // `encodeURI` preserves the shape legacy used everywhere (src/main.ls line
   // 143-144). Spaces become `%20`; quotes are escaped at the header level.
   const safe = encodeURI(room).replace(/"/g, '%22');
   return `attachment; filename="${safe}.${ext}"`;
+}
+
+/**
+ * Consume `res` completely, so the room is released however slowly the client
+ * reads, then pass its chunks along untouched. Going through `arrayBuffer()`
+ * and a fresh `Response` would copy a workbook of tens of megabytes twice.
+ * `expectedLength` is what lets the runtime still send a Content-Length.
+ */
+async function drainBody(res: Response): Promise<ReadableStream<Uint8Array>> {
+  const chunks: Uint8Array[] = [];
+  let expectedLength = 0;
+  for await (const chunk of res.body!) {
+    chunks.push(chunk);
+    expectedLength += chunk.byteLength;
+  }
+  const source = {
+    expectedLength,
+    start(controller: ReadableStreamDefaultController<Uint8Array>) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  };
+  return new ReadableStream(source);
 }
 
 async function dispatchExport(
@@ -422,12 +534,20 @@ async function dispatchExport(
   format: ExportFormat,
   principal: SessionPrincipal | null,
   viewer: boolean,
+  hold: string,
+  since?: string,
 ): Promise<Response> {
-  const res = await doFetch(env, room, format.doPath, {}, principal, viewer);
+  const query = since === undefined ? '' : `${format.doPath.includes('?') ? '&' : '?'}since=${encodeURIComponent(since)}`;
+  const held = { headers: { [EXPORT_HOLD_HEADER]: hold } };
+  const res = await doFetch(env, room, format.doPath + query, held, principal, viewer);
   const denied = await authVerdict(res);
   if (denied) return denied;
   if (res.status === 404) {
     return new Response('', { status: 404, headers: { 'Content-Type': TEXT_CT } });
+  }
+  if (format.sanitizeHtml && res.status === 413 && res.headers.get('X-EC-HTML-Limit') === '1') {
+    await res.body?.cancel();
+    return htmlExportTooLarge();
   }
   // Only successful exports get format headers or HTML rewriting. Return an
   // upstream refusal unchanged so callers can distinguish it from a download.
@@ -438,6 +558,8 @@ async function dispatchExport(
     // bytes look like HTML) into an executable type.
     'X-Content-Type-Options': 'nosniff',
   };
+  const etag = res.headers.get('ETag');
+  if (etag) headers['ETag'] = etag;
   if (format.csp) {
     headers['Content-Security-Policy'] = format.csp;
   }
@@ -445,8 +567,7 @@ async function dispatchExport(
     headers['Content-Disposition'] = attachmentHeader(room, format.attachmentExt);
   }
   if (format.binary) {
-    const body = await res.arrayBuffer();
-    return new Response(body, { status: res.status, headers });
+    return new Response(await drainBody(res), { status: res.status, headers });
   }
   const body = await res.text();
   if (format.sanitizeHtml) {
@@ -498,8 +619,11 @@ export function registerExports(app: Hono<EtherCalcHonoEnv>): void {
         return singleSheetFormatOnWorkbook(key);
       }
       const principal = await getSessionPrincipal(c);
-      const viewer = isViewerRequest(c.env, c.req.raw.headers, principal);
-      return dispatchExport(c.env, room, format, principal, viewer);
+      const viewer = await isViewerRequest(c.env, c.req.raw, principal, room);
+      const toc = key === 'csv.json' && c.req.query('toc') === '1';
+      return withExportHold(c, (hold) =>
+        dispatchExport(c.env, room, toc ? TOC_FORMAT : format, principal, viewer, hold, c.req.query('since')),
+      );
     });
     // `/:room.<key>` form — the room name may NOT contain a dot-extension
     // matching another registered format (legacy rule; rooms with dots are
@@ -508,7 +632,12 @@ export function registerExports(app: Hono<EtherCalcHonoEnv>): void {
     // Hono's matcher treats `.` as a literal in the pattern, so this route
     // registers exactly as written. Rooms that end in the same suffix would
     // eagerly match this route — that matches legacy behavior.
-    app.get(`/:room{.+\\.${key.replace('.', '\\.')}}`, async (c) => {
+    //
+    // Hono runs a `{pattern}` param over the whole remaining path, not over
+    // one segment, so the pattern itself has to keep `/` out; with `.+` a
+    // slash-named room also answered at `/.well-known/…`, `/etc/…`, `/multi/…`.
+    // It exports as `/a%2Fb.csv`, one segment as on every other `:room` route.
+    app.get(`/:room{[^/]+\\.${key.replace('.', '\\.')}}`, async (c) => {
       const raw = c.req.param('room') ?? '';
       const room = raw.slice(0, raw.length - key.length - 1);
       if (room.startsWith('=')) {
@@ -518,8 +647,10 @@ export function registerExports(app: Hono<EtherCalcHonoEnv>): void {
         return singleSheetFormatOnWorkbook(key);
       }
       const principal = await getSessionPrincipal(c);
-      const viewer = isViewerRequest(c.env, c.req.raw.headers, principal);
-      return dispatchExport(c.env, room, format, principal, viewer);
+      const viewer = await isViewerRequest(c.env, c.req.raw, principal, room);
+      return withExportHold(c, (hold) =>
+        dispatchExport(c.env, room, format, principal, viewer, hold),
+      );
     });
   }
 }

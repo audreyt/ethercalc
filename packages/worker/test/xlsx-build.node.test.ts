@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { buildMultiSheetImport } from '../src/lib/multi-sheet-import.ts';
 import * as XLSX from '@e965/xlsx';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
@@ -1337,4 +1338,51 @@ describe('number formats of earlier workbooks', () => {
     expect(displayedA1(bytes)).toBe('5');
     expect(styles(bytes)).not.toMatch(/<xf numFmtId="(?!0")/);
   });
+});
+
+it('keeps the XLSX formula when its cached text exceeds Excel’s cell limit', () => {
+  const value = '文'.repeat(32_768);
+  const view = {cells:{ A1:{datatype:'f',valuetype:'t',formula:'REPT("文",32768)',datavalue:value},
+    B1:{datatype:'f',valuetype:'t',formula:'"short"',datavalue:'short'} }};
+  const bytes = sheetViewToBinaryWorkbook(view,'xlsx');
+  const sheet = XLSX.read(bytes, {type:'array',cellFormula:true}).Sheets.Sheet1!;
+  expect(sheet.A1.f).toBe(view.cells.A1.formula);
+  expect(sheet.B1.v).toBe('short');
+  expect(view.cells.A1.datavalue).toBe(value);
+});
+
+const localCell = (formula: string) => ({ valuetype: "n", datatype: "f", datavalue: 3, formula });
+it.each(["xlsx", "ods", "fods"] as const)(
+  "rebinds a forward reference on %s export and import into a new workbook",
+  (format) => {
+    const cell = localCell("'first.27'!A1+1");
+    const bytes = buildMultiSheetWorkbookFromSheets(
+      [
+        { subroom: "first.19", name: "Total", view: { cells: { A1: cell } } },
+        {
+          subroom: "first.27",
+          name: "Prices",
+          view: { cells: { A1: { valuetype: "n", datatype: "v", datavalue: 2 } } },
+        },
+      ],
+      format,
+    );
+    expect(cell.formula).toBe("'first.27'!A1+1");
+    const imported = buildMultiSheetImport(bytes, "second", undefined, 5);
+    expect(imported.subSheets[0]!.save).toContain("second.6");
+    expect(imported.subSheets[0]!.save).not.toContain("first.27");
+  },
+);
+it("uses the first matching final title and preserves constants and external formulas", () => {
+  const cell = localCell(`"'old.2'!B1"&"old.2"!C1&'other'!A1`);
+  const rows = [
+    { name: "O'Brien", subroom: "old.1", view: { cells: { A1: cell } } },
+    { name: "O'Brien", subroom: "old.2", view: { cells: { A1: cell } } },
+    { name: "Alias", subroom: "old.2", view: { cells: { A1: cell } } },
+  ];
+  const file = buildMultiSheetWorkbookFromSheets(rows, "xlsx");
+  expect(XLSX.read(file, { type: "array" }).Sheets.Alias!.A1.f).toBe(
+    `"'old.2'!B1"&'O''Brien (2)'!C1&'other'!A1`,
+  );
+  expect(() => buildMultiSheetWorkbookFromSheets(rows, "xlsx", 1)).toThrow(WorkbookTooLargeError);
 });

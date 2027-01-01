@@ -1,3 +1,4 @@
+import { MAX_WS_FRAME_CHARS } from '@ethercalc/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import {
   buildWsEndpoint,
@@ -167,6 +168,15 @@ describe('createWsAdapter', () => {
     sockets[0]!.acceptOpen();
     adapter.broadcast('ask.log');
     expect(JSON.parse(sockets[0]!.sent[0]!).room).toBe('50%25');
+  });
+
+  it('decodes the escapes that stand beside an undecodable part', () => {
+    const { factory, sockets } = createMockFactory();
+    const adapter = createWsAdapter({ room: '%A4x%2fy%', user: 'u', url: 'ws://h', wsFactory: factory });
+    cleanupFns.push(() => adapter.close());
+    sockets[0]!.acceptOpen();
+    adapter.broadcast('ask.log');
+    expect(JSON.parse(sockets[0]!.sent[0]!).room).toBe('%25A4x/y%25');
   });
 
   it('delivers decoded server messages and drops invalid frames', () => {
@@ -448,6 +458,66 @@ describe('createWsAdapter hold / reconnectNow', () => {
     return { adapter, sockets, timers, statuses };
   }
 
+  it("reports local oversized edits but not oversized presence updates", () => {
+    const {adapter,statuses} = make();
+    const text = "x".repeat(MAX_WS_FRAME_CHARS);
+    adapter.broadcast("execute", {cmdstr:text});
+    adapter.broadcast("ecell", {ecell:text});
+    expect(statuses).toEqual([{type:"edit_too_large"}]);
+    expect(adapter.queuedEditCount).toBe(0);
+  });
+  it('paces queued edits and keeps newer frames behind them', () => {
+    const { adapter, sockets, timers } = make();
+    for (let i = 0; i < 150; i++) adapter.broadcast('execute', { cmdstr: String(i) });
+    const socket = sockets[0]!;
+    socket.acceptOpen();
+    expect(socket.sent).toHaveLength(100);
+    expect(adapter.queuedEditCount).toBe(50);
+    adapter.broadcast('execute', { cmdstr: '150' });
+    expect(timers.pending[0]!.ms).toBeGreaterThan(10_000);
+    timers.advance();
+    expect(socket.sent.map(s => JSON.parse(s).cmdstr)).toEqual(Array.from({length:151}, (_,i) => String(i)));
+    expect(adapter.queuedEditCount).toBe(0);
+    adapter.close();
+  });
+
+  it('cancels a pending drain on hold and sends only unsent frames on the next socket', () => {
+    const { adapter, sockets, timers, statuses } = make();
+    for (let i = 0; i < 101; i++) adapter.broadcast('execute', { cmdstr: String(i) });
+    sockets[0]!.acceptOpen();
+    adapter.hold();
+    expect(timers.pending).toHaveLength(0);
+    adapter.reconnectNow();
+    sockets[1]!.acceptOpen();
+    expect(sockets[1]!.sent).toHaveLength(1);
+    sockets[1]!.acceptClose(1008, 'Command exceeds sheet limits');
+    expect(statuses.slice(-2)).toEqual([{type:'edit_refused'}, {type:'reconnecting',attempt:1}]);
+    adapter.close();
+  });
+
+  it('removes only successful sends when a transport throws mid-batch', () => {
+    const { adapter, sockets } = make();
+    adapter.broadcast('execute', {cmdstr:'first'});
+    adapter.broadcast('execute', {cmdstr:'second'});
+    vi.spyOn(sockets[0]!, 'send').mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new Error('offline'); });
+    expect(() => sockets[0]!.acceptOpen()).toThrow('offline');
+    expect(adapter.queuedEditCount).toBe(1);
+    adapter.reconnectNow();
+    sockets[1]!.acceptOpen();
+    expect(sockets[1]!.sent.map(s => JSON.parse(s).cmdstr)).toEqual(['second']);
+    adapter.close();
+  });
+
+  it('does not drain to a socket already closing', () => {
+    const {adapter, sockets, timers} = make();
+    for (let i = 0; i < 101; i++) adapter.broadcast('ask.log');
+    sockets[0]!.acceptOpen();
+    sockets[0]!.readyState = 2; // CLOSING
+    timers.advance();
+    expect(adapter.queueLength).toBe(1);
+    adapter.close();
+  });
+
   it('hold() queues frames without reconnecting until reconnectNow() flushes them', () => {
     const { adapter, sockets, timers, statuses } = make();
     sockets[0]!.acceptOpen();
@@ -526,14 +596,56 @@ describe('createWsAdapter hold / reconnectNow', () => {
     adapter.close();
   });
 
-  it('counts only queued execute frames as unsaved edits', () => {
+  it('reports a 1013 close after an edit and reconnects as a writer until admitted', () => {
+    const { adapter, sockets, timers, statuses } = make(5);
+    const refusals = (): number => statuses.filter((s) => s.type === 'edit_refused').length;
+    adapter.broadcast('execute', { cmdstr: 'set sheet defaulttextvalueformat text-wiki' });
+    sockets[0]!.acceptOpen();
+    adapter.broadcast('ecell', { ecell: 'A1' });
+    sockets[0]!.acceptClose(1013);
+    timers.advance();
+    expect(refusals()).toBe(0);
+
+    sockets[1]!.acceptOpen();
+    adapter.broadcast('execute', { cmdstr: 'set A1 value n 1' });
+    adapter.broadcast('ecell', { ecell: 'A2' });
+    sockets[1]!.acceptClose(1013);
+    timers.advance();
+    sockets[2]!.acceptClose(1006);
+    timers.advance();
+    expect(refusals()).toBe(1);
+
+    sockets[3]!.acceptOpen();
+    sockets[3]!.acceptClose(1013);
+    adapter.broadcast('chat', { msg: 'hi' });
+    timers.advance();
+    expect(refusals()).toBe(1);
+
+    sockets[4]!.acceptOpen();
+    sockets[4]!.acceptClose(1013);
+    timers.advance();
+    expect(refusals()).toBe(2);
+
+    sockets[5]!.acceptOpen();
+    adapter.broadcast('execute', { cmdstr: 'set A1 value n 1' });
+    sockets[5]!.acceptClose(1006);
+    timers.advance();
+    expect(refusals()).toBe(2);
+    expect(sockets.map((s) => s.url.endsWith('&edits=1'))).toEqual([
+      false, false, true, true, true, true, false,
+    ]);
+    adapter.close();
+  });
+
+  it('counts only queued edits and chat messages as unsaved', () => {
     const { adapter, sockets } = make();
     adapter.broadcast('ask.log');
     adapter.broadcast('my.ecell', { ecell: 'A1' });
-    expect(adapter.queueLength).toBe(2);
+    adapter.broadcast('execute', { cmdstr: 'set sheet defaulttextvalueformat text-wiki' });
+    expect(adapter.queueLength).toBe(3);
     expect(adapter.queuedEditCount).toBe(0);
     adapter.broadcast('execute', { cmdstr: 'set A1 value n 1' });
-    adapter.broadcast('execute', { cmdstr: 'set A2 value n 2' });
+    adapter.broadcast('chat', { msg: 'hi' });
     expect(adapter.queuedEditCount).toBe(2);
     sockets[0]!.acceptOpen();
     expect(adapter.queuedEditCount).toBe(0);
@@ -556,4 +668,135 @@ describe('createWsAdapter hold / reconnectNow', () => {
     adapter.broadcast('chat', { msg: 'late' });
     expect(adapter.queueLength).toBe(0);
   });
+});
+function receiptSocket() {
+  const { factory, sockets } = createMockFactory();
+  const timers = createFakeTimers();
+  const statuses: string[] = [];
+  const adapter = createWsAdapter({
+    room: "r",
+    user: "u",
+    url: "ws://h",
+    receipts: true,
+    wsFactory: factory,
+    ...timers,
+    onStatus: (s) => statuses.push(s.type),
+  });
+  const s = sockets[0]!;
+  s.acceptOpen();
+  adapter.broadcast("ask.log");
+  expect(JSON.parse(s.sent.shift()!).receipts).toBe(true);
+  const ready = () =>
+    s.acceptMessage(
+      JSON.stringify({ type: "log", room: "r", snapshot: "", log: [], chat: [], receipts: true }),
+    );
+  const ack = (receipt: number, outcome: string) =>
+    s.acceptMessage(JSON.stringify({ type: "ignore", receipt, outcome }));
+  return { sockets, s, adapter, statuses, timers, ready, ack };
+}
+it("keeps ordered edits until commit and retries only one confirmed precommit refusal", () => {
+  const { s, adapter, statuses, timers, ready, ack } = receiptSocket();
+  ready();
+  adapter.broadcast("execute", { cmdstr: "insertrow A1" });
+  adapter.broadcast("execute", { cmdstr: "set B1 value n 1" });
+  expect(adapter.queuedEditCount).toBe(2);
+  expect(s.sent).toHaveLength(1);
+  ack(7, "stored");
+  ack(1, "busy");
+  expect(timers.pending[0]!.ms).toBe(1000);
+  timers.advance();
+  expect(s.sent[1]).toBe(s.sent[0]);
+  ack(1, "stored");
+  expect(JSON.parse(s.sent[2]!).receipt).toBe(2);
+  ack(2, "busy");
+  timers.advance();
+  ack(2, "busy");
+  expect(statuses).toContain("edit_refused");
+  expect(adapter.queuedEditCount).toBe(0);
+  adapter.close();
+});
+it("does not replay unknown commits or process a late reply from the released socket", () => {
+  const { adapter, timers, sockets, statuses, ready, ack } = receiptSocket();
+  ready();
+  adapter.broadcast("execute", { cmdstr: "insertrow A1" });
+  timers.advance();
+  expect(statuses.filter((x) => x === "edit_refused")).toHaveLength(1);
+  timers.advance();
+  sockets[1]!.acceptOpen();
+  ack(1, "busy");
+  expect(sockets[1]!.sent).toEqual([]);
+  adapter.close();
+});
+it("leaves form forwarding and unsupported log replies on the old protocol", () => {
+  const { adapter, s, ready } = receiptSocket();
+  s.acceptMessage(JSON.stringify({ type: "log", room: "r" }));
+  adapter.broadcast("execute", { cmdstr: "x" });
+  ready();
+  adapter.broadcast("execute", { cmdstr: "submitform\rset B1 text t y" });
+  adapter.broadcast("chat", { msg: "hi" });
+  expect(s.sent.every((x) => !JSON.parse(x).receipt)).toBe(true);
+  adapter.close();
+});
+it("confirms received output even while one edit is waiting and drops stale checkpoints", () => {
+  const { s, adapter, ready, ack } = receiptSocket();
+  ready();
+  adapter.broadcast("execute", { cmdstr: "x" });
+  const checkpoint = "m".repeat(36);
+  s.acceptMessage(JSON.stringify({ type: "ignore", checkpoint: "x" }));
+  expect(s.sent).toHaveLength(1);
+  s.acceptMessage(JSON.stringify({ type: "ignore", checkpoint }));
+  expect(JSON.parse(s.sent[1]!)).toEqual({
+    type: "ask.ecell",
+    user: "u",
+    room: "r",
+    received: checkpoint,
+  });
+  s.readyState = 2;
+  ack(1, "stored");
+  expect(adapter.queuedEditCount).toBe(0);
+  adapter.close();
+});
+
+it("paces acknowledged traffic, both with a waiting tail and with interactive input", () => {
+  const { s, adapter, timers, ready, ack } = receiptSocket();
+  ready();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(10000);
+  try {
+    for (let i = 0; i < 101; i++) adapter.broadcast("execute", { cmdstr: `set A1 value n ${i}` });
+    for (let i = 1; i <= 100; i++) ack(i, "stored");
+    expect(s.sent).toHaveLength(100);
+    expect(adapter.queuedEditCount).toBe(1);
+    timers.advance();
+    ack(101, "stored");
+    for (let i = 102; i <= 200; i++) {
+      adapter.broadcast("execute", { cmdstr: "x" });
+      ack(i, "stored");
+    }
+    adapter.broadcast("execute", { cmdstr: "y" });
+    expect(s.sent).toHaveLength(200);
+    timers.advance();
+    ack(201, "stored");
+    clock.mockReturnValue(21000);
+    adapter.broadcast("execute", { cmdstr: "z" });
+    ack(202, "stored");
+    expect(s.sent).toHaveLength(202);
+    expect(adapter.queuedEditCount).toBe(0);
+  } finally {
+    clock.mockRestore();
+    adapter.close();
+  }
+});
+it("retains receipt tracking for edits queued during a known-server interruption", () => {
+  const { s, adapter, sockets, timers, ready } = receiptSocket();
+  ready();
+  s.acceptClose(1006);
+  adapter.broadcast("execute", { cmdstr: "insertrow A1" });
+  timers.advance();
+  const next = sockets[1]!;
+  next.acceptOpen();
+  expect(JSON.parse(next.sent[0]!).receipt).toBe(1);
+  expect(adapter.queuedEditCount).toBe(1);
+  next.acceptMessage(JSON.stringify({ type: "ignore", receipt: 1, outcome: "stored" }));
+  expect(adapter.queuedEditCount).toBe(0);
+  adapter.close();
 });

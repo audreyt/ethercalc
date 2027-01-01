@@ -1,13 +1,23 @@
 // The room is the one the server authorized and served this page for: the
-// path. A fragment names the room only where the path names none (legacy
-// `/#room`); it must never override the path, or `/private#other` would edit
-// `other` under the access badge of `private`.
+// path. A fragment is looked at only where the path names none (legacy
+// `/#room`), and then only to load that room's own address; it must never
+// override the path, or `/private#other` would edit `other` under the access
+// badge of `private`.
 if (window.location.pathname.match(/\/([^_][^\*\$\/]*)$/)) {
     window.EtherCalc = window.SocialCalc = { _room: RegExp.$1 };
     document.title = SocialCalc._room + " – EtherCalc";
 }
 else if (!(window.location.hash.replace('#', ''))) {
     window.location = './_start';
+}
+else {
+    // What an address opens is the server's call: `/=book` is the workbook
+    // `book` and `/book.html` its export, not public rooms with those names.
+    // So navigate there rather than join the room on this page, with the name
+    // kept to a single path segment that the match above will accept.
+    window.location.replace('./' + window.location.hash.replace(/^#_*/, '').replace(/\?.*/, '')
+        .replace(/[\/\\#$*]/g, function(c) { return '%' + c.charCodeAt(0).toString(16); }) +
+        window.location.search);
 }
 window.addEventListener("message", function(it) {
     if (window.parent === window || it.source !== window.parent) return;

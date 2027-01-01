@@ -13,7 +13,7 @@
  * Zappa/Express interprets the literal colon inside the segment as a
  * param; Hono's router splits on `/` and only treats a leading `:` as a
  * param marker. The route layer substitutes a constrained segment match
- * (`:file{form.+\.js}`) and peels off the `form` prefix and `.js`
+ * (`:file{form[^/]+\.js}`) and peels off the `form` prefix and `.js`
  * suffix to recover `part`. This module turns that `part` into the
  * ASSETS pathname.
  *

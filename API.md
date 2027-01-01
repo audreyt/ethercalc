@@ -412,3 +412,27 @@ private room owned by the caller and redirects to its edit view.
 + Response 401 — no passkey session
 + Response 403 — source page not readable by the caller
 
+
+## Link public values to a private workbook [POST, DELETE]
+
+`POST /_/:destination/source/:source` allows automatic reads of one public
+sheet by a private workbook. `DELETE` on the same path revokes the link.
+Use the private workbook root (without `=`) or a standalone private sheet
+as `destination`. Encode the two room names separately as URL segments.
+Both actions require the destination owner's signed-in session. The account
+menu offers **Link public values…** and **Unlink public values…**.
+
+A link authorizes the source name, not a fixed revision. Public writers can
+change its values. Every editor of the destination can use the linked values.
+No links are granted implicitly to existing cross-workbook formulas. Links
+are limited to 32 sources per destination and 256 UTF-16 units per name.
+Managed tabs of the same private workbook do not require links.
+
+On the next calculated read or recalculation, EtherCalc reads the saved
+public values without forwarding the destination user's identity. Source
+formulas, named definitions and formatting do not run in the destination.
+There is no background polling. Recalculate or reopen a previously rendered
+sheet to refresh it. Revocation stops new reads; it cannot erase values
+already copied, displayed, saved or exported. Raw snapshot downloads are
+not calculated reads. An unlinked reference follows normal missing-sheet
+semantics.

@@ -8,8 +8,8 @@
  *
  * Loading flow:
  *   1. Parse `location.search` → `SocialCalc._auth` / `._app` / `._view`.
- *   2. Derive the room name from `window.EtherCalc._room`, URL hash, or
- *      Drupal sheetnode conventions.
+ *   2. Derive the room name from `window.EtherCalc._room` or Drupal
+ *      sheetnode conventions.
  *   3. Rewrite the URL via `history.pushState` to `/:room/{edit,view,app}`
  *      to match the legacy player.
  *   4. Open a WS via `createWsAdapter` and install `SocialCalc.Callbacks.broadcast`.
@@ -29,9 +29,9 @@ import type {
   ServerMessage,
   SnapshotServerMessage,
 } from '@ethercalc/shared/messages';
-import { MAX_CROSS_SHEET_TOTAL_CHARS } from '@ethercalc/shared/messages';
+import { MAX_CROSS_SHEET_TOTAL_CHARS, siblingRecords, MAX_SIBLING_RECORDS } from '@ethercalc/shared/messages';
 import { parseQuery, installCallbacks, installBroadcast, installRecalcLoader } from './socialcalc-callbacks.ts';
-import { createWsAdapter, type CreateWsAdapterOptions, type WsAdapter } from './ws-adapter.ts';
+import { createWsAdapter, roomSegment, type CreateWsAdapterOptions, type WsAdapter } from './ws-adapter.ts';
 
 // ─── Host injection surface ──────────────────────────────────────────────
 
@@ -42,7 +42,7 @@ import { createWsAdapter, type CreateWsAdapterOptions, type WsAdapter } from './
 export interface MainHost {
   SocialCalc: SocialCalcGlobal;
   EtherCalc?: { _room?: string };
-  location: { search: string; hash: string; pathname: string };
+  location: { search: string; hash: string; pathname: string; replace?: (url: string) => void };
   history: { pushState: (state: unknown, title: string, url: string) => void };
   addmsg?: (msg: string, joined?: boolean) => void;
   spreadsheet?: SpreadsheetLike;
@@ -79,6 +79,24 @@ export function stripRoom(raw: string): string {
   return raw.replace(/^_+/, '').replace(/\?.*/, '');
 }
 
+/**
+ * Tells whether the address `./<segment><suffix>` might be served by a
+ * template-copy route (`/_from/:template`, `/:template/form`) rather than
+ * as the room. The segment is judged decoded, because the Worker decodes
+ * `%5F` and a prefix-stripping proxy decodes `%2F` as well. One that fails
+ * to decode is distrusted outright: a lenient decoder further down reads
+ * `%%35F` as `%5F` and hands that to the next decoder.
+ */
+export function mayReachCopyRoute(segment: string, suffix: string): boolean {
+  let parts: string[];
+  try {
+    parts = decodeURIComponent(segment).split(/[/\\]/);
+  } catch {
+    return true;
+  }
+  return parts.includes('_from') || (suffix === '' && parts.includes('form', 1));
+}
+
 // ─── Main entry ──────────────────────────────────────────────────────────
 
 export interface MainHandle {
@@ -96,7 +114,8 @@ export interface MainHandle {
  *
  * Returns `null` if no room is resolvable — matches the legacy redirect
  * to `./_start` (line 43).  Redirect is deferred to the caller / browser
- * because we don't want to navigate in test environments.
+ * because we don't want to navigate in test environments.  `null` is also
+ * the answer when a `/#room` entry is passed on to `GET /:room` (step 2).
  */
 export function runMain(opts: RunMainOptions): MainHandle | null {
   const host = opts.host;
@@ -115,12 +134,14 @@ export function runMain(opts: RunMainOptions): MainHandle | null {
   // Step 2 — resolve the room id.
   let room = SocialCalc._room;
   if (!room) room = host.EtherCalc?._room;
-  if (!room) room = host.location.hash.replace('#', '');
   if (!room) {
-    // Caller is expected to redirect to /_start — we just refuse to connect.
+    // Caller is expected to redirect: to /_start, or to /<room> when a legacy
+    // `/#room` link names one — we just refuse to connect.
     return null;
   }
-  room = stripRoom(room);
+  // The hash can carry a literal `#`, `/` or `\`. `_room` is pasted into
+  // URLs unchanged (history, socket, exports): make it a single path segment.
+  room = roomSegment(stripRoom(room));
   SocialCalc._room = room;
 
   // Step 3 — rewrite URL to canonical `./<room>/<suffix>`.
@@ -131,14 +152,28 @@ export function runMain(opts: RunMainOptions): MainHandle | null {
     : SocialCalc._auth !== undefined
     ? '/edit'
     : '';
-  host.history.pushState({}, '', `./${room}${suffix}`);
+  // Going back to an entry pushed here is a same-origin navigation no matter
+  // who asks for it, so that entry may never be a copy route. If it could be
+  // one, keep the path this page was served from, and drop the `?auth=` token
+  // all the same; `auth=1` is not a token, it only stops a keyed server from
+  // losing the mode on reload.
+  let segment = roomSegment(room);
+  let rest = suffix;
+  if (mayReachCopyRoute(segment, suffix)) {
+    const { pathname, hash } = host.location;
+    segment = pathname.slice(pathname.lastIndexOf('/') + 1);
+    const mode = SocialCalc._app || SocialCalc._view ? `?auth=1&${suffix.slice(1)}=1` : '';
+    rest = mode + hash.replace(/\?.*/, '');
+  }
+  host.history.pushState({}, '', `./${segment}${rest}`);
 
   // Step 4 — open the WS.  Flatten option spread — `exactOptionalPropertyTypes`
   // normally wants us to gate each optional, but `createWsAdapter` already
   // treats `undefined` as "not supplied" and omitting the gates lets us hit
   // 100% branch coverage.
-  const baseUrl = opts.baseUrl ?? deriveBaseUrl(host.location.pathname, room);
+  const baseUrl = opts.baseUrl ?? deriveBaseUrl(host.location.pathname, segment);
   const adapter = createWsAdapter({
+    receipts: true,
     room,
     user: SocialCalc._username,
     auth: SocialCalc._auth,
@@ -148,7 +183,12 @@ export function runMain(opts: RunMainOptions): MainHandle | null {
     wsFactory: opts.wsFactory,
     setTimeoutFn: opts.setTimeoutFn,
     clearTimeoutFn: opts.clearTimeoutFn,
-    onStatus: opts.onStatus,
+    onStatus: (status) => {
+      if (status.type === 'open' || status.type === 'close') {
+        SocialCalc.RecalcInfo.LoadSheetSocket?.(status.type === 'open');
+      }
+      opts.onStatus?.(status);
+    },
   });
 
   // Step 5 — wire broadcast + callbacks + handlers.
@@ -157,7 +197,12 @@ export function runMain(opts: RunMainOptions): MainHandle | null {
   };
   installBroadcast(SocialCalc, broadcast);
   installCallbacks(SocialCalc, { broadcast, search: host.location.search });
-  installRecalcLoader(SocialCalc, broadcast);
+  installRecalcLoader(
+    SocialCalc,
+    broadcast,
+    () => adapter.connected,
+    (fn, ms) => host.setTimeout(fn, ms),
+  );
 
   const dispatcher = createDispatcher(host);
   adapter.onMessage(dispatcher);
@@ -425,11 +470,11 @@ function applySnapshot(
   }
 }
 
-/** Sibling sheet text already kept for cross-sheet formulas, not counting `room`'s own. */
+/** Sibling save text already kept for cross-sheet formulas, not counting `room`'s own. */
 function crossSheetCharsKept(cache: Record<string, string> | undefined, room: string): number {
   let kept = 0;
-  for (const [name, sheetdata] of Object.entries(cache ?? {})) {
-    if (name !== room) kept += sheetdata.length;
+  for (const [name, save] of Object.entries(cache ?? {})) {
+    if (name !== room) kept += save.length;
   }
   return kept;
 }
@@ -444,25 +489,41 @@ function applyRecalc(
     if (sheets) delete sheets[msg.room];
     target.sheet.recalconce = true;
   }
-  const parts = msg.snapshot ? target.DecodeSpreadsheetSave(msg.snapshot) : undefined;
+  const parts = msg.savedCopy && msg.snapshot
+    ? { sheet: { start: 0, end: msg.snapshot.length } }
+    : msg.snapshot ? target.DecodeSpreadsheetSave(msg.snapshot) : undefined;
   if (parts?.sheet) {
     const sheetdata = msg.snapshot.substring(parts.sheet.start, parts.sheet.end);
     const cache = SocialCalc.RecalcInfo.LoadSheetCache;
     // Every reply becomes one more parsed sheet in `Formula.SheetCache`.
-    // Keep at most `MAX_CROSS_SHEET_TOTAL_CHARS` of sibling sheet text, the
+    // Keep at most `MAX_CROSS_SHEET_TOTAL_CHARS` of sibling save text, the
     // server's bound in `hydrateCrossSheetRefs`. A reply past it is ignored:
     // SocialCalc already cached an empty sheet for the name when it asked,
     // so the reference stays unresolved and is not requested again.
-    if (crossSheetCharsKept(cache, msg.room) + sheetdata.length > MAX_CROSS_SHEET_TOTAL_CHARS) {
+    // The whole save counts, as on the server: `sheetdata` and the cell text
+    // parsed out of it are substrings that hold all of `msg.snapshot` in memory.
+    if (crossSheetCharsKept(cache, msg.room) + msg.snapshot.length > MAX_CROSS_SHEET_TOTAL_CHARS ||
+        (msg.savedCopy && Object.entries(cache ?? {}).reduce((used, [key, value]) =>
+          key === msg.room ? used : used + siblingRecords(value), siblingRecords(sheetdata)) > MAX_SIBLING_RECORDS)) {
+      SocialCalc.RecalcInfo.LoadSheetReply?.(msg.room);
       return;
     }
-    SocialCalc.RecalcLoadedSheet?.(msg.room, sheetdata, true);
-    if (cache && cache[msg.room] !== sheetdata) {
-      cache[msg.room] = sheetdata;
-      target.context.sheetobj.ScheduleSheetCommands('recalc\n', false, true);
+    // How many replies a page receives is up to the stored sheet, so none of
+    // them may recalculate anything directly. The copy is only cached here;
+    // `installRecalcLoader` decides which recalculations follow, and when.
+    const copy = SocialCalc.Formula?.AddSheetToCache?.(msg.room, sheetdata);
+    let stale;
+    if (cache && cache[msg.room] !== msg.snapshot) {
+      cache[msg.room] = msg.snapshot;
+      stale = target.context.sheetobj;
+      if (msg.force) stale.ScheduleSheetCommands('recalc\n', false, true);
     }
+    // The server reads stored sibling results. Never run a second copy's
+    // formulas in the referring editor or bill them to its edit allowance.
+    SocialCalc.RecalcInfo.LoadSheetReply?.(msg.room, msg.savedCopy ? undefined : copy, stale);
   } else {
-    SocialCalc.RecalcLoadedSheet?.(msg.room, '', true);
+    SocialCalc.Formula?.AddSheetToCache?.(msg.room, '');
+    SocialCalc.RecalcInfo.LoadSheetReply?.(msg.room);
   }
 }
 

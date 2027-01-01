@@ -84,6 +84,14 @@ export interface SocketIoShimOptions {
   /** Paired clear for `setTimer`. */
   clearTimer?: (t: Timer) => void;
 
+  /**
+   * Whether an xhr-polling GET with an empty queue waits for the next push
+   * (the default). Set it to `false` on Workers: the runtime cancels a
+   * request that awaits nothing but a promise without running any JS, and
+   * the resolver left in the session table then pins that dead request.
+   */
+  holdPolls?: boolean;
+
   /** Clock seam used for idle-session expiry tests. */
   now?: () => number;
 }
@@ -416,6 +424,12 @@ export function createSocketIoShim(opts: SocketIoShimOptions): SocketIoShim {
           status: 200,
           headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         });
+      }
+      if (opts.holdPolls === false) {
+        // Fail with an HTTP error so v0.9 clients re-handshake; a `0::`
+        // frame would stop them reconnecting. The session is kept, so a
+        // retry on this sid is refused again rather than sent a new `1::`.
+        return new Response('Long polling unavailable', { status: 503 });
       }
       if (session.pollResolver) {
         return new Response('Poll already pending', { status: 409 });

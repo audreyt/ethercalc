@@ -108,6 +108,9 @@ config:
   rateLimit: ""
   # Optional per-IP cap on room creation (POST /_, /_new, /_from, PUT /_/room).
   roomCreateLimit: ""
+  # Key the in-Worker per-IP limits on CF-Connecting-IP rather than the last
+  # X-Forwarded-For hop. Enable only if every request arrives via Cloudflare.
+  trustCfConnectingIp: false
   # Optional passkey accounts/private-room UI. Enabling requires all three
   # WebAuthn trust anchors; origin must be the exact public HTTPS origin.
   auth:

@@ -1171,6 +1171,90 @@ describe('AuthDO', () => {
       expect(challengeKeys).toHaveLength(0);
     });
 
+    describe('first verified assertion', () => {
+      const DAY = 24 * 60 * 60 * 1000;
+      const t0 = 1_700_000_000_000;
+      const credentialID = 'cred-unproven';
+      const call = (path: string, body: unknown): Promise<Response> =>
+        auth.fetch(makeRequest(path, jsonBody(body)));
+      const status = async (session: string): Promise<number> =>
+        (await call('/_auth/verify-session', { session })).status;
+      const register = async (): Promise<string> => {
+        record.map.set('challenge:register', {
+          purpose: 'register',
+          uid: 'u',
+          exp: Date.now() + 1,
+        });
+        const res = await call('/_auth/register-complete', {
+          response: { id: credentialID, response: ATTESTATION },
+          uid: 'u',
+          challenge: 'register',
+        });
+        return (await readAuthResult(res)).session;
+      };
+      const login = async (): Promise<string> => {
+        record.map.set('challenge:login', { purpose: 'login', exp: Date.now() + 1 });
+        const res = await call('/_auth/login-complete', {
+          response: { id: credentialID, response: {} },
+          challenge: 'login',
+        });
+        return (await readAuthResult(res)).session;
+      };
+
+      beforeEach(() => {
+        vi.useFakeTimers({ now: t0 });
+        mockVerifyRegistrationResponse.mockResolvedValue({
+          verified: true,
+          registrationInfo: {
+            credential: { id: credentialID, publicKey: new Uint8Array([1]), counter: 0 },
+            credentialDeviceType: 'multiDevice',
+            credentialBackedUp: true,
+          },
+        });
+        mockVerifyAuthenticationResponse.mockResolvedValue({
+          verified: true,
+          authenticationInfo: {
+            newCounter: 0,
+            credentialDeviceType: 'multiDevice',
+            credentialBackedUp: true,
+          },
+        });
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('ends the registration session and its renewal, only the first time', async () => {
+        const registered = await register();
+        vi.setSystemTime(t0 + DAY);
+        const { session: renewed } = await readAuthResult(
+          await call('/_auth/refresh-session', { session: registered }),
+        );
+        expect([await status(registered), await status(renewed)]).toEqual([200, 200]);
+
+        const first = await login();
+        expect([await status(registered), await status(renewed)]).toEqual([401, 401]);
+        expect(await status(first)).toBe(200);
+        expect(record.map.get('session-revoked:u')).toEqual({
+          before: t0 + DAY - 1,
+          exp: t0 + 31 * DAY,
+        });
+        expect(record.alarm).toBe(t0 + DAY + 5 * 60 * 1000);
+
+        // Signing in again later must not sign the holder's other device out.
+        vi.setSystemTime(t0 + 2 * DAY);
+        const second = await login();
+        expect([await status(first), await status(second)]).toEqual([200, 200]);
+      });
+
+      it('ends a registration session minted in the same millisecond as the login', async () => {
+        const registered = await register();
+        const first = await login();
+        expect([await status(registered), await status(first)]).toEqual([401, 200]);
+      });
+    });
+
     it('atomically consumes a challenge before concurrent verification', async () => {
       const credentialID = 'cred-atomic-challenge';
       const concurrentRecord: FakeStorageRecord = { map: new Map() };
@@ -2322,7 +2406,8 @@ describe('AuthDO', () => {
         expect(verifyRes.status).toBe(200);
         const verifyBody = (await verifyRes.json()) as { uid: string; exp: number };
         expect(verifyBody.uid).toBe(initBody.uid);
-        expect(verifyBody.exp).toBe(fixedNow + 30 * 24 * 60 * 60 * 1000);
+        // Registration back-dates its session by one millisecond.
+        expect(verifyBody.exp).toBe(fixedNow - 1 + 30 * 24 * 60 * 60 * 1000);
       } finally {
         vi.useRealTimers();
       }
@@ -2865,6 +2950,7 @@ describe('AuthDO', () => {
         transports: [],
         deviceType: 'singleDevice',
         backedUp: false,
+        possessionProven: true,
       });
       const sizeBeforeLogin = record.map.size;
       mockVerifyAuthenticationResponse.mockResolvedValue({
@@ -3648,6 +3734,62 @@ describe('AuthDO', () => {
   });
 
   describe('ceremony guard contracts', () => {
+    it("stops before registration verification if the device metadata check refuses it", async () => {
+      const input = await import("../src/lib/webauthn-input.ts");
+      const check = vi.spyOn(input, "isUnsafeAuthenticatorData").mockReturnValueOnce(true);
+      record.map.set("challenge:sample", {
+        uid: "reader",
+        purpose: "register",
+        exp: Date.now() + 60000,
+      });
+      try {
+        const r = await auth.fetch(
+          makeRequest(
+            "/_auth/register-complete",
+            jsonBody({
+              uid: "reader",
+              challenge: "sample",
+              response: { id: "test", response: ATTESTATION },
+            }),
+          ),
+        );
+        expect(r.status).toBe(400);
+        expect(await r.text()).toBe("Registration verification failed");
+        expect(check).toHaveBeenCalledTimes(1);
+        expect(mockVerifyRegistrationResponse).not.toHaveBeenCalled();
+      } finally {
+        check.mockRestore();
+      }
+    });
+    it.each(["isUnsafeCbor", "isUnsafeAuthenticatorData", "isUnsafeClientData"] as const)(
+      "refuses a failed %s before invoking the verifier",
+      async (name) => {
+        const input = await import("../src/lib/webauthn-input.ts");
+        const check = vi.spyOn(input, name).mockReturnValueOnce(true);
+        record.map.set("challenge:sample", { purpose: "login", exp: Date.now() + 60000 });
+        record.map.set("cred:sample", { publicKey: new Uint8Array([1]), counter: 0, uid: "sample" });
+        try {
+          const r = await auth.fetch(
+            makeRequest(
+              "/_auth/login-complete",
+              jsonBody({
+                challenge: "sample",
+                response: {
+                  id: "sample",
+                  response: { authenticatorData: "AA", clientDataJSON: "e30" },
+                },
+              }),
+            ),
+          );
+          expect(r.status).toBe(401);
+          expect(await r.text()).toBe("Authentication verification failed");
+          expect(check).toHaveBeenCalledTimes(1);
+          expect(mockVerifyAuthenticationResponse).not.toHaveBeenCalled();
+        } finally {
+          check.mockRestore();
+        }
+      },
+    );
     it('pins the capacity and rate-limit refusal bodies', async () => {
       const now = Date.now() + 60_000;
       for (let index = 0; index < 1_024; index += 1) {
@@ -3699,6 +3841,37 @@ describe('AuthDO', () => {
       expect(limited.headers.get('Retry-After')).toBe('2');
     });
 
+    it("evicts the soonest refill at capacity and sweeps only expired buckets", async () => {
+      const exp = Date.now() + 60000;
+      for (let i = 0; i < 2048; i++)
+        record.map.set(`ceremony-rate:${i}`, {
+          tokens: 1,
+          lastRefillMs: Date.now(),
+          exp: i === 7 ? exp - 1 : exp,
+        });
+      mockGenerateAuthenticationOptions.mockResolvedValue({
+        challenge: "new",
+        rpID: RP_ID,
+        allowCredentials: [],
+        timeout: 60000,
+        userVerification: "required",
+      });
+      const reply = await auth.fetch(
+        makeRequest("/_auth/login-init", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-EC-Client-IP": "192.0.2.17" },
+          body: "{}",
+        }),
+      );
+      expect(reply.status).toBe(200);
+      expect(record.map.has("ceremony-rate:7")).toBe(false);
+      record.map.set("ceremony-rate:1", { exp: 0 });
+      record.map.set("ceremony-rate:2", { exp: NaN });
+      await auth.alarm();
+      expect(record.map.has("ceremony-rate:1")).toBe(false);
+      expect(record.map.has("ceremony-rate:2")).toBe(false);
+      expect(record.map.has("ceremony-rate:3")).toBe(true);
+    });
     it('rate-limits ceremony starts per client address, not other paths', async () => {
       mockGenerateAuthenticationOptions.mockResolvedValue({
         challenge: 'per-ip',

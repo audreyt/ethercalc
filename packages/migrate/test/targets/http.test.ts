@@ -3,7 +3,7 @@
  * every branch of the per-room buffering, payload shape, and the health
  * poll loop without any real sockets.
  */
-import { describe, it, expect } from 'vite-plus/test';
+import { describe, it, expect, vi } from 'vite-plus/test';
 
 import {
   HttpTarget,
@@ -541,4 +541,19 @@ describe('waitForHealth', () => {
     };
     expect(await waitForHealth('http://127.0.0.1:8000', 500, deps)).toBe(false);
   });
+});
+
+it('waits through a standalone lease before retrying an unavailable seed', async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const target = new HttpTarget({baseUrl:'http://localhost',token:'test', fetch:async () =>
+      new Response('', { status: ++calls === 1 ? 503 : 201, headers: { 'Retry-After': '1' } })});
+    const result = target.setRoomIndex('notes', 1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await result;
+    expect(calls).toBe(2);
+  } finally { vi.useRealTimers(); }
 });
