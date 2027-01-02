@@ -583,12 +583,14 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     let minval = 0;
     let hasPos = false;
     let hasNeg = false;
-    for (const v of values) {
+    for (const v of raw) {
       if (v > maxval) maxval = v;
       if (v < minval) minval = v;
       if (v > 0) hasPos = true;
       if (v < 0) hasNeg = true;
     }
+    maxval /= unit;
+    minval /= unit;
     const regime = graphLayoutKernel.axis_regime(hasNeg, hasPos);
     const span = maxval - minval;
     let zeroX = 0;

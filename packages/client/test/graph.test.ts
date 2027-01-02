@@ -1725,3 +1725,8 @@ describe('finite extremes in canvas arithmetic', () => {
     }
   }
 });
+
+it('keeps the horizontal zero axis when a negative value rounds to zero pixels', () => {
+  const calls = drawSeries('horizontalbar', 'myBarCanvas', [Number.MAX_VALUE, -Number.MIN_VALUE]);
+  expect(calls.filter(([name]) => name === 'lineTo')).toHaveLength(1);
+});
