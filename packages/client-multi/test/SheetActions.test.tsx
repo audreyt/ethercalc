@@ -39,6 +39,9 @@ it('keeps the current sheet selected and tells the user when Add fails', async (
   expect(screen.getByRole('tab', { name: 'A' }).getAttribute('aria-selected')).toBe('true');
   expect(screen.getAllByRole('tab')).toHaveLength(2);
   expect(alert).toHaveBeenCalledTimes(1);
+  expect(alert).toHaveBeenCalledWith(
+    'Could not confirm the new sheet. Check the tabs before trying again.',
+  );
 });
 
 it('shows a peer tab discovered before an import even if the upload is refused', async () => {
