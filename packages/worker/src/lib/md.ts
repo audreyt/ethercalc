@@ -1,3 +1,4 @@
+// not Bend: escapes and joins text for the Markdown export.
 /**
  * Markdown renderer for `/_/:room/md` exports.
  *
@@ -68,10 +69,8 @@ const CELL_ESCAPES: Readonly<Record<string, string>> = {
  * Render a 2D grid as a GFM table, encoded as UTF-8. Empty grids produce an
  * empty body (matches the legacy contract for empty rooms).
  *
- * Rows shorter than the first row are padded with empty cells; longer rows
- * are truncated. This is the same normalization CSV parsers do and keeps
- * the table valid (a mis-aligned row renders as plain text, which would be
- * confusing).
+ * Every row, including the header, is padded to the widest row so GFM
+ * readers keep cells that extend beyond the original header.
  */
 export function renderMarkdownTable(
   grid: readonly (readonly string[])[],
