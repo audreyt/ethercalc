@@ -880,6 +880,8 @@ describe('getMaxSubsheetIndex & rewriteSheetReferences', () => {
         );
       }
     }
+    // Neither a missing operand nor a doubled quote joins adjacent save fields.
+    expect(rewrite(`!:'!:":"Rates!A1":'It''s'!B2:!`)).toBe(`!:'!:":"Rates!A1":'r.2'!B2:!`);
     expect(rewrite("Rates!A1:t:no mark:t:it's:Rates!B2")).toBe("'r.1'!A1:t:no mark:t:it's:'r.1'!B2");
   });
 

@@ -120,11 +120,12 @@ function sheetReferenceStart(body: string, bang: number): number {
   let at = bang - 1;
   if (body[at] !== "'") {
     while (isBareSheetNameCode(body.charCodeAt(at))) at--;
-    return at + 1 < bang ? at + 1 : -1;
-  }
-  for (at--; at >= 0; at -= 2) {
-    at = body.lastIndexOf("'", at);
-    if (at === -1 || body[at - 1] !== "'") return at;
+    if (at + 1 < bang) return at + 1;
+  } else {
+    for (at--; at >= 0; at -= 2) {
+      at = body.lastIndexOf("'", at);
+      if (at === -1 || body[at - 1] !== "'") return at;
+    }
   }
   return -1;
 }
@@ -152,6 +153,12 @@ function lookupByComparison<T>(
   };
 }
 
+// Classify once through the kernel. Beyond ':' all characters are ordinary.
+const formulaChars = Array.from({ length: 0x3b }, (_, code) => bounds.formula_char(code));
+const specialChars = formulaChars.flatMap((ch, code) =>
+  ch.$ === 'FcOther' ? [] : [String.fromCharCode(code)],
+).join('');
+
 function sheetReferenceRewriter(
   sheetNames: readonly string[],
   room: string,
@@ -172,10 +179,10 @@ function sheetReferenceRewriter(
     // at field boundaries; in workbook formulas even colons can be literal.
     const operators = new Uint8Array(body.length);
     let state: FormulaState = { $: 'FsCode' };
-    const special = /["'!:\r\n]/g;
+    const special = new RegExp(`[${specialChars}]`, 'g');
     while (special.test(body)) {
       const at = special.lastIndex - 1;
-      const ch = bounds.formula_char(body.charCodeAt(at));
+      const ch = formulaChars[body.charCodeAt(at)]!;
       const same = body[at] === body[at + 1];
       const action = bounds.formula_action(state, ch, same, body[at + 1] === '!');
       if (action.$ === 'FaSkipEscaped') special.lastIndex++;
