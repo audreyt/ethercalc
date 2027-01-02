@@ -698,3 +698,50 @@ it('requires the table for an unreadable worksheet target', () => {
   };
   expect(compareZipArchives(archive('red'), archive('blue'), {}, OPTIONAL_XLSX_ZIP_ENTRIES).equal).toBe(false);
 });
+
+describe('shared string information beyond displayed text', () => {
+  const plain = '<si><t>red</t></si>';
+  const bold = '<si><r><rPr><b/></rPr><t>red</t></r></si>';
+  const italic = bold.replace('<b/>', '<i/>');
+  const archive = (items: string, indices = [0], attrs = '') => zipSync({
+    'xl/worksheets/sheet1.xml': new TextEncoder().encode(
+      `<worksheet>${indices.map(i => `<c t="s"><v>${i}</v></c>`).join('')}</worksheet>`,
+    ),
+    'xl/sharedStrings.xml': new TextEncoder().encode(`<sst ${attrs}>${items}</sst>`),
+  });
+  const equal = (a: Uint8Array, b: Uint8Array) =>
+    compareZipArchives(a, b, {}, OPTIONAL_XLSX_ZIP_ENTRIES).equal;
+  it.each([italic, plain])('distinguishes bold from %s', other => {
+    expect(equal(archive(bold), archive(other))).toBe(false);
+  });
+  it('binds formatting to the cell rather than table position', () => {
+    const a = archive(bold + italic, [0, 1]);
+    expect(equal(a, archive(italic + bold, [1, 0]))).toBe(true);
+    expect(equal(a, archive(italic + bold, [0, 1]))).toBe(false);
+  });
+  it('coalesces text-only runs', () => {
+    expect(equal(archive('<si><r><t>re</t></r><r><t>d</t></r></si>'), archive(plain))).toBe(true);
+  });
+  it.each(['<rPh sb="0" eb="3"><t>read</t></rPh>', '<phoneticPr/>', '<extra/>', '<t>extra</t>'])('retains %s', extra => {
+    expect(equal(archive(plain.replace('</si>', `${extra}</si>`)), archive(plain))).toBe(false);
+  });
+  it('compares unused entries even with a resolved worksheet', () => {
+    expect(equal(archive(plain + bold), archive(plain + italic))).toBe(false);
+    expect(equal(archive(plain + plain), archive(plain + '<si><t>blue</t></si>'))).toBe(false);
+  });
+  it('retains table extensions and attributes', () => {
+    expect(equal(archive(plain + "<extLst> </extLst>"), archive(plain + "<extLst/>"))).toBe(false);
+    expect(equal(archive(plain + "<!--ok-->"), archive(plain))).toBe(true);
+    expect(equal(archive(plain + "other"), archive(plain))).toBe(false);
+    expect(equal(archive(plain + '<extLst/>'), archive(plain))).toBe(false);
+    expect(equal(archive(plain, [0], 'custom="1"'), archive(plain))).toBe(false);
+  });
+});
+
+it('compares referenced strings exactly even when another cell cannot resolve', () => {
+  const archive = (text: string) => zipSync({
+    'xl/worksheets/sheet1.xml': new TextEncoder().encode('<worksheet><c t="s"><v>0</v></c><c t="s"><v>9</v></c></worksheet>'),
+    'xl/sharedStrings.xml': new TextEncoder().encode(`<sst><si><t>${text}</t></si></sst>`),
+  });
+  expect(compareZipArchives(archive('a'), archive(' a'), {}, OPTIONAL_XLSX_ZIP_ENTRIES).equal).toBe(false);
+});

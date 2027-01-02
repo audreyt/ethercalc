@@ -169,3 +169,14 @@ def shared_table_kind(expected_complete: Bool, actual_complete: Bool) -> EntryKi
 
 def probe_shared_table(expected_complete: Bool, actual_complete: Bool) -> Nat:
   enc_ecd(entry_compare_decision(shared_table_kind(expected_complete, actual_complete), True{}, True{}))
+
+def keep_structure(text_only: Bool) -> Bool:
+  match text_only:
+    case False{}: True{}
+    case True{}: False{}
+
+# Switching to direct cells can leave stale plain entries in the exporter table.
+def compare_unused(same_layout: Bool, structured: Bool) -> Bool:
+  match structured:
+    case True{}: True{}
+    case False{}: same_layout

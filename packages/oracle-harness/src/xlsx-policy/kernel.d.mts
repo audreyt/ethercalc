@@ -22,6 +22,8 @@ export type EntryCompareDecision = {
 };
 
 declare const xlsxPolicyKernel: {
+  keep_structure(text_only: boolean): boolean;
+  compare_unused(same_layout: boolean, structured: boolean): boolean;
   shared_table_kind(expected_complete: boolean, actual_complete: boolean): EntryKind;
   date1904_action(k: Date1904Kind): Date1904Action;
   sheet_link_action(has_rid: boolean, has_rels: boolean, target_found: boolean): SheetLinkAction;

@@ -81,3 +81,19 @@ law incomplete_actual_requires_table:
 
 law both_complete_allow_resolution:
   {K.shared_table_kind(True{}, True{}) == K.EkResolvedSharedStrings{} : K.EntryKind}
+
+law rich_content_requires_structure:
+  {K.keep_structure(False{}) == True{} : Bool}
+
+law plain_runs_need_only_text:
+  {K.keep_structure(True{}) == False{} : Bool}
+
+law unused_content_compared_in_same_layout:
+  {K.compare_unused(True{}, False{}) == True{} : Bool}
+
+law rich_unused_always_compared:
+  for +same_layout: Bool
+  {K.compare_unused(same_layout, True{}) == True{} : Bool}
+
+law direct_conversion_allows_stale_plain_entry:
+  {K.compare_unused(False{}, False{}) == False{} : Bool}

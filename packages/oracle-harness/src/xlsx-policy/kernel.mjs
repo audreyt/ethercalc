@@ -363,6 +363,22 @@ function $probe_shared_table(_expected_complete_0, _actual_complete_0) {
   return $enc_ecd($$entry_compare_decision($$shared_table_kind(_expected_complete_0, _actual_complete_0), true, true));
 }
 
+function $keep_structure(_text_only_0) {
+  if (!_text_only_0) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+function $compare_unused(_same_layout_0, _structured_0) {
+  if (_structured_0) {
+    return true;
+  } else {
+    return _same_layout_0;
+  }
+}
+
 function $Nat_is_eq(_a_0, _b_0) {
   return $Cmp_is_eq(cmp_new(_a_0, _b_0));
 }
@@ -403,4 +419,6 @@ const $$shared_table_kind = $shared_table_kind;export default {
   "probe_entry_compare": run_lib((a0,a1,a2) => run_loop($probe_entry_compare(nat_in(a0),a1,a2)), 3),
   "shared_table_kind": run_lib((a0,a1) => run_loop($shared_table_kind(a0,a1)), 2),
   "probe_shared_table": run_lib((a0,a1) => run_loop($probe_shared_table(a0,a1)), 2),
+  "keep_structure": run_lib((a0) => run_loop($keep_structure(a0)), 1),
+  "compare_unused": run_lib((a0,a1) => run_loop($compare_unused(a0,a1)), 2),
 };

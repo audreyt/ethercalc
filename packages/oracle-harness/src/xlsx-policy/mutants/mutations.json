@@ -2,6 +2,18 @@
   "format": "b2r-mutations-v1",
   "mutations": [
     {
+      "name": "flatten rich strings to text",
+      "find": "match text_only:\n    case False{}: True{}",
+      "replace": "match text_only:\n    case False{}: False{}",
+      "expect": {"law": "rich_content_requires_structure"}
+    },
+    {
+      "name": "skip unused plain entries",
+      "find": "case False{}: same_layout",
+      "replace": "case False{}: False{}",
+      "expect": {"law": "unused_content_compared_in_same_layout"}
+    },
+    {
       "name": "incomplete actual treated as resolved",
       "find": "match actual_complete:\n        case False{}: EkRequired{}",
       "replace": "match actual_complete:\n        case False{}: EkResolvedSharedStrings{}",

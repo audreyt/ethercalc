@@ -213,6 +213,19 @@ export function compareZipArchives(
       diff: `zip entry list differs:\n--- expected-only\n${eOnly.join('\n')}\n--- actual-only\n${aOnly.join('\n')}`,
     };
   }
+  // A direct-string exporter can leave a stale plain entry for a converted cell.
+  // Never exempt structured entries, extensions or unrelated unused rows.
+  const unused = (s: typeof expectedSheets, other: typeof expectedSheets) => {
+    const converted = other.direct === 0 && s.used === 0 && s.direct === other.used &&
+      s.unused.length === s.direct && other.unused.length === 0;
+    return s.unused
+      .filter(item => xlsxPolicyKernel.compare_unused(!converted, item.structure !== null))
+      .map(item => JSON.stringify(item)).sort();
+  };
+  if (expectedSheets.extra !== actualSheets.extra ||
+      JSON.stringify(unused(expectedSheets, actualSheets)) !== JSON.stringify(unused(actualSheets, expectedSheets))) {
+    return { equal: false, diff: 'zip entry xl/sharedStrings.xml differs outside resolved cells' };
+  }
   for (const path of comparable) {
     const ec = expectedSheets.values.get(path) ??
       canonicalizeZipEntry(path, e.entries![path]!, volatile, optionalPaths, e.entries);
@@ -303,7 +316,9 @@ function resolveWorksheets(entries: Readonly<Record<string, Uint8Array>>) {
   const targets = new Set<string>();
   parseWorkbookRelTargets(entries['xl/_rels/workbook.xml.rels'], targets);
   const values = new Map<string, string>();
-  const strings = parseXlsxSharedStrings(entries['xl/sharedStrings.xml']);
+  const { strings, extra } = parseXlsxSharedStrings(entries['xl/sharedStrings.xml']);
+  const used = new Set<number>();
+  let direct = 0;
   const decoder = new TextDecoder();
   let unresolved = false;
   for (const path of Object.keys(entries)) {
@@ -314,14 +329,16 @@ function resolveWorksheets(entries: Readonly<Record<string, Uint8Array>>) {
     const root = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
     if (!root || xmlLocalName(root.nodeName) !== 'worksheet') continue;
     targets.delete(path);
-    const sheet = normalizeWorksheet(root, strings);
+    const sheet = normalizeWorksheet(root, strings, used);
+    direct += sheet.direct;
     unresolved ||= sheet.unresolved;
     // An invalid reference cannot be confused with resolved text, even empty text.
-    values.set(path, sheet.unresolved ? `unresolved:${raw}` : sheet.xml);
+    values.set(path, sheet.unresolved ? `unresolved:${raw}` : JSON.stringify([sheet.xml, sheet.structures]));
   }
   // DOM normalization trims text. Keep the exact strings alongside the XML when
   // the kernel requires a table comparison, including significant spaces.
-  return { values, strings, complete: values.size > 0 && targets.size === 0 && !unresolved };
+  const unused = strings.filter((_, i) => !used.has(i));
+  return { values, strings, extra, unused, direct, used: used.size, complete: values.size > 0 && targets.size === 0 && !unresolved };
 }
 
 /** Drop SheetJS vs legacy worksheet scaffolding and normalize string cells. */
@@ -333,10 +350,17 @@ export function canonicalizeXlsxWorksheetXml(
   const doc = new DOMParser().parseFromString(raw, 'text/xml');
   const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
   if (!de) throw new HtmlParseError('linkedom could not parse xml as a rooted document');
-  return normalizeWorksheet(de, sharedStrings).xml;
+  return normalizeWorksheet(de, sharedStrings.strings).xml;
 }
 
-function normalizeWorksheet(de: DomElementWithAttrs, sharedStrings: readonly string[]) {
+interface SharedItem {
+  text: string;
+  structure: string | null;
+}
+
+function normalizeWorksheet(de: DomElementWithAttrs, sharedStrings: readonly SharedItem[], used = new Set<number>()) {
+  const structures: (string | null)[] = [];
+  let direct = 0;
   let unresolved = false;
   const toRemove: DomElementWithAttrs[] = [];
   const preservedStrings: Array<[DomElementWithAttrs, string]> = [];
@@ -385,7 +409,12 @@ function normalizeWorksheet(de: DomElementWithAttrs, sharedStrings: readonly str
         setTextContent(vEl, '');
         return;
       }
-      setTextContent(vEl, value);
+      used.add(Number(index));
+      structures.push(value.structure);
+      setTextContent(vEl, value.text);
+    } else if (t === 'str') {
+      direct++;
+      structures.push(null);
     }
     const act = xlsxPolicyKernel.cell_type_action(kind);
     if (act.$ === 'CtaString') {
@@ -404,7 +433,7 @@ function normalizeWorksheet(de: DomElementWithAttrs, sharedStrings: readonly str
   for (const [vEl, rawValue] of preservedStrings) {
     setTextContent(vEl, rawValue);
   }
-  return { xml: de.outerHTML, unresolved };
+  return { xml: de.outerHTML, unresolved, structures, direct };
 }
 
 /** Normalize workbook metadata and resolve worksheet r:id links against workbook rels. */
@@ -602,20 +631,51 @@ function isXlsxWorksheetPath(path: string): boolean {
   return /^xl\/worksheets\/sheet\d+\.xml$/.test(path);
 }
 
-function parseXlsxSharedStrings(bytes: Uint8Array | undefined): readonly string[] {
-  if (!bytes) return [];
-  const text = new TextDecoder().decode(bytes);
-  const doc = new DOMParser().parseFromString(text, 'text/xml');
-  const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
-  if (!de) return [];
-  const out: string[] = [];
-  walk(de, (el) => {
-    if (el.nodeType !== 1) return;
-    const name = el.nodeName;
-    if (name !== 'si' && !name.endsWith(':si')) return;
-    out.push(extractSharedStringText(el));
-  });
-  return out;
+// Keep exact text boundaries in rich content (including phonetics). Unlike
+// normalizeDomNode, this must not trim spaces at the edges of formatted runs.
+function sharedNodes(el: Element) {
+  return Array.from(el.childNodes).filter(n => n.nodeType !== 8 &&
+    (n.nodeType !== 3 || el.children.length === 0 || xmlLocalName(el.nodeName) === 't' || n.textContent!.trim() !== ''));
+}
+
+function sharedShape(el: Element): unknown {
+  return [el.nodeName, el.getAttributeNames().sort().map(name => [name, el.getAttribute(name)]),
+    sharedNodes(el).map(n => n.nodeType === 1 ? sharedShape(n as Element) : n.textContent)];
+}
+
+function textOnly(si: Element): boolean {
+  const isText = (node: ChildNode) => node.nodeName === 't' &&
+    (node as Element).getAttributeNames().every(name => name === 'xml:space') &&
+    Array.from(node.childNodes).every(n => n.nodeType === 3);
+  const children = sharedNodes(si);
+  return si.nodeName === 'si' && si.attributes.length === 0 && ((children.length === 1 && isText(children[0]!)) ||
+    children.every(n => n.nodeName === 'r' && !(n as Element).attributes.length &&
+      sharedNodes(n as Element).length === 1 && isText(sharedNodes(n as Element)[0]!)));
+}
+
+function parseXlsxSharedStrings(bytes: Uint8Array | undefined) {
+  const strings: SharedItem[] = [];
+  const empty = { strings, extra: '' };
+  if (!bytes) return empty;
+  const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'text/xml');
+  const root = doc.documentElement as unknown as Element;
+  if (!root) return { strings, extra: 'invalid' };
+  for (const item of Array.from(root.children)) {
+    if (xmlLocalName(item.nodeName) !== 'si') continue;
+    const structure = xlsxPolicyKernel.keep_structure(textOnly(item)) ? JSON.stringify(sharedShape(item)) : null;
+    strings.push({ text: extractSharedStringText(item as unknown as DomElementWithAttrs), structure });
+    item.remove();
+  }
+  // Derived counters and the standard namespace are exporter scaffolding.
+  root.removeAttribute('count');
+  root.removeAttribute('uniqueCount');
+  if (root.getAttribute('xmlns') === 'http://schemas.openxmlformats.org/spreadsheetml/2006/main') root.removeAttribute('xmlns');
+  // Removing the entries leaves indentation, not a text-bearing leaf.
+  for (const node of Array.from(root.childNodes)) {
+    if (node.nodeType === 3 && !node.textContent!.trim()) node.remove();
+  }
+  const bare = root.nodeName === 'sst' && !root.attributes.length && !sharedNodes(root).length;
+  return { strings, extra: bare ? '' : JSON.stringify(sharedShape(root)) };
 }
 
 function extractSharedStringText(si: DomElementWithAttrs): string {

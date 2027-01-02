@@ -30,3 +30,8 @@ def L.required_actual_only_is_missing_diff(): {==}
 def L.incomplete_expected_requires_table(): {==}
 def L.incomplete_actual_requires_table(): {==}
 def L.both_complete_allow_resolution(): {==}
+def L.rich_content_requires_structure(): {==}
+def L.plain_runs_need_only_text(): {==}
+def L.unused_content_compared_in_same_layout(): {==}
+def L.rich_unused_always_compared(same_layout): {==}
+def L.direct_conversion_allows_stale_plain_entry(): {==}

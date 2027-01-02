@@ -1,4 +1,10 @@
 [
+  {"fn": "keep_structure", "args": [false], "expected": true},
+  {"fn": "keep_structure", "args": [true], "expected": false},
+  {"fn": "compare_unused", "args": [false, false], "expected": false},
+  {"fn": "compare_unused", "args": [true, false], "expected": true},
+  {"fn": "compare_unused", "args": [false, true], "expected": true},
+  {"fn": "compare_unused", "args": [true, true], "expected": true},
   {"fn": "probe_shared_table", "args": [false, true], "expected": 0},
   {"fn": "probe_shared_table", "args": [true, false], "expected": 0},
   {"fn": "probe_shared_table", "args": [false, false], "expected": 0},
