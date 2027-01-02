@@ -433,7 +433,7 @@ export function buildMultiSheetImport(
   present.forEach((name, offset) => {
     const subroom = `${room}.${firstIndex + offset}`;
     subSheets.push({ subroom, save: saves[offset]! });
-    tocRows.push([`/${subroom}`, name.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH)]);
+    tocRows.push([`/${subroom}`, clampTitle(name)]);
   });
 
   return { tocSave: textRowsToSave(tocRows), subSheets };

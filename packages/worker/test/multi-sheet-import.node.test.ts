@@ -1708,3 +1708,10 @@ it('only rebinds the sheet operand beside literal references and doubled quotes'
   expect(rewriteSheetReferences(`${text}&Prices!B2`, ['Prices'], 'book', 2))
     .toBe(`${text}&'book.2'!B2`);
 });
+
+it('never splits the last emoji in a replacement TOC title',()=>{
+ const name='x'.repeat(255)+'😀';
+ const {tocSave}=buildMultiSheetImport(new Uint8Array(),'book',()=>({SheetNames:[name], Sheets:{[name]:{}}}));
+ expect(tocSave).toContain('x'.repeat(255));
+ expect(tocSave).not.toContain('\ud83d');
+});
