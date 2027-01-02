@@ -149,6 +149,16 @@ describe('parseFlags — error paths', () => {
     expect(() => parseFlags(['--expire', '\t'])).toThrow(/non-negative integer/);
   });
 
+  it('tells a value that is not a number from one that is too large to be exact', () => {
+    for (const [value, wanted] of [
+      ['', 'a non-negative integer'],
+      ['abc', 'a non-negative integer'],
+      ['9007199254740992', 'a safe non-negative integer'],
+    ] as const) {
+      expect(() => parseFlags([`--port=${value}`])).toThrow(`--port expects ${wanted}, got "${value}"`);
+    }
+  });
+
   it('accepts explicit zero, surrounding ASCII spaces, leading zeros and MAX_SAFE_INTEGER', () => {
     expect(parseFlags(['--port=0'])).toEqual({ port: 0 });
     expect(parseFlags(['--expire', '0'])).toEqual({ expire: 0 });

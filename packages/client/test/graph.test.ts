@@ -1102,6 +1102,40 @@ describe('drawHorizontalBar', () => {
   });
 });
 
+describe('bar charts', () => {
+  /** The bars, the ends of the line at zero, and the labels. */
+  function draw(gtype: string, vals: number[]) {
+    const calls = drawSeries(gtype, 'myBarCanvas', vals);
+    const args = (name: string) => calls.filter((c) => c[0] === name).map((c) => c[1] as number[]);
+    return { bars: args('fillRect'), zero: [...args('moveTo'), ...args('lineTo')], labels: args('fillText') };
+  }
+
+  it('vertical: draws bars up and down from the line at zero, with the labels under it', () => {
+    expect(draw('verticalbar', [30, -4, 17])).toEqual({
+      bars: [[0, 30, 162, 300], [162, 370, 162, -40], [324, 160, 162, 170]],
+      zero: [[0, 330], [500, 330]],
+      labels: [['L1', 4, 346], ['L2', 166, 346], ['L3', 328, 346]],
+    });
+  });
+
+  it('horizontal: puts each label halfway down its bar', () => {
+    expect(draw('horizontalbar', [30, 15, 10]).labels).toEqual([
+      ['L1', 4, 64.5], ['L2', 4, 193.5], ['L3', 4, 322.5],
+    ]);
+  });
+
+  it('crowded: gives every bar the same share of the side', () => {
+    const vertical = draw('verticalbar', Array<number>(200).fill(5)).bars;
+    expect(vertical.map(([x, , width]) => [x, width])).toEqual(
+      Array.from({ length: 200 }, (_, i) => [i * 2.5, 2.5]),
+    );
+    const horizontal = draw('horizontalbar', Array<number>(160).fill(5)).bars;
+    expect(horizontal.map(([, y, , height]) => [y, height])).toEqual(
+      Array.from({ length: 160 }, (_, i) => [i * 2.5, 2.5]),
+    );
+  });
+});
+
 describe('drawPieChart', () => {
   it('happy path with non-zero slices', () => {
     const env = setupChartEnv('piechart');
@@ -1248,8 +1282,9 @@ describe('line and scatter charts', () => {
       calls.filter((c) => c[0] === 'moveTo' || c[0] === 'lineTo').map((c) => c[1] as number[]);
     if (gtype === 'scatterchart') {
       const calls = drawSeries(gtype, 'myScatterCanvas', vals);
-      const points = calls.filter((c) => c[0] === 'arc').map((c) => (c[1] as number[]).slice(0, 2));
-      return { points, zero: path(calls) };
+      const dots = calls.filter((c) => c[0] === 'arc').map((c) => c[1] as unknown[]);
+      expect(dots.map((dot) => dot.slice(2))).toEqual(vals.map(() => [5, 0, 2 * Math.PI, false]));
+      return { points: dots.map((dot) => dot.slice(0, 2) as number[]), zero: path(calls) };
     }
     const drawn = path(drawSeries(gtype, 'myLineCanvas', vals));
     return { points: drawn.slice(-vals.length), zero: drawn.slice(0, -vals.length) };
