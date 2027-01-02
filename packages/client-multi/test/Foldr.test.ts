@@ -1210,3 +1210,21 @@ describe('HackFoldr', () => {
     });
   });
 });
+
+it('does not mount a 257th sheet when a refresh fills the strip during Add', async () => {
+  const full = Array.from({ length: MAX_MULTI_SHEETS }, (_, i) => [`/r.${i + 1}`, 'Peer']);
+  const f = new HackFoldr('http://x', {
+    fetchImpl: async (_url, init) => {
+      if (init?.method !== 'POST') return Response.json([['#url', '#title'], ...full]);
+      await f.refreshToc();
+      return Response.json(
+        { sheet: { subroom: 'r.257', link: '/r.257', title: 'Late', row: 258 } },
+        { status: 201 },
+      );
+    },
+  });
+  f.id = 'r';
+  const added = await f.pushChecked({ link: '/proposal', title: 'Late', row: 0 });
+  expect(f.size()).toBe(MAX_MULTI_SHEETS);
+  expect(added).toBe(false);
+});

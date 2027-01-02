@@ -241,6 +241,10 @@ export class HackFoldr {
     }
     const sheet = await this.postSheet(title, requestId);
     if (!sheet) return false;
+    // The response is validated, but a refresh may have filled the strip meanwhile.
+    const known = this.rows.some((entry) => entry.link === sheet.link);
+    const step = tabStripKernel.row_step(true, known, this.rows.length, MAX_MULTI_SHEETS);
+    if (step.$ === 'RsSkip') return false;
     Object.assign(row, sheet);
     this.rows = [...this.rowsWithout(row.link), row];
     this.wasNonExistent = false;
