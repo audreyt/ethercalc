@@ -1,3 +1,4 @@
+// not Bend: tests of the workbook exporter through real SheetJS files.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { buildMultiSheetImport } from '../src/lib/multi-sheet-import.ts';
 import * as XLSX from '@e965/xlsx';
@@ -251,6 +252,30 @@ describe('sanitizeSheetName', () => {
     // seeding it with a placeholder would cause an otherwise-unique
     // name to dedupe when the caller omits the argument.
     expect(sanitizeSheetName('Stryker was here')).toBe('Stryker was here');
+  });
+
+  it('never splits a UTF-16 surrogate pair when truncating or deduplicating', () => {
+    const hasLoneSurrogate = (s: string): boolean =>
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+    const splitAt31 = sanitizeSheetName('表'.repeat(30) + '𠮷');
+    expect(splitAt31).toBe('表'.repeat(30));
+    expect(hasLoneSurrogate(splitAt31)).toBe(false);
+
+    const exact31 = sanitizeSheetName('表'.repeat(29) + '𠮷');
+    expect(exact31).toBe('表'.repeat(29) + '𠮷');
+    expect(exact31.length).toBe(31);
+    expect(hasLoneSurrogate(exact31)).toBe(false);
+
+    const bmp31 = sanitizeSheetName('表'.repeat(31) + '𠮷');
+    expect(bmp31).toBe('表'.repeat(31));
+    expect(hasLoneSurrogate(bmp31)).toBe(false);
+
+    const baseDedupe = '表'.repeat(26) + '𠮷' + 'x';
+    const deduped = sanitizeSheetName(baseDedupe, [baseDedupe]);
+    expect(deduped).toBe('表'.repeat(26) + ' (2)');
+    expect(deduped.length).toBeLessThanOrEqual(31);
+    expect(hasLoneSurrogate(deduped)).toBe(false);
   });
 });
 

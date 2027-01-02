@@ -1,0 +1,95 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "flatten rich strings to text",
+      "find": "match text_only:\n    case False{}: True{}",
+      "replace": "match text_only:\n    case False{}: False{}",
+      "expect": {"law": "rich_content_requires_structure"}
+    },
+    {
+      "name": "skip unused plain entries",
+      "find": "case False{}: same_layout",
+      "replace": "case False{}: False{}",
+      "expect": {"law": "unused_content_compared_in_same_layout"}
+    },
+    {
+      "name": "incomplete actual treated as resolved",
+      "find": "match actual_complete:\n        case False{}: EkRequired{}",
+      "replace": "match actual_complete:\n        case False{}: EkResolvedSharedStrings{}",
+      "expect": {"law": "incomplete_actual_requires_table"}
+    },
+    {
+      "name": "date1904 true silently dropped",
+      "find": "case D1904True{}: D1904SetTrue{}",
+      "replace": "case D1904True{}: D1904Drop{}",
+      "expect": {"law": "date1904_true_preserved_canonical"}
+    },
+    {
+      "name": "date1904 false kept instead of normalized to absent",
+      "find": "case D1904False{}: D1904Drop{}",
+      "replace": "case D1904False{}: D1904KeepRaw{}",
+      "expect": {"law": "date1904_false_drops"}
+    },
+    {
+      "name": "date1904 unknown dropped silently",
+      "find": "case D1904Other{}: D1904KeepRaw{}",
+      "replace": "case D1904Other{}: D1904Drop{}",
+      "expect": {"law": "date1904_other_kept_raw"}
+    },
+    {
+      "name": "sheet link not resolved when rels target found",
+      "find": "case True{}: SlaResolveTarget{}",
+      "replace": "case True{}: SlaKeepRaw{}",
+      "expect": {"law": "sheet_link_resolves_when_found"}
+    },
+    {
+      "name": "missing sheet link target kept raw instead of marked unresolved",
+      "find": "case False{}: SlaMarkUnresolved{}",
+      "replace": "case False{}: SlaKeepRaw{}",
+      "expect": {"law": "sheet_link_marks_unresolved_when_missing"}
+    },
+    {
+      "name": "shared string stripped to numeric",
+      "find": "case CtkSharedString{}: CtaString{}",
+      "replace": "case CtkSharedString{}: CtaNumeric{}",
+      "expect": {"law": "shared_string_becomes_typed_string"}
+    },
+    {
+      "name": "direct string stripped to numeric",
+      "find": "case CtkDirectString{}: CtaString{}",
+      "replace": "case CtkDirectString{}: CtaNumeric{}",
+      "expect": {"law": "shared_and_direct_strings_unify"}
+    },
+    {
+      "name": "string cell spaces trimmed away",
+      "find": "case CtaString{}: True{}",
+      "replace": "case CtaString{}: False{}",
+      "expect": {"law": "string_cells_preserve_spaces"}
+    },
+    {
+      "name": "resolved sharedStrings table still compared directly",
+      "find": "case EkResolvedSharedStrings{}: EcdSkip{}",
+      "replace": "case EkResolvedSharedStrings{}: EcdCompare{}",
+      "expect": {"law": "shared_strings_table_skipped_once_resolved"}
+    },
+    {
+      "name": "two-sided optional entry (e.g. metadata.xml) skipped unconditionally",
+      "find": "    case EkOptionalOneSided{}:\n      match in_e:\n        case False{}: EcdSkip{}\n        case True{}:\n          match in_a:\n            case True{}: EcdCompare{}",
+      "replace": "    case EkOptionalOneSided{}:\n      match in_e:\n        case False{}: EcdSkip{}\n        case True{}:\n          match in_a:\n            case True{}: EcdSkip{}",
+      "expect": {"law": "optional_present_both_sides_must_compare"}
+    },
+    {
+      "name": "one-sided optional entry treated as missing diff",
+      "find": "          match in_a:\n            case True{}: EcdCompare{}\n            case False{}: EcdSkip{}",
+      "replace": "          match in_a:\n            case True{}: EcdCompare{}\n            case False{}: EcdMissingDiff{}",
+      "expect": {"law": "optional_expected_only_skipped"}
+    },
+    {
+      "name": "missing required entry silently skipped",
+      "find": "        case True{}:\n          match in_a:\n            case True{}: EcdCompare{}\n            case False{}: EcdMissingDiff{}",
+      "replace": "        case True{}:\n          match in_a:\n            case True{}: EcdCompare{}\n            case False{}: EcdSkip{}",
+      "expect": {"law": "required_expected_only_is_missing_diff"}
+    }
+  ]
+}

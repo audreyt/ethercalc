@@ -1,0 +1,107 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "missing value accepted",
+      "find": "case False{}: IfvMissing{}",
+      "replace": "case False{}: IfvAccept{}",
+      "expect": {"law": "missing_value_rejected"}
+    },
+    {
+      "name": "bad character accepted",
+      "find": "case True{}: IfvBadFormat{}",
+      "replace": "case True{}: IfvAccept{}",
+      "expect": {"law": "bad_char_rejected"}
+    },
+    {
+      "name": "empty string coerced to zero",
+      "find": "case False{}: IfvEmpty{}",
+      "replace": "case False{}: IfvAccept{}",
+      "expect": {"law": "empty_value_rejected"}
+    },
+    {
+      "name": "short digits rejected",
+      "find": "case SlShort{}: True{}",
+      "replace": "case SlShort{}: False{}",
+      "expect": {"law": "short_digits_always_accepted"}
+    },
+    {
+      "name": "too long digits accepted",
+      "find": "case SlTooLong{}: False{}",
+      "replace": "case SlTooLong{}: True{}",
+      "expect": {"law": "too_long_always_rejected"}
+    },
+    {
+      "name": "sixteen digits equal rejected",
+      "find": "case DoEqual{}: True{}",
+      "replace": "case DoEqual{}: False{}",
+      "expect": {"law": "sixteen_equal_accepted"}
+    },
+    {
+      "name": "sixteen digits greater accepted",
+      "find": "case DoGreater{}: False{}",
+      "replace": "case DoGreater{}: True{}",
+      "expect": {"law": "sixteen_greater_rejected"}
+    },
+    {
+      "name": "sixteen digits less rejected",
+      "find": "case DoLess{}: True{}",
+      "replace": "case DoLess{}: False{}",
+      "expect": {"law": "sixteen_less_accepted"}
+    },
+    {
+      "name": "cmp less not sticky",
+      "find": "case DoLess{}: DoLess{}",
+      "replace": "case DoLess{}: DoEqual{}",
+      "expect": {"law": "cmp_less_sticky"}
+    },
+    {
+      "name": "cmp greater not sticky",
+      "find": "case DoGreater{}: DoGreater{}",
+      "replace": "case DoGreater{}: DoEqual{}",
+      "expect": {"law": "cmp_greater_sticky"}
+    },
+    {
+      "name": "last safe digit off by one admits 2^53",
+      "find": "choose_nat(Nat.is_eq(pos, 15n), 1n, 0n)",
+      "replace": "choose_nat(Nat.is_eq(pos, 15n), 2n, 0n)",
+      "expect": {"law": "last_safe_digit_plus_one_fails"}
+    },
+    {
+      "name": "len 16 classified as short",
+      "find": "choose_len(Nat.is_lt(sig_len, 16n), SlShort{},",
+      "replace": "choose_len(Nat.is_le(sig_len, 16n), SlShort{},",
+      "expect": {"law": "len_16_is_sixteen"}
+    },
+    {
+      "name": "len 17 classified as sixteen",
+      "find": "choose_len(Nat.is_eq(sig_len, 16n), SlSixteen{}, SlTooLong{})",
+      "replace": "choose_len(Nat.is_le(sig_len, 17n), SlSixteen{}, SlTooLong{})",
+      "expect": {"law": "len_17_is_too_long"}
+    },
+    {
+      "name": "space char not recognized",
+      "find": "choose_bool(Nat.is_eq(c, 32n), True{},",
+      "replace": "choose_bool(Nat.is_eq(c, 0n), True{},",
+      "expect": {"law": "space_char_recognized"}
+    },
+    {
+      "name": "tab char not recognized",
+      "find": "choose_bool(Nat.is_eq(c, 9n), True{},",
+      "replace": "choose_bool(Nat.is_eq(c, 0n), True{},",
+      "expect": {"law": "tab_char_recognized"}
+    },
+    {
+      "name": "digit upper bound admits colon",
+      "find": "choose_bool(Nat.is_le(48n, c), Nat.is_le(c, 57n), False{})",
+      "replace": "choose_bool(Nat.is_le(48n, c), Nat.is_le(c, 58n), False{})",
+      "expect": {"law": "above_nine_not_digit"}
+    },
+    {
+      "name": "digit lower bound admits slash",
+      "find": "choose_bool(Nat.is_le(48n, c), Nat.is_le(c, 57n), False{})",
+      "replace": "choose_bool(Nat.is_le(47n, c), Nat.is_le(c, 57n), False{})",
+      "expect": {"law": "below_zero_not_digit"}
+    }
+  ]
+}

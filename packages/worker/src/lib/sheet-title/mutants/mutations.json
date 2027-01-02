@@ -1,0 +1,29 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "a title in use is given out",
+      "find": "    case Con{True{}, rest}: 1n+first_free(rest)",
+      "replace": "    case Con{True{}, rest}: 0n",
+      "expect": {"law": "pick_is_free"}
+    },
+    {
+      "name": "a free title is changed",
+      "find": "    case Con{True{}, rest}: 1n+first_free(rest)\n    case Con{False{}, rest}: 0n",
+      "replace": "    case Con{True{}, rest}: 1n+first_free(rest)\n    case Con{False{}, rest}: 1n+first_free(rest)",
+      "expect": {"law": "free_title_is_kept"}
+    },
+    {
+      "name": "an empty list skips a title",
+      "find": "def first_free(taken: List<&2, Bool>) -> Nat:\n  match taken:\n    case Nil{}: 0n",
+      "replace": "def first_free(taken: List<&2, Bool>) -> Nat:\n  match taken:\n    case Nil{}: 1n",
+      "expect": {"law": "pick_is_first"}
+    },
+    {
+      "name": "the search steps by two",
+      "find": "    case Con{True{}, rest}: 1n+first_free(rest)",
+      "replace": "    case Con{True{}, rest}: 2n+first_free(rest)",
+      "expect": {"law": "title_in_use_moves_on_by_one"}
+    }
+  ]
+}

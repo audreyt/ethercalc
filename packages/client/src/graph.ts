@@ -1,3 +1,4 @@
+// not Bend: existing Canvas/DOM chart renderer; slot layout, signed axis placement, plot scale and pie slices are decided in ./graph-layout/kernel.mjs.
 /**
  * Graph / chart integration — port of `src/player-graph.ls`.
  *
@@ -20,6 +21,7 @@
  */
 
 import type { SocialCalcGlobal, SpreadsheetLike } from './types.ts';
+import graphLayoutKernel, { type ValueSign } from './graph-layout/kernel.mjs';
 
 // ─── Graph plumbing types ────────────────────────────────────────────────
 
@@ -423,7 +425,8 @@ function applyPaletteConstants(SocialCalc: SocialCalcGlobal): void {
 }
 
 // ─── Chart drawing functions ─────────────────────────────────────────────
-// The bodies below port the canvas-math from the legacy file verbatim.
+// The bodies below port the canvas-math from the legacy file, except where the
+// layout decisions of ./graph-layout replace it.
 
 type Palette = ReturnType<typeof makePalette>;
 
@@ -469,6 +472,17 @@ function collectValues(
   return { values, labels, byrow, nitems };
 }
 
+/** Change units by a power of two before summing or fitting finite values.
+ * Avoid overflow in spans and reciprocals without rounding ordinary values. */
+function chartUnit(values: readonly number[]): number {
+  const peak = values.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  return 2 ** Math.min(1023, Math.floor(Math.log2(peak || 1)));
+}
+
+function signOf(value: number): ValueSign {
+  return { $: value < 0 ? 'VsNeg' : value > 0 ? 'VsPos' : 'VsZero' };
+}
+
 /** Render chart help without dynamic HTML or CSP-blocked inline handlers. */
 function renderGraphHelp(
   host: GraphHost,
@@ -502,7 +516,9 @@ function drawVerticalBar(host: GraphHost, palette: Palette): GraphDrawFn {
       renderGraphHelp(host, gview, `This is the help text for graph type: ${display}.`);
       return;
     }
-    const { values, labels } = collectValues(host, spreadsheet, range);
+    const { values: raw, labels } = collectValues(host, spreadsheet, range);
+    const unit = chartUnit(raw);
+    const values = raw.map((v) => v / unit);
     let maxval: number | null = null;
     let minval: number | null = null;
     for (const v of values) {
@@ -520,7 +536,10 @@ function drawVerticalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     const maxheight = canv.height - 60;
     const totalwidth = canv.width;
     palette.reset();
-    const eachwidth = Math.floor(totalwidth / (values.length || 1)) - 4 || 1;
+    const layoutMode = graphLayoutKernel.slot_mode(totalwidth, values.length);
+    const legacyStep = layoutMode.$ === 'SmLegacy'
+      ? graphLayoutKernel.legacy_bar_step(totalwidth, values.length)
+      : 0;
     const zeroLine = maxheight * ((maxval ?? 0) / (((maxval ?? 0) - (minval ?? 0)) || 1)) + 30;
     const yScale = maxheight / (((maxval ?? 0) - (minval ?? 0)) || 1);
     ctx.lineWidth = 5;
@@ -528,11 +547,13 @@ function drawVerticalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     ctx.lineTo(canv.width, zeroLine);
     ctx.stroke();
     for (let i = 0; i < values.length; i++) {
+      const barX = layoutMode.$ === 'SmLegacy' ? i * legacyStep : (i * totalwidth) / values.length;
+      const barW = layoutMode.$ === 'SmLegacy' ? legacyStep : totalwidth / values.length;
       ctx.fillStyle = '#' + palette.getBarColor();
-      ctx.fillRect(i * eachwidth, zeroLine - yScale * values[i]!, eachwidth, yScale * values[i]!);
+      ctx.fillRect(barX, zeroLine - yScale * values[i]!, barW, yScale * values[i]!);
       // Labels are pushed in lockstep with values; the `?? ''` fallback is a
       // defensive guard never triggered by collectValues.
-      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', i * eachwidth + 4, zeroLine + 16);
+      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', barX + 4, zeroLine + 16);
     }
   };
 }
@@ -543,7 +564,9 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
       renderGraphHelp(host, gview, 'Horizontal bar help.');
       return;
     }
-    const { values, labels } = collectValues(host, spreadsheet, range);
+    const { values: raw, labels } = collectValues(host, spreadsheet, range);
+    const unit = chartUnit(raw);
+    const values = raw.map((v) => v / unit);
     gview.innerHTML = '<canvas id="myBarCanvas" width="500px" height="400px" style="border:1px solid black;"></canvas>';
     const canv = host.doc.getElementById('myBarCanvas') as HTMLCanvasElement | null;
     if (!canv) return;
@@ -551,15 +574,60 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
     if (!ctx) return;
     ctx.font = '10pt bold Arial';
     palette.reset();
-    const each = Math.floor(canv.height / (values.length || 1)) - 4 || 1;
-    let max = 0;
-    for (const v of values) if (v > max) max = v;
+    const avail = canv.width - 50;
+    const layoutMode = graphLayoutKernel.slot_mode(canv.height, values.length);
+    const legacyStep = layoutMode.$ === 'SmLegacy'
+      ? graphLayoutKernel.legacy_bar_step(canv.height, values.length)
+      : 0;
+    let maxval = 0;
+    let minval = 0;
+    let hasPos = false;
+    let hasNeg = false;
+    for (const v of raw) {
+      if (v > maxval) maxval = v;
+      if (v < minval) minval = v;
+      if (v > 0) hasPos = true;
+      if (v < 0) hasNeg = true;
+    }
+    maxval /= unit;
+    minval /= unit;
+    const regime = graphLayoutKernel.axis_regime(hasNeg, hasPos);
+    const span = maxval - minval;
+    let zeroX = 0;
+    let xScale = 0;
+    if (regime.$ === 'ArPositiveOnly') {
+      xScale = avail / maxval;
+    } else if (regime.$ === 'ArNegativeOnly') {
+      zeroX = avail;
+      xScale = avail / -minval;
+    } else if (regime.$ === 'ArMixed') {
+      zeroX = (-minval / span) * avail;
+      xScale = avail / span;
+    }
+    if (graphLayoutKernel.show_zero_axis(regime)) {
+      ctx.beginPath();
+      ctx.moveTo(zeroX, 0);
+      ctx.lineTo(zeroX, canv.height);
+      ctx.stroke();
+    }
     for (let i = 0; i < values.length; i++) {
+      const barY = layoutMode.$ === 'SmLegacy' ? i * legacyStep : (i * canv.height) / values.length;
+      const barH = layoutMode.$ === 'SmLegacy' ? legacyStep : canv.height / values.length;
+      const v = values[i]!;
+      const place = graphLayoutKernel.bar_placement(regime, signOf(raw[i]!));
+      let barX = zeroX;
+      let barW = 0;
+      if (place.$ === 'BpRightOfZero') {
+        barW = v * xScale;
+      } else if (place.$ === 'BpLeftOfZero') {
+        barW = -v * xScale;
+        barX = zeroX - barW;
+      }
       ctx.fillStyle = '#' + palette.getBarColor();
-      ctx.fillRect(0, i * each, (values[i]! / (max || 1)) * (canv.width - 50), each);
+      ctx.fillRect(barX, barY, barW, barH);
       ctx.fillStyle = '#000';
       // Labels pushed 1:1 with values — `?? ''` is defensive-only.
-      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', 4, i * each + each / 2);
+      ctx.fillText(/* istanbul ignore next */ labels[i] ?? '', 4, barY + barH / 2);
     }
   };
 }
@@ -567,8 +635,11 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
 function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
   return (spreadsheet, range, gview) => {
     if (!range) return;
-    const { values, labels } = collectValues(host, spreadsheet, range);
-    const total = values.reduce((a, b) => a + b, 0);
+    const { values: raw, labels } = collectValues(host, spreadsheet, range);
+    const unit = chartUnit(raw);
+    const values = raw.map((v) => v / unit);
+    // Slices show size, as in Excel: signed ones would overlap or turn backwards.
+    const total = values.reduce((sum, v) => sum + Math.abs(v), 0);
     gview.innerHTML = '<canvas id="myCanvas" width="500px" height="400px"></canvas>';
     const canv = host.doc.getElementById('myCanvas') as HTMLCanvasElement | null;
     if (!canv) return;
@@ -580,11 +651,12 @@ function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
     const rad = centerY - 50;
     let last = 0;
     for (let i = 0; i < values.length; i++) {
-      if (!Number(values[i])) continue;
+      const v = values[i]!;
+      if (!graphLayoutKernel.pie_slice(signOf(raw[i]!))) continue;
       ctx.beginPath();
       ctx.moveTo(centerX, centerY);
       ctx.fillStyle = palette.getDrawColor();
-      const arc = 2 * Math.PI * (values[i]! / (total || 1));
+      const arc = 2 * Math.PI * (Math.abs(v) / total);
       ctx.arc(centerX, centerY, rad, last, last + arc, false);
       ctx.closePath();
       ctx.fill();
@@ -596,6 +668,37 @@ function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
   };
 }
 
+/**
+ * Heights on the canvas for the values of a line or scatter chart. If some are
+ * negative, draws a line at zero, which is then above the bottom margin.
+ */
+function plotHeights(
+  canv: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  values: readonly number[],
+): number[] {
+  let low = 0;
+  let high = 0;
+  for (const v of values) {
+    if (v < low) low = v;
+    if (v > high) high = v;
+  }
+  const top = 20;
+  const bottom = canv.height - 20;
+  const plotScale = graphLayoutKernel.plot_scale(low < 0, high > bottom);
+  const unit = plotScale.$ === 'PsFitted' ? chartUnit(values) : 1;
+  const yScale = plotScale.$ === 'PsFitted' ? (bottom - top) / (high / unit - low / unit) : 1;
+  const zeroY = bottom + (low / unit) * yScale;
+  if (graphLayoutKernel.show_zero_axis(graphLayoutKernel.axis_regime(low < 0, high > 0))) {
+    ctx.strokeStyle = '#000';
+    ctx.beginPath();
+    ctx.moveTo(20, zeroY);
+    ctx.lineTo(canv.width - 20, zeroY);
+    ctx.stroke();
+  }
+  return values.map((v) => zeroY - (v / unit) * yScale);
+}
+
 function drawLineChart(host: GraphHost, palette: Palette): GraphDrawFn {
   return (spreadsheet, range, gview) => {
     if (!range) return;
@@ -605,12 +708,13 @@ function drawLineChart(host: GraphHost, palette: Palette): GraphDrawFn {
     if (!canv) return;
     const ctx = canv.getContext('2d') as CanvasRenderingContext2D | null;
     if (!ctx) return;
+    const heights = plotHeights(canv, ctx, values);
     ctx.strokeStyle = palette.getDrawColor();
     ctx.beginPath();
     const w = (canv.width - 40) / (values.length || 1);
-    for (let i = 0; i < values.length; i++) {
-      if (i === 0) ctx.moveTo(20, canv.height - values[i]! - 20);
-      else ctx.lineTo(20 + i * w, canv.height - values[i]! - 20);
+    for (const [i, y] of heights.entries()) {
+      if (i === 0) ctx.moveTo(20, y);
+      else ctx.lineTo(20 + i * w, y);
     }
     ctx.stroke();
   };
@@ -627,9 +731,9 @@ function drawScatterChart(host: GraphHost, palette: Palette): GraphDrawFn {
     if (!ctx) return;
     ctx.fillStyle = palette.getDrawColor();
     const w = (canv.width - 40) / (values.length || 1);
-    for (let i = 0; i < values.length; i++) {
+    for (const [i, y] of plotHeights(canv, ctx, values).entries()) {
       ctx.beginPath();
-      ctx.arc(20 + i * w, canv.height - values[i]! - 20, 5, 0, 2 * Math.PI, false);
+      ctx.arc(20 + i * w, y, 5, 0, 2 * Math.PI, false);
       ctx.fill();
     }
   };

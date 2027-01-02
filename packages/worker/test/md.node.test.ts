@@ -1,3 +1,4 @@
+// not Bend: compares exported Markdown text.
 import { describe, it, expect } from 'vite-plus/test';
 
 import { ExportSizeError } from '@ethercalc/socialcalc-headless';
@@ -35,14 +36,19 @@ describe('renderMarkdownTable', () => {
     ).toBe('| h1 | h2 |\n| --- | --- |\n| a | b |\n| 1 | 2 |');
   });
 
-  it('pads short rows with empty cells and truncates long rows by padding up', () => {
-    // Widest row wins; short rows get empty cells to match.
+  it('pads every row to the width of the widest', () => {
     expect(
       renderMarkdownTable([
         ['a', 'b', 'c'],
         ['1'],
       ]),
     ).toBe('| a | b | c |\n| --- | --- | --- |\n| 1 |  |  |');
+  });
+
+  it('keeps the cells of a row that is longer than the header', () => {
+    expect(renderMarkdownTable([['a'], ['1', '2', '3']])).toBe(
+      '| a |  |  |\n| --- | --- | --- |\n| 1 | 2 | 3 |',
+    );
   });
 
   it('escapes pipes inside cells', () => {

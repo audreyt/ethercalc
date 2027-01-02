@@ -1,0 +1,23 @@
+[
+  {"fn": "probe_row_step", "args": [false, false, 0, 256], "expected": 0},
+  {"fn": "probe_row_step", "args": [false, true, 0, 256], "expected": 0},
+  {"fn": "probe_row_step", "args": [false, false, 256, 256], "expected": 0},
+  {"fn": "probe_row_step", "args": [true, true, 1, 256], "expected": 1},
+  {"fn": "probe_row_step", "args": [true, true, 256, 256], "expected": 1},
+  {"fn": "probe_row_step", "args": [true, false, 0, 256], "expected": 2},
+  {"fn": "probe_row_step", "args": [true, false, 255, 256], "expected": 2},
+  {"fn": "probe_row_step", "args": [true, false, 256, 256], "expected": 0},
+  {"fn": "probe_row_step", "args": [true, false, 257, 256], "expected": 0},
+  {"fn": "probe_selected_tab", "args": [0, 0, 0], "expected": 0},
+  {"fn": "probe_selected_tab", "args": [0, 0, 4], "expected": 0},
+  {"fn": "probe_selected_tab", "args": [1, 1, 4], "expected": 0},
+  {"fn": "probe_selected_tab", "args": [1, 0, 4], "expected": 0},
+  {"fn": "probe_selected_tab", "args": [3, 4, 0], "expected": 2},
+  {"fn": "probe_selected_tab", "args": [3, 1, 2], "expected": 0},
+  {"fn": "probe_selected_tab", "args": [3, 2, 1], "expected": 1},
+  {"fn": "probe_selected_tab", "args": [3, 0, 1], "expected": 1},
+  {"fn": "probe_selected_tab", "args": [3, 0, 2], "expected": 2},
+  {"fn": "probe_selected_tab", "args": [3, 0, 3], "expected": 2},
+  {"fn": "probe_selected_tab", "args": [20, 524288, 0], "expected": 19},
+  {"fn": "probe_selected_tab", "args": [20, 0, 19], "expected": 19}
+]

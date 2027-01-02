@@ -1,3 +1,4 @@
+// not Bend: React state around the workbook's rows; ./tab-strip/kernel.mjs decides which tab stays selected when they change.
 /**
  * App-state reducer for the multi-sheet client.
  *
@@ -8,11 +9,14 @@
  */
 
 import type { HackFoldr, FoldrRow } from './Foldr.ts';
+import tabStripKernel, { type Selected } from './tab-strip/kernel.mjs';
 
 export interface AppState {
   readonly foldr: HackFoldr;
   /** Index of the active tab; clamped at render time to foldr.lastIndex. */
   readonly activeIndex: number;
+  /** Link of the active tab's sheet, whose index changes when a peer edits the workbook. */
+  readonly activeLink: string | undefined;
   /**
    * Monotonically incremented whenever `foldr` mutates in-place. React can't
    * see mutation, so components subscribe to this to force re-render.
@@ -27,23 +31,31 @@ export type AppAction =
   | { type: 'syncToc' };
 
 export function createInitialState(foldr: HackFoldr): AppState {
-  return { foldr, activeIndex: 0, rev: 0 };
+  return { foldr, activeIndex: 0, activeLink: foldr.rows[0]?.link, rev: 0 };
+}
+
+function selectTab(state: AppState, index: number): AppState {
+  return { ...state, activeIndex: index, activeLink: state.foldr.rows[index]?.link };
+}
+
+/** Select the active sheet's tab wherever it is among the rows as they are now. */
+function followSheet(state: AppState): AppState {
+  const selected = state.foldr.rows.reduceRight<Selected>(
+    (tail, { link }) => ({ $: 'Con', head: link === state.activeLink, tail }),
+    { $: 'Nil' },
+  );
+  return selectTab(state, tabStripKernel.selected_tab(selected, Math.max(0, state.activeIndex)));
 }
 
 export function reducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case 'setActive':
-      return { ...state, activeIndex: action.index };
-    case 'bumpRev':
-      return { ...state, rev: state.rev + 1 };
+      return selectTab(state, action.index);
     case 'bumpRev+setActive':
-      return { ...state, rev: state.rev + 1, activeIndex: action.index };
+      return selectTab({ ...state, rev: state.rev + 1 }, action.index);
+    case 'bumpRev':
     case 'syncToc':
-      return {
-        ...state,
-        rev: state.rev + 1,
-        activeIndex: Math.min(state.activeIndex, state.foldr.lastIndex()),
-      };
+      return followSheet({ ...state, rev: state.rev + 1 });
   }
 }
 

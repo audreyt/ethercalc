@@ -1,3 +1,7 @@
+// not Bend: workbook and save I/O, bounds enforced through generated kernels.
+import { rewriteSave } from './save-references.ts';
+import { allocateSheetTitles, cutText } from './sheet-title.ts';
+import bounds, { type FormulaState } from './import-bounds/kernel.mjs';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
 import * as XLSX from '@e965/xlsx';
@@ -117,11 +121,12 @@ function sheetReferenceStart(body: string, bang: number): number {
   let at = bang - 1;
   if (body[at] !== "'") {
     while (isBareSheetNameCode(body.charCodeAt(at))) at--;
-    return at + 1 < bang ? at + 1 : -1;
-  }
-  for (at--; at >= 0; at -= 2) {
-    at = body.lastIndexOf("'", at);
-    if (at === -1 || body[at - 1] !== "'") return at;
+    if (at + 1 < bang) return at + 1;
+  } else {
+    for (at--; at >= 0; at -= 2) {
+      at = body.lastIndexOf("'", at);
+      if (at === -1 || body[at - 1] !== "'") return at;
+    }
   }
   return -1;
 }
@@ -149,31 +154,47 @@ function lookupByComparison<T>(
   };
 }
 
+// Classify once through the kernel. Beyond ':' all characters are ordinary.
+const formulaChars = Array.from({ length: 0x3b }, (_, code) => bounds.formula_char(code));
+const specialChars = formulaChars.flatMap((ch, code) =>
+  ch.$ === 'FcOther' ? [] : [String.fromCharCode(code)],
+).join('');
+
 function sheetReferenceRewriter(
   sheetNames: readonly string[],
   room: string,
   firstIndex: number,
   priorGrowth: number,
   byteLimit: number,
-): (body: string) => string {
+  inSave = false,
+): (body: string, serialize?: (text: string) => string) => string {
   if (sheetNames.length === 0) return (body) => body;
   const targetOf = lookupByComparison(
     sheetNames.map((name, offset) => [name, `'${room}.${firstIndex + offset}'!`]),
   );
   let growth = priorGrowth;
-  return (body) => {
+  return (body, serialize = (text) => text) => {
     const pieces: string[] = [];
     let copied = body.length;
-    // Formula strings can themselves contain text like Prices!A1. Mark
-    // quoted spans once instead of rescanning the prefix at each bang.
-    // A bang *following* a quoted sheet name remains a reference operator.
-    const quoted = new Uint8Array(body.length);
-    for (const m of body.matchAll(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g)) {
-      quoted.fill(1, m.index, m.index + m[0].length);
+    // Keep main's reverse growth accounting. In a save, reset quote state
+    // at field boundaries; in workbook formulas even colons can be literal.
+    const operators = new Uint8Array(body.length);
+    let state: FormulaState = { $: 'FsCode' };
+    const special = new RegExp(`[${specialChars}]`, 'g');
+    while (special.test(body)) {
+      const at = special.lastIndex - 1;
+      const ch = formulaChars[body.charCodeAt(at)]!;
+      const same = body[at] === body[at + 1];
+      const action = bounds.formula_action(state, ch, same, body[at + 1] === '!');
+      if (action.$ === 'FaSkipEscaped') special.lastIndex++;
+      if (bounds.is_rewrite(action)) {
+        operators[action.$ === 'FaRewriteQuoted' ? at + 1 : at] = 1;
+      }
+      state = bounds.formula_next_state(state, ch, same, inSave);
     }
     let bang = body.lastIndexOf('!');
     while (bang > 0) {
-      if (quoted[bang]) {
+      if (!operators[bang]) {
         bang = body.lastIndexOf('!', bang - 1);
         continue;
       }
@@ -190,9 +211,9 @@ function sheetReferenceRewriter(
         bang = body.lastIndexOf('!', bang - 1);
         continue;
       }
-      growth += target.length - (bang + 1 - start);
+      growth += utf8Bytes(serialize(target)) - utf8Bytes(serialize(body.slice(start, bang + 1)));
       if (growth > byteLimit) {
-        throw new ImportArchiveTooLargeError(body.length + growth, byteLimit);
+        throw new ImportArchiveTooLargeError(utf8Bytes(body) + growth, byteLimit);
       }
       pieces.push(body.slice(bang + 1, copied), target);
       copied = start;
@@ -214,7 +235,11 @@ export function rewriteSheetReferences(
   priorGrowth = 0,
   byteLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string {
-  return sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit)(body);
+  // The exported helper also accepts standalone formula fragments. Uploads
+  // always go through rewriteSave, including saves with no formula records.
+  const save = /^(?:cell|name|condfmt|version|sheet|chart|pivot|autofilter|autofiltercol|table):/m.test(body);
+  const rewrite = sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit, !save);
+  return save ? rewriteSave(body, rewrite) : rewrite(body);
 }
 
 function workbookSheetsToSaves(
@@ -376,24 +401,12 @@ export function enforceTextImportLimits(
   }
 }
 
-function uniqueTitle(
-  preferred: string,
-  nextIdx: number,
-  taken: ReadonlySet<string>,
-): string {
-  let title = preferred.trim() || `Sheet${nextIdx}`;
-  if (taken.has(title.toLowerCase())) {
-    title = `${title}_${nextIdx}`;
-  }
-  return title;
-}
-
 /**
  * Copy out the leading {@link MAX_MULTI_SHEET_TITLE_LENGTH} code units of a
  * title. A bare `slice` is a view in V8 and pins the whole text it came from.
  */
 function clampTitle(title: string): string {
-  return [...title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH)].join('');
+  return [...cutText(title, MAX_MULTI_SHEET_TITLE_LENGTH)].join('');
 }
 
 export function buildMultiSheetImport(
@@ -425,7 +438,7 @@ export function buildMultiSheetImport(
   present.forEach((name, offset) => {
     const subroom = `${room}.${firstIndex + offset}`;
     subSheets.push({ subroom, save: saves[offset]! });
-    tocRows.push([`/${subroom}`, name.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH)]);
+    tocRows.push([`/${subroom}`, clampTitle(name)]);
   });
 
   return { tocSave: textRowsToSave(tocRows), subSheets };
@@ -508,7 +521,7 @@ export function prepareAppendImportPlan(
       materializeSaves(room: string, firstIndex: number, isPrivate = false): readonly string[] {
         if (fmt === 'socialcalc') {
           const body = new TextDecoder('utf-8').decode(bytes);
-          const save = rewriteSheetReferences(body, referenceNames, room, firstIndex, 0, textLimit);
+          const save = rewriteSave(body, sheetReferenceRewriter(referenceNames, room, firstIndex, 0, textLimit));
           return [isPrivate ? dropSheetReferences(save, `${room}.${firstIndex}`) : save];
         }
         const text = new TextDecoder('utf-8').decode(bytes);
@@ -560,21 +573,11 @@ export function buildMultiSheetAppendImport(
   const startMax = getMaxSubsheetIndex(existingLinks, room);
   const firstIndex = startMax + 1;
   const saves = plan.materializeSaves(room, firstIndex);
-  const taken = new Set(existingTitles.map((t) => t.toLowerCase()));
-  const subSheets: MultiSheetAppendSheet[] = [];
-
-  for (let i = 0; i < plan.count; i++) {
-    const nextIdx = firstIndex + i;
-    const subroom = `${room}.${nextIdx}`;
-    const title = uniqueTitle(plan.preferredTitles[i]!, nextIdx, taken);
-    taken.add(title.toLowerCase());
-    subSheets.push({
-      subroom,
-      save: saves[i]!,
-      link: `/${subroom}`,
-      title,
-    });
-  }
-
-  return { subSheets };
+  const titles = allocateSheetTitles(plan.preferredTitles, firstIndex, existingTitles);
+  return {
+    subSheets: titles.map((title, offset) => {
+      const subroom = `${room}.${firstIndex + offset}`;
+      return { subroom, save: saves[offset]!, link: `/${subroom}`, title };
+    }),
+  };
 }

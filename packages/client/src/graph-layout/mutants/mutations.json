@@ -1,0 +1,125 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "zero total not empty",
+      "find": "match total:\n    case 0n: SmEmpty{}",
+      "replace": "match total:\n    case 0n: SmProportional{}",
+      "expect": {"law": "empty_total_is_empty"}
+    },
+    {
+      "name": "zero count not empty",
+      "find": "match count:\n        case 0n: SmEmpty{}",
+      "replace": "match count:\n        case 0n: SmLegacy{}",
+      "expect": {"law": "empty_count_is_empty"}
+    },
+    {
+      "name": "dense threshold too loose allows 100 bars in legacy",
+      "find": "Nat.is_le(Nat.mul(1n+c, 5n), 1n+t)",
+      "replace": "Nat.is_le(Nat.mul(1n+c, 4n), 1n+t)",
+      "expect": {"law": "dense_400_100_is_proportional"}
+    },
+    {
+      "name": "dense threshold ignores count completely",
+      "find": "choose_slot(Nat.is_le(Nat.mul(1n+c, 5n), 1n+t), SmLegacy{}, SmProportional{})",
+      "replace": "SmLegacy{}",
+      "expect": {"law": "dense_400_101_is_proportional"}
+    },
+    {
+      "name": "strict lt rejects exact boundary 400/80",
+      "find": "Nat.is_le(Nat.mul(1n+c, 5n), 1n+t)",
+      "replace": "Nat.is_lt(Nat.mul(1n+c, 5n), 1n+t)",
+      "expect": {"law": "legacy_boundary_400_80_is_legacy_1"}
+    },
+    {
+      "name": "legacy step forgets gap 4",
+      "find": "Nat.sub(Nat.div(total, 1n+c), 4n)",
+      "replace": "Nat.div(total, 1n+c)",
+      "expect": {"law": "sparse_400_3_step_is_129"}
+    },
+    {
+      "name": "all-negative treated as zero regime",
+      "find": "case False{}: ArNegativeOnly{}",
+      "replace": "case False{}: ArZero{}",
+      "expect": {"law": "axis_negative_only"}
+    },
+    {
+      "name": "mixed values treated as positive-only",
+      "find": "case True{}: ArMixed{}",
+      "replace": "case True{}: ArPositiveOnly{}",
+      "expect": {"law": "axis_mixed"}
+    },
+    {
+      "name": "negative-only bar draws right of zero off-canvas",
+      "find": "case ArNegativeOnly{}:\n      match sign:\n        case VsNeg{}: BpLeftOfZero{}",
+      "replace": "case ArNegativeOnly{}:\n      match sign:\n        case VsNeg{}: BpRightOfZero{}",
+      "expect": {"law": "negative_only_places_neg_left_of_zero"}
+    },
+    {
+      "name": "mixed negative bar draws right of zero",
+      "find": "case ArMixed{}:\n      match sign:\n        case VsNeg{}: BpLeftOfZero{}",
+      "replace": "case ArMixed{}:\n      match sign:\n        case VsNeg{}: BpRightOfZero{}",
+      "expect": {"law": "mixed_places_neg_left_of_zero"}
+    },
+    {
+      "name": "mixed positive bar collapses to zero",
+      "find": "case VsZero{}: BpAtZero{}\n        case VsPos{}: BpRightOfZero{}",
+      "replace": "case VsZero{}: BpAtZero{}\n        case VsPos{}: BpAtZero{}",
+      "expect": {"law": "mixed_places_pos_right_of_zero"}
+    },
+    {
+      "name": "positive-only hides bars",
+      "find": "case ArPositiveOnly{}:\n      match sign:\n        case VsPos{}: BpRightOfZero{}",
+      "replace": "case ArPositiveOnly{}:\n      match sign:\n        case VsPos{}: BpAtZero{}",
+      "expect": {"law": "positive_only_places_pos_right_of_zero"}
+    },
+    {
+      "name": "negative-only omits zero axis",
+      "find": "case ArNegativeOnly{}: True{}",
+      "replace": "case ArNegativeOnly{}: False{}",
+      "expect": {"law": "negative_only_shows_zero_axis"}
+    },
+    {
+      "name": "positive-only draws extra zero axis",
+      "find": "case ArPositiveOnly{}: False{}",
+      "replace": "case ArPositiveOnly{}: True{}",
+      "expect": {"law": "positive_only_hides_extra_zero_axis"}
+    },
+    {
+      "name": "fitting charts are stretched",
+      "find": "    case False{}:\n      match too_high:\n        case True{}: PsFitted{}\n        case False{}: PsPixels{}",
+      "replace": "    case False{}:\n      match too_high:\n        case True{}: PsFitted{}\n        case False{}: PsFitted{}",
+      "expect": {"law": "values_that_fit_keep_one_pixel_per_unit"}
+    },
+    {
+      "name": "negative values leave the plot",
+      "find": "    case True{}: PsFitted{}\n    case False{}:\n      match too_high:",
+      "replace": "    case True{}: PsPixels{}\n    case False{}:\n      match too_high:",
+      "expect": {"law": "negative_values_are_fitted"}
+    },
+    {
+      "name": "high values leave the canvas",
+      "find": "      match too_high:\n        case True{}: PsFitted{}",
+      "replace": "      match too_high:\n        case True{}: PsPixels{}",
+      "expect": {"law": "high_values_are_fitted"}
+    },
+    {
+      "name": "negative values get no slice",
+      "find": "    case VsNeg{}: True{}",
+      "replace": "    case VsNeg{}: False{}",
+      "expect": {"law": "negative_value_gets_a_slice"}
+    },
+    {
+      "name": "positive values get no slice",
+      "find": "    case VsPos{}: True{}",
+      "replace": "    case VsPos{}: False{}",
+      "expect": {"law": "positive_value_gets_a_slice"}
+    },
+    {
+      "name": "zero gets a slice",
+      "find": "    case VsZero{}: False{}",
+      "replace": "    case VsZero{}: True{}",
+      "expect": {"law": "zero_gets_no_slice"}
+    }
+  ]
+}

@@ -1,0 +1,203 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "bang inside double-quoted string rewrites bare ref",
+      "find": "    case FsDoubleQuote{}:\n      match ch:\n        case FcDQuote{}:\n          match next_same:\n            case True{}: FaSkipEscaped{}\n            case False{}: FaNone{}\n        case FcSQuote{}: FaNone{}\n        case FcBang{}: FaNone{}",
+      "replace": "    case FsDoubleQuote{}:\n      match ch:\n        case FcDQuote{}:\n          match next_same:\n            case True{}: FaSkipEscaped{}\n            case False{}: FaNone{}\n        case FcSQuote{}: FaNone{}\n        case FcBang{}: FaRewriteBare{}",
+      "expect": {"law": "dquote_never_rewrites_bang"}
+    },
+    {
+      "name": "squote inside double-quoted string rewrites quoted ref",
+      "find": "        case FcSQuote{}: FaNone{}\n        case FcBang{}: FaNone{}",
+      "replace": "        case FcSQuote{}: FaRewriteQuoted{}\n        case FcBang{}: FaNone{}",
+      "expect": {"law": "dquote_never_rewrites_squote"}
+    },
+    {
+      "name": "escaped double quote closes string early",
+      "find": "        case FcDQuote{}:\n          match next_same:\n            case True{}: FsDoubleQuote{}\n            case False{}: FsCode{}",
+      "replace": "        case FcDQuote{}:\n          match next_same:\n            case True{}: FsCode{}\n            case False{}: FsCode{}",
+      "expect": {"law": "dquote_escaped_stays_in_string"}
+    },
+    {
+      "name": "code bang fails to trigger bare rewrite",
+      "find": "    case FsCode{}:\n      match ch:\n        case FcBang{}: FaRewriteBare{}",
+      "replace": "    case FsCode{}:\n      match ch:\n        case FcBang{}: FaNone{}",
+      "expect": {"law": "code_bang_rewrites_bare"}
+    },
+    {
+      "name": "closing squote before bang fails to rewrite",
+      "find": "              match next_bang:\n                case True{}: FaRewriteQuoted{}",
+      "replace": "              match next_bang:\n                case True{}: FaNone{}",
+      "expect": {"law": "squote_close_before_bang_rewrites_quoted"}
+    },
+    {
+      "name": "closing squote without bang rewrites spuriously",
+      "find": "                case True{}: FaRewriteQuoted{}\n                case False{}: FaNone{}",
+      "replace": "                case True{}: FaRewriteQuoted{}\n                case False{}: FaRewriteQuoted{}",
+      "expect": {"law": "squote_close_without_bang_no_rewrite"}
+    },
+    {
+      "name": "newline fails to reset string state when enabled",
+      "find": "        case FcNewline{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsDoubleQuote{}",
+      "replace": "        case FcNewline{}:\n          match reset_nl:\n            case True{}: FsDoubleQuote{}\n            case False{}: FsDoubleQuote{}",
+      "expect": {"law": "newline_resets_string_when_enabled"}
+    },
+    {
+      "name": "tsv treats comma as field separator",
+      "find": "    case TdfTsv{}: Nat.is_eq(code, 9n)",
+      "replace": "    case TdfTsv{}: choose_bool(Nat.is_eq(code, 9n), True{}, Nat.is_eq(code, 44n))",
+      "expect": {"law": "tsv_comma_is_not_separator"}
+    },
+    {
+      "name": "csv fails to quote comma in tsv conversion",
+      "find": "choose_bool(Nat.is_eq(code, 44n), True{},",
+      "replace": "choose_bool(Nat.is_eq(code, 44n), False{},",
+      "expect": {"law": "csv_quotes_comma"}
+    },
+    {
+      "name": "quoted empty EOF row dropped",
+      "find": "        case True{}: True{}\n        case False{}: just_exited_quote",
+      "replace": "        case True{}: True{}\n        case False{}: False{}",
+      "expect": {"law": "quoted_empty_eof_emits_row"}
+    },
+    {
+      "name": "empty file emits spurious row",
+      "find": "        case True{}: True{}\n        case False{}: just_exited_quote",
+      "replace": "        case True{}: True{}\n        case False{}: True{}",
+      "expect": {"law": "empty_eof_emits_no_row"}
+    },
+    {
+      "name": "surrogate boundary omits 0xD8",
+      "find": "choose_bool(Nat.is_le(216n, hi_byte), Nat.is_le(hi_byte, 219n), False{})",
+      "replace": "choose_bool(Nat.is_le(217n, hi_byte), Nat.is_le(hi_byte, 219n), False{})",
+      "expect": {"law": "surrogate_hi_byte_start"}
+    },
+    {
+      "name": "surrogate boundary includes low surrogate 0xDC",
+      "find": "choose_bool(Nat.is_le(216n, hi_byte), Nat.is_le(hi_byte, 219n), False{})",
+      "replace": "choose_bool(Nat.is_le(216n, hi_byte), Nat.is_le(hi_byte, 220n), False{})",
+      "expect": {"law": "surrogate_hi_byte_upper_bound"}
+    },
+    {
+      "name": "utf16 truncate splits surrogate pair",
+      "find": "choose_nat(is_high_surrogate_hi_byte(last_hi_byte), Nat.sub(budget, 1n), budget)",
+      "replace": "budget",
+      "expect": {"law": "truncate_32_to_31_backs_off_on_surrogate"}
+    },
+    {
+      "name": "colon in a save leaves a string open",
+      "find": "        case FcColon{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsDoubleQuote{}",
+      "replace": "        case FcColon{}:\n          match reset_nl:\n            case True{}: FsDoubleQuote{}\n            case False{}: FsDoubleQuote{}",
+      "expect": {"law": "save_colon_returns_to_code"}
+    },
+    {
+      "name": "newline in a save leaves a sheet name open",
+      "find": "        case FcNewline{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsSingleQuote{}",
+      "replace": "        case FcNewline{}:\n          match reset_nl:\n            case True{}: FsSingleQuote{}\n            case False{}: FsSingleQuote{}",
+      "expect": {"law": "save_newline_returns_to_code"}
+    },
+    {
+      "name": "colon in a formula closes a string",
+      "find": "        case FcColon{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsDoubleQuote{}",
+      "replace": "        case FcColon{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsCode{}",
+      "expect": {"law": "formula_colon_changes_nothing"}
+    },
+    {
+      "name": "newline in a formula closes a sheet name",
+      "find": "        case FcNewline{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsSingleQuote{}",
+      "replace": "        case FcNewline{}:\n          match reset_nl:\n            case True{}: FsCode{}\n            case False{}: FsCode{}",
+      "expect": {"law": "formula_newline_changes_nothing"}
+    },
+    {
+      "name": "colon read as ordinary text",
+      "find": "choose_fchar(Nat.is_eq(code, 58n), FcColon{},",
+      "replace": "choose_fchar(Nat.is_eq(code, 58n), FcOther{},",
+      "expect": {"law": "save_fields_end_at_colon"}
+    },
+    {
+      "name": "save cut at a double quote",
+      "find": "def ends_save_field(ch: FormulaChar) -> Bool:\n  match ch:\n    case FcDQuote{}: False{}",
+      "replace": "def ends_save_field(ch: FormulaChar) -> Bool:\n  match ch:\n    case FcDQuote{}: True{}",
+      "expect": {"law": "save_fields_keep_dquote"}
+    },
+    {
+      "name": "letter A read as a reference mark",
+      "find": "choose_fchar(Nat.is_eq(code, 13n), FcNewline{}, FcOther{})",
+      "replace": "choose_fchar(Nat.is_eq(code, 13n), FcNewline{}, choose_fchar(Nat.is_eq(code, 65n), FcBang{}, FcOther{}))",
+      "expect": {"law": "codes_past_colon_are_ordinary"}
+    },
+    {
+      "name": "ordinary text closes a string",
+      "find": "        case FcBang{}: FsDoubleQuote{}\n        case FcOther{}: FsDoubleQuote{}",
+      "replace": "        case FcBang{}: FsDoubleQuote{}\n        case FcOther{}: FsCode{}",
+      "expect": {"law": "ordinary_changes_nothing"}
+    },
+    {
+      "name": "ordinary text acts as a reference",
+      "find": "        case FcOther{}: FaNone{}\n        case FcColon{}: FaNone{}\n    case FsDoubleQuote{}:",
+      "replace": "        case FcOther{}: FaRewriteBare{}\n        case FcColon{}: FaNone{}\n    case FsDoubleQuote{}:",
+      "expect": {"law": "ordinary_never_acts"}
+    },
+    {
+      "name": "colon acts as a reference",
+      "find": "        case FcOther{}: FaNone{}\n        case FcColon{}: FaNone{}\n    case FsDoubleQuote{}:",
+      "replace": "        case FcOther{}: FaNone{}\n        case FcColon{}: FaRewriteBare{}\n    case FsDoubleQuote{}:",
+      "expect": {"law": "no_bang_no_rewrite"}
+    },
+    {
+      "name": "separator search looks for a comma in tsv",
+      "find": "    case TdfCsv{}: 44n\n    case TdfTsv{}: 9n",
+      "replace": "    case TdfCsv{}: 44n\n    case TdfTsv{}: 44n",
+      "expect": {"law": "field_sep_is_the_only_separator"}
+    },
+    {
+      "name": "tsv quote opens inside a field",
+      "find": "    case TdfTsv{}: field_empty",
+      "replace": "    case TdfTsv{}: True{}",
+      "expect": {"law": "tsv_quote_inside_a_field_is_text"}
+    },
+    {
+      "name": "tsv quote never opens a field",
+      "find": "    case TdfTsv{}: field_empty",
+      "replace": "    case TdfTsv{}: False{}",
+      "expect": {"law": "quote_opens_an_empty_field"}
+    },
+    {
+      "name": "csv quote opens an empty field only",
+      "find": "    case TdfCsv{}: True{}\n    case TdfTsv{}: field_empty",
+      "replace": "    case TdfCsv{}: field_empty\n    case TdfTsv{}: field_empty",
+      "expect": {"law": "csv_quote_opens_anywhere"}
+    },
+    {
+      "name": "csv leaves a carriage return bare",
+      "find": "        Nat.is_eq(code, 13n))))",
+      "replace": "        False{})))",
+      "expect": {"law": "csv_quotes_cr"}
+    },
+    {
+      "name": "csv quotes a semicolon",
+      "find": "        Nat.is_eq(code, 13n))))",
+      "replace": "        choose_bool(Nat.is_eq(code, 13n), True{}, Nat.is_eq(code, 59n)))))",
+      "expect": {"law": "csv_codes_past_comma_need_no_quote"}
+    },
+    {
+      "name": "cut leaves one unit too many",
+      "find": "  choose_nat(Nat.is_le(len, budget), len,",
+      "replace": "  choose_nat(Nat.is_le(len, 1n+budget), len,",
+      "expect": {"law": "cut_fits_the_budget"}
+    },
+    {
+      "name": "text that just fits is cut",
+      "find": "  choose_nat(Nat.is_le(len, budget), len,",
+      "replace": "  choose_nat(Nat.is_lt(len, budget), len,",
+      "expect": {"law": "short_text_is_kept_whole"}
+    },
+    {
+      "name": "cut gives up a whole pair",
+      "find": "Nat.sub(budget, 1n), budget)",
+      "replace": "Nat.sub(budget, 2n), budget)",
+      "expect": {"law": "cut_loses_half_a_pair_at_most"}
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+// not Bend: tests of the room's storage, sockets and HTTP through fakes.
 import { MAX_COMMAND_UTF8_BYTES, MAX_WS_FRAME_CHARS } from '@ethercalc/shared/messages';
 import {
   auditKey,
@@ -6235,6 +6236,31 @@ describe('RoomDO — managed-child reservation edges', () => {
           link: '/pending-links.2',
           title: 'Taken_2',
         }],
+      });
+    } finally {
+      mockExportCSV.mockReset();
+      mockExportCSV.mockImplementation(() => 'a,b\n1,2\n');
+    }
+  });
+
+  it.each([
+    ['when the numbered title is in use, in another letter case', 'Data', 'Data,DATA_3', 'Data_4'],
+    // The page shows a row without a title as Sheet<n>.
+    ['when an untitled sheet shows that title', 'sheet2', 'Data,', 'sheet2_3'],
+    ['next to an untitled sheet that shows another', 'Sheet3', 'Data,', 'Sheet3'],
+    // Clients refuse titles past 256 units, so the number replaces the end.
+    ['within the length limit', 'x'.repeat(300), `Data,${'x'.repeat(256)}`, `${'x'.repeat(254)}_3`],
+    ['without half a character at its end', `${'x'.repeat(255)}😀`, 'Data,Rates', 'x'.repeat(255)],
+  ])('gives a new sheet a title of its own %s', async (_label, wanted, titles, expected) => {
+    const room = new RoomDO(makeState('reservation-titles', { map: new Map() }), makeEnv());
+    const rows = titles.split(',').map((title, at) => `/titles.${at + 1},${title}\n`);
+    mockExportCSV.mockReturnValue(`#url,#title\n${rows.join('')}`);
+    try {
+      const response = await room.fetch(reserveRequest('titles', 'titles-new', [{ title: wanted }]));
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        firstIndex: 3,
+        sheets: [{ subroom: 'titles.3', link: '/titles.3', title: expected }],
       });
     } finally {
       mockExportCSV.mockReset();

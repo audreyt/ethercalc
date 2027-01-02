@@ -1,3 +1,5 @@
+// not Bend: SheetJS export adapter; the import-bounds core chooses UTF-16 cuts.
+import { cutText } from './sheet-title.ts';
 /**
  * Spreadsheet binary exporters — xlsx / ods / fods.
  *
@@ -756,7 +758,7 @@ export function sanitizeSheetName(
   // SheetJS forbids: : \ / ? * [ ]
   const replaced = raw.replace(/[:\\/?*[\]]/g, '_');
   const base = replaced.length === 0 ? 'Sheet' : replaced;
-  const truncated = base.length > 31 ? base.slice(0, 31) : base;
+  const truncated = cutText(base, 31);
   if (!existing.includes(truncated)) return truncated;
 
   // Dedupe: append " (n)". The suffix width (including the space + parens)
@@ -769,7 +771,7 @@ export function sanitizeSheetName(
   while (true) {
     const suffix = ` (${n})`;
     const budget = 31 - suffix.length;
-    const candidate = truncated.slice(0, budget) + suffix;
+    const candidate = cutText(truncated, budget) + suffix;
     if (!existing.includes(candidate)) return candidate;
     n++;
   }

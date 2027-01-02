@@ -25,6 +25,7 @@ line/branch/function/statement coverage on gated packages in CI.
 | Sandstorm `.spk` | `SANDSTORM.md` (manual `spk pack` — app owner signs) |
 | Formal verification / Leanstral pump | `lemma/README.md` |
 | Executable Bend / b2r sheet rules, AnTT and native builds | `packages/worker/b2r/README.md` |
+| Small Bend decision cores | `packages/*/src/**/kernel.bend`; the `kernel.mjs` beside each is generated |
 | Rewrite history | `docs/historic/REWRITE_ULTRAPLAN.md` |
 
 ## Resolved decisions (do not re-ask)
@@ -64,6 +65,11 @@ vp run b2r:parity                     # no Bend toolchain required
 vp run b2r:check && vp run b2r:prove && vp run b2r:native  # pinned tools: packages/worker/b2r/README.md
 vp run b2r:verify && vp run b2r:sequences     # 0.5.0: strict core, three backends, list induction
 vp run b2r:mathlib                     # isolated B2R; checks SocialCalc grid and merge costs
+
+# After changing a small core, in its folder. CI does not check these yet.
+bend PROOF.bend --verdict && bend kernel.bend -o kernel.mjs
+b2r-0.5.0 verify kernel.bend --laws LAWS.bend --proof antt --require-core \
+  --compare native,wasm,rust --cases cases.json --mutations mutants
 
 vp run verify:dafny                       # LemmaScript Dafny VCs (needs dafny)
 vp run verify:lean                        # Lean gen + non-empty + fresh smoke

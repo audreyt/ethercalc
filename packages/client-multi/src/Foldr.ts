@@ -1,3 +1,4 @@
+// not Bend: talks to the server and holds the workbook's rows; ./tab-strip/kernel.mjs decides which of them become tabs.
 import {
   frameAwareFetch,
   holdsLiteral,
@@ -6,6 +7,7 @@ import {
   MAX_MULTI_SHEETS,
   MAX_MULTI_SHEET_TITLE_LENGTH,
 } from '@ethercalc/shared';
+import tabStripKernel from './tab-strip/kernel.mjs';
 import { withAuthQuery } from './url.ts';
 
 /**
@@ -239,8 +241,12 @@ export class HackFoldr {
     }
     const sheet = await this.postSheet(title, requestId);
     if (!sheet) return false;
+    // The response is validated, but a refresh may have filled the strip meanwhile.
+    const known = this.rows.some((entry) => entry.link === sheet.link);
+    const step = tabStripKernel.row_step(true, known, this.rows.length, MAX_MULTI_SHEETS);
+    if (step.$ === 'RsSkip') return false;
     Object.assign(row, sheet);
-    this.rows.push(row);
+    this.rows = [...this.rowsWithout(row.link), row];
     this.wasNonExistent = false;
     this.wasEmpty = false;
     return true;
@@ -288,8 +294,13 @@ export class HackFoldr {
     const existing = this.rows[idx];
     if (!existing) return this;
     await this.sendCmd(`set A${existing.row}:B${existing.row} empty multi-cascade`);
-    this.rows.splice(idx, 1);
+    this.rows = this.rowsWithout(existing.link);
     return this;
+  }
+
+  /** By link: a refresh may have added or moved rows while a request was under way. */
+  private rowsWithout(link: string): FoldrRow[] {
+    return this.rows.filter((row) => row.link !== link);
   }
 
   /** Send a raw SocialCalc command string via text/plain POST. */
@@ -418,38 +429,37 @@ function isHeaderOnlyToc({ A1, B1, ...rest }: Record<string, unknown>): boolean 
 }
 
 /**
- * Parse a `csv.json` body (array-of-arrays) into deduped TOC rows.
+ * Parse a `csv.json` body (array-of-arrays) into TOC rows: one for each sheet,
+ * at most `MAX_MULTI_SHEETS`. Rows that name no sheet of this workbook do not
+ * count: deleting a sheet leaves its row in the table, blank.
  * Exported for unit tests; `fetch` and `refreshToc` both use this.
+ *
+ * Legacy seeding can POST the same link more than once (see FINDINGS.md).
+ * Duplicate React keys made every tab but one vanish on rename (#635); a
+ * stale "Sheet1" row also reappeared as a ghost tab after delete/rename
+ * cycles (#727). Keep one entry per link, preferring the last server row.
  */
 export function parseTocBody(body: unknown, workbook: string): FoldrRow[] {
-  if (!Array.isArray(body) || body.length === 0) return [];
-  const rowsIn = body.slice(1, MAX_MULTI_SHEETS + 1) as unknown[];
-  const parsed: FoldrRow[] = [];
-  rowsIn.forEach((raw, idx) => {
-    if (!Array.isArray(raw)) return;
-    const link = typeof raw[0] === 'string' ? raw[0] : '';
-    let title = typeof raw[1] === 'string' ? raw[1] : '';
-    if (!isWorkbookChildLink(link, workbook)) return;
-    if (!title) title = 'Sheet' + (idx + 1);
-    title = title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH);
-    parsed.push({ link, title, row: idx + 2 });
-  });
-  // Legacy seeding can POST the same link more than once (see FINDINGS.md).
-  // Duplicate React keys made every tab but one vanish on rename (#635); a
-  // stale "Sheet1" row also reappeared as a ghost tab after delete/rename
-  // cycles (#727). Keep one entry per link, preferring the last server row.
-  const byLink = new Map<string, number>();
-  const deduped: FoldrRow[] = [];
-  for (const row of parsed) {
-    const at = byLink.get(row.link);
-    if (at !== undefined) {
-      deduped[at] = row;
-    } else {
-      byLink.set(row.link, deduped.length);
-      deduped.push(row);
-    }
+  if (!Array.isArray(body)) return [];
+  const rows: FoldrRow[] = [];
+  const tabs = new Map<string, number>();
+  for (let i = 1; i < body.length; i++) {
+    const raw: unknown = body[i];
+    const [cellA, cellB] = Array.isArray(raw) ? (raw as unknown[]) : [];
+    const link = typeof cellA === 'string' ? cellA : '';
+    const title = (typeof cellB === 'string' && cellB) || `Sheet${i}`;
+    const tab = tabs.get(link) ?? rows.length;
+    const step = tabStripKernel.row_step(
+      isWorkbookChildLink(link, workbook),
+      tab < rows.length,
+      rows.length,
+      MAX_MULTI_SHEETS,
+    );
+    if (step.$ === 'RsSkip') continue;
+    tabs.set(link, tab);
+    rows[tab] = { link, title: title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH), row: i + 1 };
   }
-  return deduped;
+  return rows;
 }
 
 /** Shallow compare of two TOC row lists (link, title, row index). */

@@ -1,0 +1,85 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "a blank row uses up a place",
+      "find": "    case False{}: RsSkip{}\n    case True{}:\n      match known:",
+      "replace": "    case False{}: RsAppend{}\n    case True{}:\n      match known:",
+      "expect": {
+        "law": "blank_row_costs_nothing"
+      }
+    },
+    {
+      "name": "a full strip keeps a sheet's outdated row",
+      "find": "        case True{}: RsReplace{}",
+      "replace": "        case True{}: choose_step(Nat.is_lt(shown, cap), RsReplace{}, RsSkip{})",
+      "expect": {
+        "law": "known_sheet_is_updated"
+      }
+    },
+    {
+      "name": "the last place is never used",
+      "find": "choose_step(Nat.is_lt(shown, cap), RsAppend{}, RsSkip{})",
+      "replace": "choose_step(Nat.is_lt(1n+shown, cap), RsAppend{}, RsSkip{})",
+      "expect": {
+        "law": "new_sheet_gets_a_free_place"
+      }
+    },
+    {
+      "name": "a full strip takes one more",
+      "find": "choose_step(Nat.is_lt(shown, cap), RsAppend{}, RsSkip{})",
+      "replace": "choose_step(Nat.is_le(shown, cap), RsAppend{}, RsSkip{})",
+      "expect": {
+        "law": "full_strip_takes_no_new_sheet"
+      }
+    },
+    {
+      "name": "nothing limits the strip",
+      "find": "choose_step(Nat.is_lt(shown, cap), RsAppend{}, RsSkip{})",
+      "replace": "RsAppend{}",
+      "expect": {
+        "law": "full_strip_takes_no_new_sheet"
+      }
+    },
+    {
+      "name": "the neighbour of the selected tab is shown",
+      "find": "    case Nil{}: 0n\n    case Con{True{}, rest}: 0n\n    case Con{False{}, rest}: 1n+tab_of(rest)",
+      "replace": "    case Nil{}: 0n\n    case Con{True{}, rest}: 1n\n    case Con{False{}, rest}: 1n+tab_of(rest)",
+      "expect": {
+        "law": "selected_first_tab_is_shown"
+      }
+    },
+    {
+      "name": "the selection stays in its old place",
+      "find": "  choose_nat(listed(selected), tab_of(selected), Nat.min(old, Nat.sub(size(selected), 1n)))",
+      "replace": "  Nat.min(old, Nat.sub(size(selected), 1n))",
+      "expect": {
+        "law": "sheet_moved_to_the_front_is_shown_there"
+      }
+    },
+    {
+      "name": "losing the selected sheet shows the first tab",
+      "find": "Nat.min(old, Nat.sub(size(selected), 1n))",
+      "replace": "0n",
+      "expect": {
+        "law": "next_sheet_takes_the_place_of_a_deleted_one"
+      }
+    },
+    {
+      "name": "a listed sheet is looked for past the end",
+      "find": "    case Con{False{}, rest}: 1n+tab_of(rest)",
+      "replace": "    case Con{False{}, rest}: 2n+tab_of(rest)",
+      "expect": {
+        "law": "tab_added_in_front_moves_it_by_one"
+      }
+    },
+    {
+      "name": "a place past the end stays past the end",
+      "find": "Nat.min(old, Nat.sub(size(selected), 1n))",
+      "replace": "old",
+      "expect": {
+        "law": "place_past_the_end_is_the_last_tab"
+      }
+    }
+  ]
+}

@@ -26,13 +26,28 @@ Recorded while porting `multi/` (React 0.12 + LiveScript + Stylus) to
 
 ### State: **useReducer (no external store)**
 
-- Total app state is `{activeIndex, rev}` plus a reference to the `HackFoldr`
-  instance. One verb per mutation (`setActive`, `bumpRev`, `bumpRev+setActive`).
+- Total app state is `{activeIndex, activeLink, rev}` plus a reference to the
+  `HackFoldr` instance. One verb per mutation (`setActive`, `bumpRev`,
+  `bumpRev+setActive`, `syncToc`).
+- `activeLink` identifies the selected sheet, because its index changes when a
+  peer adds, removes or moves tabs and its title need not be unique. When that
+  sheet is gone, the one now in its place is selected, or else the last one.
 - Zustand would have added a runtime dep + provider wiring for zero
   test-ergonomics win. Reducer is trivially testable as a pure function.
 - `rev` is a manual version counter — the `HackFoldr` mutates its `rows`
   array in place (matches legacy) and React can't see that, so we bump `rev`
   after every successful mutation to force a re-render.
+
+## Sheet limit
+
+The strip shows at most `MAX_MULTI_SHEETS` (256) sheets. Only sheets count:
+deleting one leaves its row in the table of contents, blank, and such rows and
+links to other rooms take up no place. A later row for a sheet that is already
+shown replaces the earlier one, also when the strip is full. Further sheets
+are not shown.
+
+`src/tab-strip/` holds this rule and the choice of the selected tab in Bend,
+with their proofs. `kernel.mjs` is generated: `bend kernel.bend -o kernel.mjs`.
 
 ## Pixel-perfect preservation
 

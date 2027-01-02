@@ -1,3 +1,4 @@
+// not Bend: parses real command lines; which numbers are accepted is proved in ../src/int-flag.
 import { describe, expect, it } from 'vite-plus/test';
 
 import { parseFlags, CliError } from '../src/parse.ts';
@@ -138,5 +139,39 @@ describe('parseFlags — error paths', () => {
 
   it('rejects --basepath without a value at end of argv', () => {
     expect(() => parseFlags(['--basepath'])).toThrow(/requires a value/);
+  });
+
+  it('rejects empty and whitespace-only numeric flags instead of coercing to zero', () => {
+    expect(() => parseFlags(['--port='])).toThrow(/non-negative integer/);
+    expect(() => parseFlags(['--port', ''])).toThrow(/non-negative integer/);
+    expect(() => parseFlags(['--port', '  '])).toThrow(/non-negative integer/);
+    expect(() => parseFlags(['--expire='])).toThrow(/non-negative integer/);
+    expect(() => parseFlags(['--expire', '\t'])).toThrow(/non-negative integer/);
+  });
+
+  it('tells a value that is not a number from one that is too large to be exact', () => {
+    for (const [value, wanted] of [
+      ['', 'a non-negative integer'],
+      ['abc', 'a non-negative integer'],
+      ['9007199254740992', 'a safe non-negative integer'],
+    ] as const) {
+      expect(() => parseFlags([`--port=${value}`])).toThrow(`--port expects ${wanted}, got "${value}"`);
+    }
+  });
+
+  it('accepts explicit zero, surrounding ASCII spaces, leading zeros and MAX_SAFE_INTEGER', () => {
+    expect(parseFlags(['--port=0'])).toEqual({ port: 0 });
+    expect(parseFlags(['--expire', '0'])).toEqual({ expire: 0 });
+    expect(parseFlags(['--port', ' 0000000000000000008080 '])).toEqual({ port: 8080 });
+    expect(parseFlags(['--expire', '9007199254740991'])).toEqual({ expire: 9007199254740991 });
+  });
+
+  it('rejects unsafe integers and non-decimal numeric literals', () => {
+    expect(() => parseFlags(['--expire', '9007199254740992'])).toThrow(/safe non-negative integer/);
+    expect(() => parseFlags(['--expire', '9007199254740993'])).toThrow(/safe non-negative integer/);
+    expect(() => parseFlags(['--expire', '999999999999999999'])).toThrow(/safe non-negative integer/);
+    expect(() => parseFlags(['--port', '0x10'])).toThrow(/non-negative integer/);
+    expect(() => parseFlags(['--port', '1e3'])).toThrow(/non-negative integer/);
+    expect(() => parseFlags(['--port', '80 80'])).toThrow(/non-negative integer/);
   });
 });

@@ -1,3 +1,4 @@
+// not Bend: checks what the chart code draws on a recorded canvas; the layout decisions are proved in ../src/graph-layout.
 /**
  * Tests for `src/graph.ts`. The chart drawing code never runs in a real
  * browser from these tests — instead we wire a fake `doc`/`canvas`/`ctx`
@@ -860,6 +861,23 @@ function setupChartEnv(gtype: string): ReturnType<typeof makeGraphEnv> {
   return env;
 }
 
+/** Everything a chart of the cells B1, B2, … holding `vals` draws on its canvas. */
+function drawSeries(gtype: string, canvas: string, vals: number[]) {
+  const env = setupChartEnv(gtype);
+  env.host.SocialCalc.rcColname = (n) => (n === 2 ? 'B' : 'A');
+  env.host.SocialCalc.ParseRange = () => ({
+    cr1: { col: 2, row: 1 },
+    cr2: { col: 2, row: vals.length },
+  });
+  env.ss.sheet.GetAssuredCell = (cr: string) =>
+    cr.startsWith('B')
+      ? { valuetype: 'n', datavalue: vals[Number(cr.slice(1)) - 1]! }
+      : { valuetype: 't', datavalue: 'L' + cr.slice(1) };
+  installGraph(env.host);
+  env.win.DoGraph!(false, false);
+  return env.doc.getElementById(canvas)!._ctx!.calls;
+}
+
 describe('drawVerticalBar', () => {
   it('help path writes help HTML', () => {
     const env = setupChartEnv('verticalbar');
@@ -993,6 +1011,129 @@ describe('drawHorizontalBar', () => {
     // No fillRects because values[] is empty.
     expect(ctx.calls.filter((c) => c[0] === 'fillRect')).toHaveLength(0);
   });
+
+  it('keeps all-negative, mixed, positive and all-zero horizontal bars inside canvas bounds', () => {
+    const runSeries = (vals: number[]) => {
+      const env = setupChartEnv('horizontalbar');
+      env.host.SocialCalc.rcColname = (n) => (n === 2 ? 'B' : 'A');
+      env.host.SocialCalc.ParseRange = () => ({
+        cr1: { col: 2, row: 1 },
+        cr2: { col: 2, row: vals.length },
+      });
+      env.ss.sheet.GetAssuredCell = (cr: string) =>
+        cr.startsWith('B')
+          ? { valuetype: 'n', datavalue: vals[Number(cr.slice(1)) - 1]! }
+          : { valuetype: 't', datavalue: 'L' + cr.slice(1) };
+      installGraph(env.host);
+      env.win.DoGraph!(false, false);
+      const ctx = env.doc.getElementById('myBarCanvas')!._ctx!;
+      return {
+        rects: ctx.calls.filter((c) => c[0] === 'fillRect').map((c) => c[1] as number[]),
+        moves: ctx.calls.filter((c) => c[0] === 'moveTo').map((c) => c[1] as number[]),
+      };
+    };
+
+    const pos = runSeries([30, 15, 10]);
+    expect(pos.moves).toHaveLength(0);
+    expect(pos.rects).toEqual([
+      [0, 0, 450, 129],
+      [0, 129, 225, 129],
+      [0, 258, 150, 129],
+    ]);
+
+    const neg = runSeries([-30, -15, -10]);
+    expect(neg.moves).toEqual([[450, 0]]);
+    expect(neg.rects).toEqual([
+      [0, 0, 450, 129],
+      [225, 129, 225, 129],
+      [300, 258, 150, 129],
+    ]);
+
+    const mixed = runSeries([-30, 0, 15]);
+    expect(mixed.moves).toEqual([[300, 0]]);
+    expect(mixed.rects).toEqual([
+      [0, 0, 300, 129],
+      [300, 129, 0, 129],
+      [300, 258, 150, 129],
+    ]);
+
+    const zeros = runSeries([0, 0, 0]);
+    expect(zeros.moves).toHaveLength(0);
+    expect(zeros.rects).toEqual([
+      [0, 0, 0, 129],
+      [0, 129, 0, 129],
+      [0, 258, 0, 129],
+    ]);
+  });
+
+  it('keeps dense horizontal and vertical bars positive, monotonic and within canvas bounds', () => {
+    for (const [kind, counts, limit] of [
+      ['horizontalbar', [100, 101, 501], 400],
+      ['verticalbar', [125, 126, 501], 500],
+    ] as const) {
+      for (const n of counts) {
+        const env = setupChartEnv(kind);
+        env.host.SocialCalc.rcColname = (n) => (n === 2 ? 'B' : 'A');
+        env.host.SocialCalc.ParseRange = () => ({
+          cr1: { col: 2, row: 1 },
+          cr2: { col: 2, row: n },
+        });
+        env.ss.sheet.GetAssuredCell = (cr: string) =>
+          cr.startsWith('B')
+            ? { valuetype: 'n', datavalue: 5 }
+            : { valuetype: 't', datavalue: 'L' + cr.slice(1) };
+        installGraph(env.host);
+        env.win.DoGraph!(false, false);
+        const ctx = env.doc.getElementById('myBarCanvas')!._ctx!;
+        const rects = ctx.calls.filter((c) => c[0] === 'fillRect').map((c) => c[1] as number[]);
+        expect(rects).toHaveLength(n);
+        let prev = -1;
+        for (const [x, y, w, h] of rects) {
+          const start = kind === 'horizontalbar' ? y! : x!;
+          const size = kind === 'horizontalbar' ? h! : w!;
+          expect(size).toBeGreaterThan(0);
+          expect(start).toBeGreaterThanOrEqual(0);
+          expect(start).toBeGreaterThan(prev);
+          expect(start + size).toBeLessThanOrEqual(limit + 1e-9);
+          prev = start;
+        }
+      }
+    }
+  });
+});
+
+describe('bar charts', () => {
+  /** The bars, the ends of the line at zero, and the labels. */
+  function draw(gtype: string, vals: number[]) {
+    const calls = drawSeries(gtype, 'myBarCanvas', vals);
+    const args = (name: string) => calls.filter((c) => c[0] === name).map((c) => c[1] as number[]);
+    return { bars: args('fillRect'), zero: [...args('moveTo'), ...args('lineTo')], labels: args('fillText') };
+  }
+
+  it('vertical: draws bars up and down from the line at zero, with the labels under it', () => {
+    expect(draw('verticalbar', [30, -4, 17])).toEqual({
+      bars: [[0, 30, 162, 300], [162, 370, 162, -40], [324, 160, 162, 170]],
+      zero: [[0, 330], [500, 330]],
+      labels: [['L1', 4, 346], ['L2', 166, 346], ['L3', 328, 346]],
+    });
+  });
+
+  it('horizontal: puts each label halfway down its bar', () => {
+    expect(draw('horizontalbar', [30, 15, 10]).labels).toEqual([
+      ['L1', 4, 64.5], ['L2', 4, 193.5], ['L3', 4, 322.5],
+    ]);
+  });
+
+  it('crowded: gives every bar the same share of the side', () => {
+    const vertical = draw('verticalbar', Array<number>(200).fill(5)).bars;
+    expect(vertical.map(([x, , width]) => [x, width])).toEqual(
+      Array.from({ length: 200 }, (_, i) => [i * 2.5, 2.5]),
+    );
+    const horizontal = draw('horizontalbar', Array<number>(160).fill(5)).bars;
+    expect(horizontal.map(([, y, , height]) => [y, height])).toEqual(
+      Array.from({ length: 160 }, (_, i) => [i * 2.5, 2.5]),
+    );
+  });
 });
 
 describe('drawPieChart', () => {
@@ -1041,6 +1182,27 @@ describe('drawPieChart', () => {
     expect(() =>
       pie.func(env.ss, null, gview, 'piechart', false, false),
     ).not.toThrow();
+  });
+
+  it('sizes slices by magnitude, so mixed and zero-sum values share one full turn', () => {
+    for (const vals of [[1, 3], [-1, -3], [5, -3], [5, -5, 10, -10], [2, 0, -2]]) {
+      const size = vals.reduce((sum, v) => sum + Math.abs(v), 0);
+      const slices = vals.flatMap((v, i) => (v === 0 ? [] : [{ v, label: `L${i + 1}` }]));
+      const calls = drawSeries('piechart', 'myCanvas', vals);
+      const arcs = calls.filter((c) => c[0] === 'arc').map((c) => c[1] as number[]);
+      expect(arcs).toHaveLength(slices.length);
+      let turned = 0;
+      for (const [i, { v }] of slices.entries()) {
+        const [x, y, radius, from, to] = arcs[i]!;
+        expect([x, y, radius]).toEqual([250, 200, 150]);
+        expect(from).toBeCloseTo(turned, 10);
+        turned += (2 * Math.PI * Math.abs(v)) / size;
+        expect(to).toBeCloseTo(turned, 10);
+      }
+      expect(turned).toBeCloseTo(2 * Math.PI, 10);
+      const texts = calls.filter((c) => c[0] === 'fillText').map((c) => (c[1] as unknown[])[0]);
+      expect(texts).toEqual(slices.map(({ label }) => label));
+    }
   });
 });
 
@@ -1111,6 +1273,57 @@ describe('drawScatterChart', () => {
     const gview = makeFakeElement('div', 'gv');
     expect(() => scatter(env.ss, null, gview, 'scatterchart', false, false)).not.toThrow();
   });
+});
+
+describe('line and scatter charts', () => {
+  /** Heights of the points, and of the line at zero if there is one. */
+  function plot(gtype: string, vals: number[]): { points: number[][]; zero: number[][] } {
+    const path = (calls: ReturnType<typeof drawSeries>) =>
+      calls.filter((c) => c[0] === 'moveTo' || c[0] === 'lineTo').map((c) => c[1] as number[]);
+    if (gtype === 'scatterchart') {
+      const calls = drawSeries(gtype, 'myScatterCanvas', vals);
+      const dots = calls.filter((c) => c[0] === 'arc').map((c) => c[1] as unknown[]);
+      expect(dots.map((dot) => dot.slice(2))).toEqual(vals.map(() => [5, 0, 2 * Math.PI, false]));
+      return { points: dots.map((dot) => dot.slice(0, 2) as number[]), zero: path(calls) };
+    }
+    const drawn = path(drawSeries(gtype, 'myLineCanvas', vals));
+    return { points: drawn.slice(-vals.length), zero: drawn.slice(0, -vals.length) };
+  }
+
+  for (const gtype of ['linechart', 'scatterchart']) {
+    it(`${gtype}: draws one pixel per unit while all values fit`, () => {
+      expect(plot(gtype, [0, 5.5, 380, 10])).toEqual({
+        points: [[20, 380], [135, 374.5], [250, 0], [365, 370]],
+        zero: [],
+      });
+    });
+
+    it(`${gtype}: shows negative values above the bottom margin, with a line at zero`, () => {
+      expect(plot(gtype, [-1, 0, 3, 1])).toEqual({
+        points: [[20, 380], [135, 290], [250, 20], [365, 200]],
+        zero: [[20, 290], [480, 290]],
+      });
+      expect(plot(gtype, [-100, -50])).toEqual({
+        points: [[20, 380], [250, 200]],
+        zero: [[20, 20], [480, 20]],
+      });
+    });
+
+    it(`${gtype}: scales values that would leave the canvas`, () => {
+      expect(plot(gtype, [381, 0, 190.5])).toEqual({
+        points: [[20, 20], [20 + 460 / 3, 380], [20 + (2 * 460) / 3, 200]],
+        zero: [],
+      });
+      for (const vals of [[1e6, 2e6, 1.5e6], [-5000, 1], [1e-3, -1e-3]]) {
+        for (const [x, y] of plot(gtype, vals).points) {
+          expect(x).toBeGreaterThanOrEqual(20);
+          expect(x).toBeLessThanOrEqual(480);
+          expect(y).toBeGreaterThanOrEqual(20 - 1e-9);
+          expect(y).toBeLessThanOrEqual(380 + 1e-9);
+        }
+      }
+    });
+  }
 });
 
 // ─── Chart draw fallbacks (?? / || null/0 paths) ────────────────────────
@@ -1193,7 +1406,7 @@ describe('chart draw fallbacks', () => {
     expect(ctx.calls.some((c) => c[0] === 'fillRect')).toBe(true);
   });
 
-  it('pie chart: all-zero values → every slice is skipped via `!Number(values[i])`', () => {
+  it('pie chart: all-zero values → no slices', () => {
     const env = setupChartEnv('piechart');
     env.ss.sheet.GetAssuredCell = () => ({ valuetype: 'n', datavalue: 0 });
     installGraph(env.host);
@@ -1202,7 +1415,7 @@ describe('chart draw fallbacks', () => {
     expect(ctx.calls.filter((c) => c[0] === 'arc')).toHaveLength(0);
   });
 
-  it('pie chart: mixed-sign values summing to 0 exercise `total || 1` fallback', () => {
+  it('pie chart: mixed-sign values summing to 0 still get slices', () => {
     // Use left=2 so cr1 reads column 1 (distinct from main cell at col 2).
     const env = setupChartEnv('piechart');
     const values = [5, -5, 10, -10];
@@ -1491,4 +1704,29 @@ describe('graph help rendering with a real document', () => {
     env.win.DoGraph = original;
     expect(redraws).toEqual([[false, false]]);
   });
+});
+
+describe('finite extremes in canvas arithmetic', () => {
+  for (const magnitude of [Number.MAX_VALUE, Number.MIN_VALUE]) {
+    const pair = [magnitude, -magnitude];
+    for (const [type, canvas, primitive] of [
+      ['horizontalbar', 'myBarCanvas', 'fillRect'],
+      ['verticalbar', 'myBarCanvas', 'fillRect'],
+      ['piechart', 'myCanvas', 'arc'],
+      ['linechart', 'myLineCanvas', 'lineTo'],
+      ['scatterchart', 'myScatterCanvas', 'arc'],
+    ] as const) {
+      it(`${type} preserves proportions at ${magnitude}`, () => {
+        const geometry = (values: number[]) => drawSeries(type, canvas, values).filter(([name]) => name === primitive);
+        const reference = geometry([1, -1]);
+        expect(reference.length).toBeGreaterThan(0);
+        expect(geometry(pair)).toEqual(reference);
+      });
+    }
+  }
+});
+
+it('keeps the horizontal zero axis when a negative value rounds to zero pixels', () => {
+  const calls = drawSeries('horizontalbar', 'myBarCanvas', [Number.MAX_VALUE, -Number.MIN_VALUE]);
+  expect(calls.filter(([name]) => name === 'lineTo')).toHaveLength(1);
 });

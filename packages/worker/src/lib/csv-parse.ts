@@ -1,3 +1,6 @@
+// not Bend: string slicing and delimiter scanning for the Worker.
+import bounds from './import-bounds/kernel.mjs';
+
 /**
  * Minimal inline CSV parser — takes the CSV text SocialCalc emits via
  * `exportCSV()` and returns a `string[][]` grid, as the legacy
@@ -93,7 +96,7 @@ export function parseCSV(csv: string, delimiter: ',' | '\t' = ','): string[][] {
       while (end !== -1 && csv[end + 1] === '"') end = csv.indexOf('"', end + 2);
       if (end === -1) end = csv.length;
       field = csv.slice(i + 1, end).replaceAll('""', '"');
-      justExitedQuote = true;
+      justExitedQuote = end < csv.length;
       i = end;
       continue;
     }
@@ -108,7 +111,7 @@ export function parseCSV(csv: string, delimiter: ',' | '\t' = ','): string[][] {
   // Emit a trailing row if the source did NOT end on a newline. SocialCalc
   // always terminates rows with LF so in practice this only fires for
   // caller-supplied CSV (e.g. PUT /_/:room with text/csv).
-  if (field.length > 0 || currentRow.length > 0) {
+  if (bounds.should_emit_trailing_row(field.length > 0, currentRow.length > 0, justExitedQuote)) {
     currentRow.push(field);
     rows.push(currentRow);
   }

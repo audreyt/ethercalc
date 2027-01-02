@@ -1,3 +1,4 @@
+// not Bend: checks the reducer on real row lists; which tab it selects is decided in ../src/tab-strip/kernel.mjs.
 import { describe, it, expect } from 'vite-plus/test';
 import { HackFoldr } from '../src/Foldr.ts';
 import {
@@ -56,6 +57,59 @@ describe('reducer', () => {
     );
     expect(s.rev).toBe(3);
     expect(s.activeIndex).toBe(0);
+  });
+
+  it('keeps the selected sheet when the rows move, also among sheets of the same name', () => {
+    const a = { link: '/room.1', title: 'Same', row: 2 };
+    const b = { link: '/room.2', title: 'Same', row: 3 };
+    const c = { link: '/room.3', title: 'Same', row: 4 };
+    const f = makeFoldr([a, b, c]);
+    let s = reducer(createInitialState(f), { type: 'setActive', index: 1 });
+    for (const rows of [[c, a, b], [b, c], [c, b, a], [b]]) {
+      f.rows = rows;
+      s = reducer(s, { type: 'syncToc' });
+      expect(f.rows[s.activeIndex]).toBe(b);
+    }
+  });
+
+  it('selects the sheet in its place, or the last one, when the selected sheet is gone', () => {
+    const [a, b, c, d] = [1, 2, 3, 4].map((n) => ({ link: `/room.${n}`, title: `S${n}`, row: n + 1 }));
+    const f = makeFoldr([a!, b!, c!, d!]);
+    let s = reducer(createInitialState(f), { type: 'setActive', index: 2 });
+    f.rows = [a!, b!, d!];
+    s = reducer(s, { type: 'syncToc' });
+    expect(f.rows[s.activeIndex]).toBe(d);
+    // From here on that sheet is the selected one.
+    f.rows = [d!, a!, b!];
+    s = reducer(s, { type: 'syncToc' });
+    expect(f.rows[s.activeIndex]).toBe(d);
+    s = reducer(s, { type: 'setActive', index: 2 });
+    f.rows = [d!, a!];
+    s = reducer(s, { type: 'syncToc' });
+    expect(f.rows[s.activeIndex]).toBe(a);
+  });
+
+  it('selects the first sheet that appears in a workbook without any', () => {
+    const f = makeFoldr([]);
+    // No tabs: the last index is -1.
+    let s = reducer(createInitialState(f), { type: 'bumpRev+setActive', index: f.lastIndex() });
+    s = reducer(s, { type: 'syncToc' });
+    expect(s.activeIndex).toBe(0);
+    f.rows = [{ link: '/room.1', title: 'A', row: 2 }];
+    s = reducer(s, { type: 'syncToc' });
+    expect(s.activeIndex).toBe(0);
+  });
+
+  it('follows the sheet that took the place of one deleted here', () => {
+    const [a, b, c] = [1, 2, 3].map((n) => ({ link: `/room.${n}`, title: `S${n}`, row: n + 1 }));
+    const f = makeFoldr([a!, b!, c!]);
+    let s = reducer(createInitialState(f), { type: 'setActive', index: 1 });
+    f.rows = [a!, c!];
+    s = reducer(s, { type: 'bumpRev' });
+    expect(f.rows[s.activeIndex]).toBe(c);
+    f.rows = [c!, a!];
+    s = reducer(s, { type: 'syncToc' });
+    expect(f.rows[s.activeIndex]).toBe(c);
   });
 });
 

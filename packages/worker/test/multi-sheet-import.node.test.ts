@@ -1,3 +1,4 @@
+// not Bend: tests of the import adapter through real workbooks, saves and uploads.
 import * as XLSX from '@e965/xlsx';
 import { describe, expect, it, vi } from 'vite-plus/test';
 import {
@@ -506,6 +507,39 @@ describe('buildMultiSheetImport', () => {
     }
   });
 
+  it('keeps sheet-like double-quoted string literals intact alongside real cross-sheet refs', () => {
+    const wb = XLSX.utils.book_new();
+    const s1 = XLSX.utils.aoa_to_sheet([['10']]);
+    const s2 = XLSX.utils.aoa_to_sheet([['']]);
+    s2['A1'] = { t: 's', v: 'x', f: `"'東京 月報'!A1"&'東京 月報'!A1` };
+    s2['A2'] = { t: 's', v: 'x', f: `"'demo.12'!A1"&'東京 月報'!A1` };
+    s2['A3'] = { t: 's', v: 'x', f: `"say ""'東京 月報'!A1"""&'東京 月報'!A1` };
+    s2['A4'] = { t: 's', v: 'x', f: `"'東京 月報'!A1"` };
+    s2['!ref'] = 'A1:A4';
+    XLSX.utils.book_append_sheet(wb, s1, '東京 月報');
+    XLSX.utils.book_append_sheet(wb, s2, 'Summary');
+    const bytes = new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+
+    for (const firstIndex of [1, 11]) {
+      const target = `'demo.${firstIndex}'!A1`;
+      const built = buildMultiSheetImport(bytes, 'demo', XLSX.read, firstIndex).subSheets[1]!.save;
+      const appended = prepareAppendImportPlan(bytes, 'xlsx').materializeSaves('demo', firstIndex)[1]!;
+      for (const save of [built, appended]) {
+        expect(save).toContain(`"'東京 月報'!A1"&${target}`);
+        expect(save).toContain(`"'demo.12'!A1"&${target}`);
+        expect(save).toContain(`"say ""'東京 月報'!A1"""&${target}`);
+        expect(save).toContain(`"'東京 月報'!A1"`);
+        expect(save).not.toContain(`"${target}"`);
+      }
+    }
+    expect(
+      rewriteSheetReferences('cell:A1:t:12" monitor\ncell:A2:vtf:n:1:Rates!A1', ['Rates'], 'r', 1),
+    ).toBe('cell:A1:t:12" monitor\ncell:A2:vtf:n:1:\'r.1\'!A1');
+    expect(() =>
+      rewriteSheetReferences("'a'!", ['a'], 'room', 1, MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES - 4),
+    ).toThrow(ImportArchiveTooLargeError);
+  });
+
 });
 
 describe('multi-sheet import contract', () => {
@@ -817,6 +851,70 @@ describe('getMaxSubsheetIndex & rewriteSheetReferences', () => {
     expect(rewrite("'Costs! 2024'!A1+Sales!B2")).toBe("'Costs! 2024'!A1+'r.1'!B2");
   });
 
+  it('reads each field of a save afresh, so quotes in saved text hide no reference', () => {
+    // A cell keeps its last text right before its formula: `vtf:t:<text>:<formula>`.
+    const ss = createSpreadsheet();
+    ss.executeCommand('set B1 value n 1');
+    ss.executeCommand("set B2 text t it's");
+    ss.executeCommand('set A1 formula IF(B1=1,"12"" monitor",Rates!A1)');
+    ss.executeCommand('set A2 formula IF(B1=1,B2,Rates!A1)');
+    ss.executeCommand('set A3 formula IF(B1=1,"see Rates!A1",Rates!A1)');
+    const save = ss.createSpreadsheetSave();
+    expect(save).toContain('\ncell:A1:vtf:t:12" monitor:IF(B1=1,"12"" monitor",Rates!A1)\n');
+    expect(save).toContain("\ncell:A2:vtf:t:it's:IF(B1=1,B2,Rates!A1)\n");
+
+    const plan = prepareAppendImportPlan(new TextEncoder().encode(save), 'socialcalc', 'Rates');
+    const [out] = plan.materializeSaves('demo', 7);
+    expect(out).toContain(`\ncell:A1:vtf:t:12" monitor:IF(B1=1,"12"" monitor",'demo.7'!A1)\n`);
+    expect(out).toContain("\ncell:A2:vtf:t:it's:IF(B1=1,B2,'demo.7'!A1)\n");
+    // Quoted text inside the formula itself is still left alone.
+    expect(out).toContain(`:IF(B1=1,"see Rates!A1",'demo.7'!A1)\n`);
+
+    const rewrite = (body: string): string => rewriteSheetReferences(body, ['Rates', "It's"], 'r', 1);
+    for (const end of [':', '\n', '\r', '\r\n']) {
+      for (const open of ['"', "'", `"it's`, `'say "`]) {
+        expect(rewrite(`${open}${end}Rates!A1`)).toBe(`${open}${end}'r.1'!A1`);
+        // … and the first field's own reference does not depend on the second.
+        expect(rewrite(`Rates!A1${end}${open}${end}'It''s'!B2${end}${open}`)).toBe(
+          `'r.1'!A1${end}${open}${end}'r.2'!B2${end}${open}`,
+        );
+      }
+    }
+    // Neither a missing operand nor a doubled quote joins adjacent save fields.
+    expect(rewrite(`!:'!:":"Rates!A1":'It''s'!B2:!`)).toBe(`!:'!:":"Rates!A1":'r.2'!B2:!`);
+    expect(rewrite("Rates!A1:t:no mark:t:it's:Rates!B2")).toBe("'r.1'!A1:t:no mark:t:it's:'r.1'!B2");
+  });
+
+  it('keeps a formula whole, so a colon or line ending inside its text ends nothing', () => {
+    const summary: XLSX.WorkSheet = XLSX.utils.aoa_to_sheet([[0]]);
+    const formulas = [
+      `"a:Rates!A1"&Rates!A1`,
+      `"a\rRates!A1"&Rates!A1`,
+      `'Q1: Rates!A1'!A1&Rates!A1`,
+      `SUM(Rates!A1:Rates!A2)`,
+    ];
+    formulas.forEach((f, row) => {
+      summary[`A${row + 1}`] = { t: 'n', v: 1, f };
+    });
+    summary['!ref'] = `A1:A${formulas.length}`;
+    const names = ['Summary', 'Rates', 'Q1: Rates!A1'];
+    const mockRead = (() => ({
+      SheetNames: names,
+      Sheets: Object.fromEntries(
+        names.map((name) => [name, name === 'Summary' ? summary : XLSX.utils.aoa_to_sheet([[7], [8]])]),
+      ),
+    })) as unknown as typeof XLSX.read;
+    const { save } = buildMultiSheetImport(new Uint8Array(), 'r', mockRead).subSheets[0]!;
+    const saved = save.split('\n').filter((line) => /^cell:A\d/.test(line));
+    // Saves spell a colon `\\c` and a line ending `\\n`.
+    expect(saved.map((line) => line.split(':')[5])).toEqual([
+      `"a\\cRates!A1"&'r.2'!A1`,
+      `"a\\nRates!A1"&'r.2'!A1`,
+      `'r.3'!A1&'r.2'!A1`,
+      `SUM('r.2'!A1\\c'r.2'!A2)`,
+    ]);
+  });
+
   it('rewriteSheetReferences does not search the text for uploaded sheet names', () => {
     // Each sheet name used to be an alternative of one pattern tried at every
     // word, which took seconds for this input; reading it takes milliseconds.
@@ -891,7 +989,7 @@ describe('prepareAppendImportPlan', () => {
     const byteLimit = 500;
     const room = 'r'.repeat(60);
     const body = new TextEncoder().encode(
-      `version:1.5\ncell:A1:t:${'a!'.repeat(10)}\nsheet:c:1:r:1\n`,
+      `version:1.5\ncell:A1:vtf:n:1:${'a!'.repeat(10)}\nsheet:c:1:r:1\n`,
     );
     const over = (): readonly string[] =>
       prepareAppendImportPlan(body, 'socialcalc', 'a', undefined, byteLimit).materializeSaves(room, 1);
@@ -1399,6 +1497,48 @@ describe('multi-sheet-import mutation pins (workbook read + cells)', () => {
       'csv',
     ).materializeSaves('r', 1)[0]!;
     expect(literalTabAsCsv).not.toBe(tabOnly);
+
+    // Commas inside TSV fields stay field data in both preflight and import.
+    const enc = new TextEncoder();
+    expect(() =>
+      enforceTextImportLimits(enc.encode('Taipei, Taiwan\tEast\n'), 'tsv', {
+        maxFieldBytes: 1024,
+        maxRows: 10,
+        maxCols: 2,
+        maxCells: 20,
+      }),
+    ).not.toThrow();
+    const tsvComma = prepareAppendImportPlan(
+      enc.encode('city\tlabel\nTaipei, Taiwan\tEast'),
+      'tsv',
+    ).materializeSaves('demo', 1)[0]!;
+    expect(tsvComma).toContain('cell:A2:t:Taipei, Taiwan\n');
+    expect(tsvComma).toContain('cell:B2:t:East\n');
+    expect(tsvComma).not.toContain('cell:C2:');
+
+    const threeCols = prepareAppendImportPlan(
+      enc.encode('day\t12,50\tpaid'),
+      'tsv',
+    ).materializeSaves('demo', 1)[0]!;
+    expect(threeCols).toContain('cell:B1:vtc:n:1250:12,50\n');
+    expect(threeCols).toContain('cell:C1:t:paid\n');
+    expect(threeCols).not.toContain('cell:D1:');
+
+    const fourCols = prepareAppendImportPlan(
+      enc.encode('day\t12\t50\tpaid'),
+      'tsv',
+    ).materializeSaves('demo', 1)[0]!;
+    expect(fourCols).toContain('cell:D1:t:paid\n');
+  });
+
+  it('reads the rows of a TSV file whichever line ending it uses', () => {
+    const save = (text: string): string =>
+      prepareAppendImportPlan(new TextEncoder().encode(text), 'tsv').materializeSaves('r', 1)[0]!;
+    const unix = save('a\tb\nc\td\ne');
+    expect(unix).toContain('cell:B2:t:d\n');
+    expect(unix).toContain('cell:A3:t:e\n');
+    expect(save('a\tb\r\nc\td\r\ne')).toBe(unix); // Windows
+    expect(save('a\tb\rc\td\re')).toBe(unix); // old Mac
   });
 });
 
@@ -1567,4 +1707,11 @@ it('only rebinds the sheet operand beside literal references and doubled quotes'
   const text = `"Prices!A1 and ""Prices!C3"" and 'Prices'!D4"`;
   expect(rewriteSheetReferences(`${text}&Prices!B2`, ['Prices'], 'book', 2))
     .toBe(`${text}&'book.2'!B2`);
+});
+
+it('never splits the last emoji in a replacement TOC title',()=>{
+ const name='x'.repeat(255)+'😀';
+ const {tocSave}=buildMultiSheetImport(new Uint8Array(),'book',()=>({SheetNames:[name], Sheets:{[name]:{}}}));
+ expect(tocSave).toContain('x'.repeat(255));
+ expect(tocSave).not.toContain('\ud83d');
 });
