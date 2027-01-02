@@ -2,6 +2,12 @@
   "format": "b2r-mutations-v1",
   "mutations": [
     {
+      "name": "incomplete actual treated as resolved",
+      "find": "match actual_complete:\n        case False{}: EkRequired{}",
+      "replace": "match actual_complete:\n        case False{}: EkResolvedSharedStrings{}",
+      "expect": {"law": "incomplete_actual_requires_table"}
+    },
+    {
       "name": "date1904 true silently dropped",
       "find": "case D1904True{}: D1904SetTrue{}",
       "replace": "case D1904True{}: D1904Drop{}",

@@ -185,9 +185,8 @@ export function compareZipArchives(
   const eSet = new Set(Object.keys(e.entries!));
   const aSet = new Set(Object.keys(a.entries!));
   const allPaths = [...new Set([...eSet, ...aSet])].sort();
-  const hasWorksheets = (entries: Readonly<Record<string, Uint8Array>>): boolean =>
-    Object.keys(entries).some(isXlsxWorksheetPath);
-  const resolvedSharedStrings = hasWorksheets(e.entries!) && hasWorksheets(a.entries!);
+  const expectedSheets = resolveWorksheets(e.entries!);
+  const actualSheets = resolveWorksheets(a.entries!);
   const comparable: string[] = [];
   const eOnly: string[] = [];
   const aOnly: string[] = [];
@@ -195,8 +194,8 @@ export function compareZipArchives(
     const inE = eSet.has(path);
     const inA = aSet.has(path);
     const kind: EntryKind =
-      path === 'xl/sharedStrings.xml' && resolvedSharedStrings && optionalPaths.has(path)
-        ? { $: 'EkResolvedSharedStrings' }
+      path === 'xl/sharedStrings.xml' && optionalPaths.has(path)
+        ? xlsxPolicyKernel.shared_table_kind(expectedSheets.complete, actualSheets.complete)
         : optionalPaths.has(path)
           ? { $: 'EkOptionalOneSided' }
           : { $: 'EkRequired' };
@@ -215,8 +214,14 @@ export function compareZipArchives(
     };
   }
   for (const path of comparable) {
-    const ec = canonicalizeZipEntry(path, e.entries![path]!, volatile, optionalPaths, e.entries);
-    const ac = canonicalizeZipEntry(path, a.entries![path]!, volatile, optionalPaths, a.entries);
+    const ec = expectedSheets.values.get(path) ??
+      canonicalizeZipEntry(path, e.entries![path]!, volatile, optionalPaths, e.entries);
+    const ac = actualSheets.values.get(path) ??
+      canonicalizeZipEntry(path, a.entries![path]!, volatile, optionalPaths, a.entries);
+    if (path === 'xl/sharedStrings.xml' &&
+        JSON.stringify(expectedSheets.strings) !== JSON.stringify(actualSheets.strings)) {
+      return { equal: false, diff: `zip entry ${path} differs in shared string values` };
+    }
     if (ec !== ac) {
       return {
         equal: false,
@@ -292,6 +297,33 @@ export function canonicalizeWorkbookRelsXml(
   return de.outerHTML;
 }
 
+/** Archive comparison can inspect worksheet roots, unlike standalone path dispatch.
+ * Include workbook targets even when the part does not have an XML extension. */
+function resolveWorksheets(entries: Readonly<Record<string, Uint8Array>>) {
+  const targets = new Set<string>();
+  parseWorkbookRelTargets(entries['xl/_rels/workbook.xml.rels'], targets);
+  const values = new Map<string, string>();
+  const strings = parseXlsxSharedStrings(entries['xl/sharedStrings.xml']);
+  const decoder = new TextDecoder();
+  let unresolved = false;
+  for (const path of Object.keys(entries)) {
+    if (!targets.has(path) && !path.endsWith('.xml')) continue;
+    const raw = decoder.decode(entries[path]);
+    if (!raw.includes('worksheet')) continue;
+    const doc = new DOMParser().parseFromString(raw, 'text/xml');
+    const root = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
+    if (!root || xmlLocalName(root.nodeName) !== 'worksheet') continue;
+    targets.delete(path);
+    const sheet = normalizeWorksheet(root, strings);
+    unresolved ||= sheet.unresolved;
+    // An invalid reference cannot be confused with resolved text, even empty text.
+    values.set(path, sheet.unresolved ? `unresolved:${raw}` : sheet.xml);
+  }
+  // DOM normalization trims text. Keep the exact strings alongside the XML when
+  // the kernel requires a table comparison, including significant spaces.
+  return { values, strings, complete: values.size > 0 && targets.size === 0 && !unresolved };
+}
+
 /** Drop SheetJS vs legacy worksheet scaffolding and normalize string cells. */
 export function canonicalizeXlsxWorksheetXml(
   raw: string,
@@ -301,6 +333,11 @@ export function canonicalizeXlsxWorksheetXml(
   const doc = new DOMParser().parseFromString(raw, 'text/xml');
   const de = (doc as unknown as { documentElement: DomElementWithAttrs | null }).documentElement;
   if (!de) throw new HtmlParseError('linkedom could not parse xml as a rooted document');
+  return normalizeWorksheet(de, sharedStrings).xml;
+}
+
+function normalizeWorksheet(de: DomElementWithAttrs, sharedStrings: readonly string[]) {
+  let unresolved = false;
   const toRemove: DomElementWithAttrs[] = [];
   const preservedStrings: Array<[DomElementWithAttrs, string]> = [];
   walk(de, (el) => {
@@ -325,7 +362,10 @@ export function canonicalizeXlsxWorksheetXml(
     if (name !== 'c' && !name.endsWith(':c')) return;
     const t = el.getAttribute('t');
     const vEl = firstChildElement(el, 'v');
-    if (!vEl) return;
+    if (!vEl) {
+      unresolved ||= t === 's';
+      return;
+    }
     const kind: CellTypeKind =
       t === null
         ? { $: 'CtkAbsent' }
@@ -337,8 +377,15 @@ export function canonicalizeXlsxWorksheetXml(
               ? { $: 'CtkDirectString' }
               : { $: 'CtkOther' };
     if (t === 's') {
-      const idx = Number.parseInt(textContent(vEl), 10);
-      setTextContent(vEl, sharedStrings[idx] ?? '');
+      const index = textContent(vEl).trim();
+      const value = /^\d+$/.test(index) ? sharedStrings[Number(index)] : undefined;
+      if (value === undefined) {
+        unresolved = true;
+        el.setAttribute('t', `unresolved:${index}`);
+        setTextContent(vEl, '');
+        return;
+      }
+      setTextContent(vEl, value);
     }
     const act = xlsxPolicyKernel.cell_type_action(kind);
     if (act.$ === 'CtaString') {
@@ -357,7 +404,7 @@ export function canonicalizeXlsxWorksheetXml(
   for (const [vEl, rawValue] of preservedStrings) {
     setTextContent(vEl, rawValue);
   }
-  return de.outerHTML;
+  return { xml: de.outerHTML, unresolved };
 }
 
 /** Normalize workbook metadata and resolve worksheet r:id links against workbook rels. */
@@ -586,6 +633,7 @@ function extractSharedStringText(si: DomElementWithAttrs): string {
 
 function parseWorkbookRelTargets(
   bytes: Uint8Array | undefined,
+  worksheets?: Set<string>,
 ): ReadonlyMap<string, string> | null {
   if (!bytes) return null;
   const text = new TextDecoder().decode(bytes);
@@ -598,6 +646,10 @@ function parseWorkbookRelTargets(
     if (xmlLocalName(el.nodeName) !== 'Relationship') return;
     const id = el.getAttribute('Id');
     const target = el.getAttribute('Target');
+    if (target && el.getAttribute('Type')?.split('/').pop() === 'worksheet') {
+      const base = 'https://archive.invalid/xl/workbook.xml';
+      worksheets?.add(URL.canParse(target, base) ? new URL(target, base).pathname.slice(1) : target);
+    }
     if (id && target) {
       map.set(id, target.replace(/^\/?(?:xl\/)?/, ''));
     }

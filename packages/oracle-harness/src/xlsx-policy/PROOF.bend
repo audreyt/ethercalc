@@ -27,3 +27,6 @@ def L.optional_actual_only_skipped(): {==}
 def L.required_both_sides_compare(): {==}
 def L.required_expected_only_is_missing_diff(): {==}
 def L.required_actual_only_is_missing_diff(): {==}
+def L.incomplete_expected_requires_table(): {==}
+def L.incomplete_actual_requires_table(): {==}
+def L.both_complete_allow_resolution(): {==}

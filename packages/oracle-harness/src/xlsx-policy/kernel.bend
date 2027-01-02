@@ -158,3 +158,14 @@ def probe_entry_compare(+kind_code: Nat, in_e: Bool, in_a: Bool) -> Nat:
     choose_ek(Nat.is_eq(kind_code, 0n), EkRequired{},
       choose_ek(Nat.is_eq(kind_code, 1n), EkOptionalOneSided{}, EkResolvedSharedStrings{})),
     in_e, in_a))
+
+def shared_table_kind(expected_complete: Bool, actual_complete: Bool) -> EntryKind:
+  match expected_complete:
+    case False{}: EkRequired{}
+    case True{}:
+      match actual_complete:
+        case False{}: EkRequired{}
+        case True{}: EkResolvedSharedStrings{}
+
+def probe_shared_table(expected_complete: Bool, actual_complete: Bool) -> Nat:
+  enc_ecd(entry_compare_decision(shared_table_kind(expected_complete, actual_complete), True{}, True{}))

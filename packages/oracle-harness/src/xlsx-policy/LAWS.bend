@@ -72,3 +72,12 @@ law required_expected_only_is_missing_diff:
 
 law required_actual_only_is_missing_diff:
   {K.entry_compare_decision(K.EkRequired{}, False{}, True{}) == K.EcdMissingDiff{} : K.EntryCompareDecision}
+
+law incomplete_expected_requires_table:
+  {K.shared_table_kind(False{}, True{}) == K.EkRequired{} : K.EntryKind}
+
+law incomplete_actual_requires_table:
+  {K.shared_table_kind(True{}, False{}) == K.EkRequired{} : K.EntryKind}
+
+law both_complete_allow_resolution:
+  {K.shared_table_kind(True{}, True{}) == K.EkResolvedSharedStrings{} : K.EntryKind}

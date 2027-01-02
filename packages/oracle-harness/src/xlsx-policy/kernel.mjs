@@ -347,6 +347,22 @@ function $probe_entry_compare(_kind_code_0, _in_e_0, _in_a_0) {
   return $enc_ecd($$entry_compare_decision($$choose_ek($$Nat_is_eq(_kind_code_0, 0), {$: "EkRequired"}, $$choose_ek($$Nat_is_eq(_kind_code_0, 1), {$: "EkOptionalOneSided"}, {$: "EkResolvedSharedStrings"})), _in_e_0, _in_a_0));
 }
 
+function $shared_table_kind(_expected_complete_0, _actual_complete_0) {
+  if (!_expected_complete_0) {
+    return {$: "EkRequired"};
+  } else {
+    if (!_actual_complete_0) {
+      return {$: "EkRequired"};
+    } else {
+      return {$: "EkResolvedSharedStrings"};
+    }
+  }
+}
+
+function $probe_shared_table(_expected_complete_0, _actual_complete_0) {
+  return $enc_ecd($$entry_compare_decision($$shared_table_kind(_expected_complete_0, _actual_complete_0), true, true));
+}
+
 function $Nat_is_eq(_a_0, _b_0) {
   return $Cmp_is_eq(cmp_new(_a_0, _b_0));
 }
@@ -366,7 +382,8 @@ const $$sheet_link_action = $sheet_link_action;
 const $$choose_ctk = $choose_ctk;
 const $$cell_type_action = $cell_type_action;
 const $$choose_ek = $choose_ek;
-const $$entry_compare_decision = $entry_compare_decision;export default {
+const $$entry_compare_decision = $entry_compare_decision;
+const $$shared_table_kind = $shared_table_kind;export default {
   "date1904_action": run_lib((a0) => run_loop($date1904_action(a0)), 1),
   "sheet_link_action": run_lib((a0,a1,a2) => run_loop($sheet_link_action(a0,a1,a2)), 3),
   "cell_type_action": run_lib((a0) => run_loop($cell_type_action(a0)), 1),
@@ -384,4 +401,6 @@ const $$entry_compare_decision = $entry_compare_decision;export default {
   "probe_cell_type": run_lib((a0) => run_loop($probe_cell_type(nat_in(a0))), 1),
   "probe_preserve_spaces": run_lib((a0) => run_loop($probe_preserve_spaces(nat_in(a0))), 1),
   "probe_entry_compare": run_lib((a0,a1,a2) => run_loop($probe_entry_compare(nat_in(a0),a1,a2)), 3),
+  "shared_table_kind": run_lib((a0,a1) => run_loop($shared_table_kind(a0,a1)), 2),
+  "probe_shared_table": run_lib((a0,a1) => run_loop($probe_shared_table(a0,a1)), 2),
 };

@@ -637,3 +637,64 @@ it('does not let an extra cell attribute make a number compare equal to text', (
   const sheet = (attrs: string) => canonicalizeXlsxWorksheetXml(`<worksheet><c ${attrs}><v>1</v></c></worksheet>`);
   expect(sheet('data-ec-string="1"')).not.toBe(sheet('t="str"'));
 });
+
+describe('shared string coverage', () => {
+  const book = (value: string, word?: string, path = 'xl/worksheets/sheet2.xml', type = 's') => {
+    const enc = (text: string) => new TextEncoder().encode(text);
+    const entries: Record<string, Uint8Array> = {
+      'xl/worksheets/sheet1.xml': enc('<worksheet/>'),
+      [path]: enc(`<worksheet><sheetData><row><c t="${type}"><v>${value}</v></c></row></sheetData></worksheet>`),
+    };
+    if (word !== undefined) entries['xl/sharedStrings.xml'] = enc(`<sst><si><t>${word}</t></si></sst>`);
+    return zipSync(entries);
+  };
+  const equal = (a: Uint8Array, b: Uint8Array) =>
+    compareZipArchives(a, b, VOLATILE_XLSX_DOCPROPS, OPTIONAL_XLSX_ZIP_ENTRIES).equal;
+  it.each(['xl/worksheets/data.xml', 'xl/custom/data.xml'])('resolves %s alongside sheet1', (path) => {
+    expect(equal(book('0', 'red', path), book('0', 'blue', path))).toBe(false);
+    expect(equal(book('0', 'red', path), book('red', undefined, path, 'str'))).toBe(true);
+  });
+  it('keeps invalid indices distinct and compares the unresolved table', () => {
+    expect(equal(book('1', 'red'), book('2', 'red'))).toBe(false);
+    expect(equal(book('1', 'red'), book('1', 'blue'))).toBe(false);
+    expect(equal(book('0x', 'red'), book('0', 'red'))).toBe(false);
+    expect(equal(book('1', 'red'), book('1', 'red'))).toBe(true);
+  });
+  it('does not collapse missing tables into empty strings', () => {
+    expect(equal(book('0'), book('1'))).toBe(false);
+    expect(equal(book('0'), book('0', ''))).toBe(false);
+    expect(equal(book('0'), book('0', 'red'))).toBe(false);
+    expect(equal(book('0'), book('0'))).toBe(true);
+  });
+});
+
+it('uses relative worksheet relationships even for nonstandard part extensions', () => {
+  const archive = (cell: string, word: string) => {
+    const enc = (xml: string) => new TextEncoder().encode(xml);
+    return zipSync({
+      'xl/worksheets/sheet1.xml': enc('<worksheet/>'),
+      'xl/_rels/workbook.xml.rels': enc('<Relationships><Relationship Type="urn:example/worksheet" Id="a" Target="../custom/tab.part"/></Relationships>'),
+      'custom/tab.part': enc(`<worksheet>${cell}</worksheet>`),
+      'xl/sharedStrings.xml': enc(`<sst><si><t>${word}</t></si></sst>`),
+    });
+  };
+  const compare = (a: Uint8Array, b: Uint8Array) =>
+    compareZipArchives(a, b, VOLATILE_XLSX_DOCPROPS, OPTIONAL_XLSX_ZIP_ENTRIES).equal;
+  const ref = '<c t="s"><v>0</v></c>';
+  expect(compare(archive(ref, 'red'), archive(ref, 'blue'))).toBe(false);
+  expect(compare(archive(ref, 'red'), archive('<c t="str"><v>red</v></c>', 'blue'))).toBe(true);
+  expect(compare(archive('<c t="s"/>', 'red'), archive('<c t="s"/>', 'blue'))).toBe(false);
+  expect(compare(archive('<c t="s"/>', 'red'), archive('<c t="s"/>', ' red '))).toBe(false);
+});
+
+it('requires the table for an unreadable worksheet target', () => {
+  const archive = (word: string) => {
+    const enc = (xml: string) => new TextEncoder().encode(xml);
+    return zipSync({
+      'xl/worksheets/sheet1.xml': enc('<worksheet/>'),
+      'xl/_rels/workbook.xml.rels': enc('<Relationships><Relationship Type="worksheet" Id="a" Target="http://["/></Relationships>'),
+      'xl/sharedStrings.xml': enc(`<sst><si><t>${word}</t></si></sst>`),
+    });
+  };
+  expect(compareZipArchives(archive('red'), archive('blue'), {}, OPTIONAL_XLSX_ZIP_ENTRIES).equal).toBe(false);
+});
