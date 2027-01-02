@@ -1705,3 +1705,23 @@ describe('graph help rendering with a real document', () => {
     expect(redraws).toEqual([[false, false]]);
   });
 });
+
+describe('finite extremes in canvas arithmetic', () => {
+  for (const magnitude of [Number.MAX_VALUE, Number.MIN_VALUE]) {
+    const pair = [magnitude, -magnitude];
+    for (const [type, canvas, primitive] of [
+      ['horizontalbar', 'myBarCanvas', 'fillRect'],
+      ['verticalbar', 'myBarCanvas', 'fillRect'],
+      ['piechart', 'myCanvas', 'arc'],
+      ['linechart', 'myLineCanvas', 'lineTo'],
+      ['scatterchart', 'myScatterCanvas', 'arc'],
+    ] as const) {
+      it(`${type} preserves proportions at ${magnitude}`, () => {
+        const geometry = (values: number[]) => drawSeries(type, canvas, values).filter(([name]) => name === primitive);
+        const reference = geometry([1, -1]);
+        expect(reference.length).toBeGreaterThan(0);
+        expect(geometry(pair)).toEqual(reference);
+      });
+    }
+  }
+});

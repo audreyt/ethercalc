@@ -472,6 +472,13 @@ function collectValues(
   return { values, labels, byrow, nitems };
 }
 
+/** Change units by a power of two before summing or fitting finite values.
+ * Avoid overflow in spans and reciprocals without rounding ordinary values. */
+function chartUnit(values: readonly number[]): number {
+  const peak = values.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  return 2 ** Math.min(1023, Math.floor(Math.log2(peak || 1)));
+}
+
 function signOf(value: number): ValueSign {
   return { $: value < 0 ? 'VsNeg' : value > 0 ? 'VsPos' : 'VsZero' };
 }
@@ -509,7 +516,9 @@ function drawVerticalBar(host: GraphHost, palette: Palette): GraphDrawFn {
       renderGraphHelp(host, gview, `This is the help text for graph type: ${display}.`);
       return;
     }
-    const { values, labels } = collectValues(host, spreadsheet, range);
+    const { values: raw, labels } = collectValues(host, spreadsheet, range);
+    const unit = chartUnit(raw);
+    const values = raw.map((v) => v / unit);
     let maxval: number | null = null;
     let minval: number | null = null;
     for (const v of values) {
@@ -555,7 +564,9 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
       renderGraphHelp(host, gview, 'Horizontal bar help.');
       return;
     }
-    const { values, labels } = collectValues(host, spreadsheet, range);
+    const { values: raw, labels } = collectValues(host, spreadsheet, range);
+    const unit = chartUnit(raw);
+    const values = raw.map((v) => v / unit);
     gview.innerHTML = '<canvas id="myBarCanvas" width="500px" height="400px" style="border:1px solid black;"></canvas>';
     const canv = host.doc.getElementById('myBarCanvas') as HTMLCanvasElement | null;
     if (!canv) return;
@@ -601,7 +612,7 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
       const barY = layoutMode.$ === 'SmLegacy' ? i * legacyStep : (i * canv.height) / values.length;
       const barH = layoutMode.$ === 'SmLegacy' ? legacyStep : canv.height / values.length;
       const v = values[i]!;
-      const place = graphLayoutKernel.bar_placement(regime, signOf(v));
+      const place = graphLayoutKernel.bar_placement(regime, signOf(raw[i]!));
       let barX = zeroX;
       let barW = 0;
       if (place.$ === 'BpRightOfZero') {
@@ -622,7 +633,9 @@ function drawHorizontalBar(host: GraphHost, palette: Palette): GraphDrawFn {
 function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
   return (spreadsheet, range, gview) => {
     if (!range) return;
-    const { values, labels } = collectValues(host, spreadsheet, range);
+    const { values: raw, labels } = collectValues(host, spreadsheet, range);
+    const unit = chartUnit(raw);
+    const values = raw.map((v) => v / unit);
     // Slices show size, as in Excel: signed ones would overlap or turn backwards.
     const total = values.reduce((sum, v) => sum + Math.abs(v), 0);
     gview.innerHTML = '<canvas id="myCanvas" width="500px" height="400px"></canvas>';
@@ -637,7 +650,7 @@ function drawPieChart(host: GraphHost, palette: Palette): GraphDrawFn {
     let last = 0;
     for (let i = 0; i < values.length; i++) {
       const v = values[i]!;
-      if (!graphLayoutKernel.pie_slice(signOf(v))) continue;
+      if (!graphLayoutKernel.pie_slice(signOf(raw[i]!))) continue;
       ctx.beginPath();
       ctx.moveTo(centerX, centerY);
       ctx.fillStyle = palette.getDrawColor();
@@ -671,8 +684,9 @@ function plotHeights(
   const top = 20;
   const bottom = canv.height - 20;
   const plotScale = graphLayoutKernel.plot_scale(low < 0, high > bottom);
-  const yScale = plotScale.$ === 'PsFitted' ? (bottom - top) / (high - low) : 1;
-  const zeroY = bottom + low * yScale;
+  const unit = plotScale.$ === 'PsFitted' ? chartUnit(values) : 1;
+  const yScale = plotScale.$ === 'PsFitted' ? (bottom - top) / (high / unit - low / unit) : 1;
+  const zeroY = bottom + (low / unit) * yScale;
   if (graphLayoutKernel.show_zero_axis(graphLayoutKernel.axis_regime(low < 0, high > 0))) {
     ctx.strokeStyle = '#000';
     ctx.beginPath();
@@ -680,7 +694,7 @@ function plotHeights(
     ctx.lineTo(canv.width - 20, zeroY);
     ctx.stroke();
   }
-  return values.map((v) => zeroY - v * yScale);
+  return values.map((v) => zeroY - (v / unit) * yScale);
 }
 
 function drawLineChart(host: GraphHost, palette: Palette): GraphDrawFn {
