@@ -167,13 +167,13 @@ function sheetReferenceRewriter(
   priorGrowth: number,
   byteLimit: number,
   inSave = false,
-): (body: string) => string {
+): (body: string, serialize?: (text: string) => string) => string {
   if (sheetNames.length === 0) return (body) => body;
   const targetOf = lookupByComparison(
     sheetNames.map((name, offset) => [name, `'${room}.${firstIndex + offset}'!`]),
   );
   let growth = priorGrowth;
-  return (body) => {
+  return (body, serialize = (text) => text) => {
     const pieces: string[] = [];
     let copied = body.length;
     // Keep main's reverse growth accounting. In a save, reset quote state
@@ -211,7 +211,7 @@ function sheetReferenceRewriter(
         bang = body.lastIndexOf('!', bang - 1);
         continue;
       }
-      growth += utf8Bytes(target) - utf8Bytes(body.slice(start, bang + 1));
+      growth += utf8Bytes(serialize(target)) - utf8Bytes(serialize(body.slice(start, bang + 1)));
       if (growth > byteLimit) {
         throw new ImportArchiveTooLargeError(utf8Bytes(body) + growth, byteLimit);
       }

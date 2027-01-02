@@ -2,11 +2,11 @@
 import { loadSocialCalc } from "@ethercalc/socialcalc-headless";
 import fields from "./save-fields/kernel.mjs";
 
-type Rewrite = (expression: string) => string;
+type Rewrite = (expression: string, serialize: (text: string) => string) => string;
 
 // DecodeRule accepts JSON objects. Locate top-level string values without
 // serializing the object again: even whitespace and message escapes matter.
-function validation(text: string, rewrite: Rewrite): string {
+function validation(text: string, rewrite: Rewrite, encode: (text: string) => string): string {
   let rule;
   try {
     rule = JSON.parse(text);
@@ -33,7 +33,7 @@ function validation(text: string, rewrite: Rewrite): string {
         ? rule.kind === "custom"
         : rule.kind !== "custom" && rule.kind !== "list" && value.startsWith("=");
     if (!fields.rewrite(tag, enabled)) return token;
-    const next = rewrite(value);
+    const next = rewrite(value, (s) => encode(JSON.stringify(s)));
     return next === value ? token : JSON.stringify(next);
   });
 }
@@ -47,6 +47,7 @@ const widths = new Map([
 ]);
 export function rewriteSave(body: string, rewrite: Rewrite): string {
   const sc = loadSocialCalc();
+  const encode = (text: string) => sc.encodeForSave(text) as string;
   const lines = body.split("\n");
   // Keep reverse growth checks across records and across fields of one cell.
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -70,8 +71,8 @@ export function rewriteSave(body: string, rewrite: Rewrite): string {
       const raw = parts[at];
       if (!raw) continue;
       const value = sc.decodeFromSave(raw) as string;
-      const next = isRule ? validation(value, rewrite) : rewrite(value);
-      if (next !== value) parts[at] = sc.encodeForSave(next) as string;
+      const next = isRule ? validation(value, rewrite, encode) : rewrite(value, encode);
+      if (next !== value) parts[at] = encode(next);
     }
     lines[i] = parts.join(":") + end;
   }

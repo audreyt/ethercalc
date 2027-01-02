@@ -75,3 +75,9 @@ it("keeps blank, truncated and non-formula records untouched", () => {
     ).toEqual([raw]);
   }
 });
+it("accounts for the original serialized width of escaped sheet names", () => {
+  const save = "cell:A1:vtf:n:1:'a\\cb'!A1";
+  expect(rewriteSheetReferences(save, ["a:b"], "book", 1, 0, 2)).toBe(
+    "cell:A1:vtf:n:1:'book.1'!A1",
+  );
+});
