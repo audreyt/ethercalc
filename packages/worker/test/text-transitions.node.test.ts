@@ -1,7 +1,14 @@
+// not Bend: compares the shipped text scanner with independent readers.
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import { core as raw } from '#sheet-core';
 import { core, type CountStep } from '../src/lib/sheet-core.ts';
-import { enforceTextImportLimits, type TextImportLimits } from '../src/lib/multi-sheet-import.ts';
+import { MAX_SHEET_CELLS } from '../src/lib/command-limits.ts';
+import {
+  DEFAULT_TEXT_IMPORT_LIMITS,
+  enforceTextImportLimits,
+  type TextImportLimits,
+} from '../src/lib/multi-sheet-import.ts';
+import { parseCSV } from '../src/lib/csv-parse.ts';
 import { ImportArchiveTooLargeError, ImportDimensionsTooLargeError } from '../src/lib/xlsx-import.ts';
 
 // Real kernel functions, copied so one transition at a time can be faulted.
@@ -163,6 +170,38 @@ describe('text import transitions', () => {
     expect(outcome(bytes('"""\r\nx'), 'csv', { ...unlimited, maxRows: 1 })).toBe('ok');
     expect(outcome(bytes('""""\r\nx'), 'csv', { ...unlimited, maxRows: 1 })).toBe('grid 2x1');
     expect(outcome(bytes('a\r\n\r\nb,c'), 'csv', { ...unlimited, maxCells: 5 })).toBe('grid 3x2');
+  });
+
+  it('counts the rows and columns that a TSV import builds', () => {
+    const least = (text: string, limit: 'maxRows' | 'maxCols'): number => {
+      let n = 0;
+      while (outcome(bytes(text), 'tsv', { ...unlimited, [limit]: n }) !== 'ok') n++;
+      return n;
+    };
+    const read = (text: string): string[][] => parseCSV(text.replace(/\r\n?/g, '\n'), '\t');
+    let texts = [''];
+    for (let i = 0; i < 4; i++) {
+      texts = texts.flatMap((text) => ['"', '\t', '\r', '\n', 'x'].map((ch) => text + ch));
+      for (const text of texts) {
+        const grid = read(text);
+        // A lone opening quote at the very end is counted, though it imports nothing.
+        const rows = text.endsWith('"') ? read(`${text}"`).length : grid.length;
+        const cols = Math.max(0, ...read(rows > grid.length ? `${text}"` : text).map((row) => row.length));
+        for (const input of [text, `\ufeff${text}`]) {
+          expect([least(input, 'maxRows'), least(input, 'maxCols')], JSON.stringify(input)).toEqual([rows, cols]);
+        }
+      }
+    }
+  });
+
+  it('refuses a TSV whose stray quotes hide more cells than a sheet can hold', () => {
+    const rows = 'v\n'.repeat(MAX_SHEET_CELLS);
+    for (const start of ['12" monitor\n', 'a\t12"\n', '"a\n"\t1\n', '\ufeff"a\n"\t1\n']) {
+      expect(() => enforceTextImportLimits(bytes(start + rows), 'tsv'), JSON.stringify(start)).toThrow(
+        ImportDimensionsTooLargeError,
+      );
+    }
+    expect(outcome(bytes(`12" monitor\n${'v\n'.repeat(MAX_SHEET_CELLS - 1)}`), 'tsv', DEFAULT_TEXT_IMPORT_LIMITS)).toBe('ok');
   });
 
   it('rejects invalid tags and counts before i32 narrowing', () => {

@@ -1,3 +1,4 @@
+// not Bend: tests of the CSV and TSV reader.
 import { describe, it, expect } from 'vite-plus/test';
 
 import { parseCSV } from '../src/lib/csv-parse.ts';
@@ -127,5 +128,14 @@ describe('parseCSV', () => {
       ['1', '2'],
       ['3', '4'],
     ]);
+  });
+
+  it('preserves a trailing quoted empty row without a final newline', () => {
+    expect(parseCSV('')).toEqual([]);
+    expect(parseCSV('""')).toEqual([['']]);
+    expect(parseCSV('""\n')).toEqual([['']]);
+    expect(parseCSV('a\n""')).toEqual([['a'], ['']]);
+    expect(parseCSV('a\n')).toEqual([['a']]);
+    expect(parseCSV('Taipei, Taiwan\tEast', '\t')).toEqual([['Taipei, Taiwan', 'East']]);
   });
 });

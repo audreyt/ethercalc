@@ -1,3 +1,5 @@
+// not Bend: workbook and save I/O, bounds enforced through generated kernels.
+import bounds, { type FormulaState } from './import-bounds/kernel.mjs';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 import { newSocialCalcNamespace, withSharedRecalcBudget } from '@ethercalc/socialcalc-headless';
 import * as XLSX from '@e965/xlsx';
@@ -155,6 +157,7 @@ function sheetReferenceRewriter(
   firstIndex: number,
   priorGrowth: number,
   byteLimit: number,
+  inSave = false,
 ): (body: string) => string {
   if (sheetNames.length === 0) return (body) => body;
   const targetOf = lookupByComparison(
@@ -164,16 +167,25 @@ function sheetReferenceRewriter(
   return (body) => {
     const pieces: string[] = [];
     let copied = body.length;
-    // Formula strings can themselves contain text like Prices!A1. Mark
-    // quoted spans once instead of rescanning the prefix at each bang.
-    // A bang *following* a quoted sheet name remains a reference operator.
-    const quoted = new Uint8Array(body.length);
-    for (const m of body.matchAll(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g)) {
-      quoted.fill(1, m.index, m.index + m[0].length);
+    // Keep main's reverse growth accounting. In a save, reset quote state
+    // at field boundaries; in workbook formulas even colons can be literal.
+    const operators = new Uint8Array(body.length);
+    let state: FormulaState = { $: 'FsCode' };
+    const special = /["'!:\r\n]/g;
+    while (special.test(body)) {
+      const at = special.lastIndex - 1;
+      const ch = bounds.formula_char(body.charCodeAt(at));
+      const same = body[at] === body[at + 1];
+      const action = bounds.formula_action(state, ch, same, body[at + 1] === '!');
+      if (action.$ === 'FaSkipEscaped') special.lastIndex++;
+      if (bounds.is_rewrite(action)) {
+        operators[action.$ === 'FaRewriteQuoted' ? at + 1 : at] = 1;
+      }
+      state = bounds.formula_next_state(state, ch, same, inSave);
     }
     let bang = body.lastIndexOf('!');
     while (bang > 0) {
-      if (quoted[bang]) {
+      if (!operators[bang]) {
         bang = body.lastIndexOf('!', bang - 1);
         continue;
       }
@@ -214,7 +226,7 @@ export function rewriteSheetReferences(
   priorGrowth = 0,
   byteLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string {
-  return sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit)(body);
+  return sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit, true)(body);
 }
 
 function workbookSheetsToSaves(
