@@ -2,7 +2,7 @@
 import { MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
 
 import importBoundsKernel from './import-bounds/kernel.mjs';
-import sheetTitleKernel, { type Taken } from './sheet-title/kernel.mjs';
+import sheetTitleKernel from './sheet-title/kernel.mjs';
 
 /** At most `budget` UTF-16 units of `text`, never ending inside a surrogate pair. */
 export function cutText(text: string, budget: number): string {
@@ -33,11 +33,18 @@ export function allocateSheetTitles(
     };
     // Numbered candidates all differ, but one can equal a long plain title. So
     // the used titles take `used.size + 1` of these at most, and one is free.
-    let taken: Taken = { $: 'Nil' };
-    for (let at = used.size + 1; at >= 0; at--) {
-      taken = { $: 'Con', head: used.has(candidate(at).toLowerCase()), tail: taken };
-    }
-    const title = candidate(sheetTitleKernel.first_free(taken));
+    // Feed one candidate at a time: first_free on a singleton returns
+    // zero to take it, or one to advance. Never construct the unused tail.
+    let at = 0;
+    let title: string;
+    do {
+      title = candidate(at);
+      const advance = sheetTitleKernel.first_free({
+        $: 'Con', head: used.has(title.toLowerCase()), tail: { $: 'Nil' },
+      });
+      if (!advance) break;
+      at += advance;
+    } while (at <= used.size + 1);
     used.add(title.toLowerCase());
     return title;
   });
