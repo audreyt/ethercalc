@@ -3,7 +3,7 @@ var readl10nfile = function(data) {
         SocialCalc.Constants[k] = data[k];
     }
 }
-$.ajax({url: ("./l10n/" + navigator.language + ".json").replace(/de-\w+/, 'de').replace(/zh-Hant/i, 'zh-TW').replace(/fr-\w+/, 'fr').replace(/en-\w+/, 'en'),
+$.ajax({url: ("./l10n/" + navigator.language + ".json").replace(/de-\w+/, 'de').replace(/zh-Hant/i, 'zh-TW').replace(/fr-\w+/, 'fr').replace(/sv-\w+/, 'sv').replace(/en-\w+/, 'en'),
         async: false,
         success: function(data){readl10nfile(data)},
         error: function() {
