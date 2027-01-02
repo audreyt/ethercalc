@@ -194,13 +194,17 @@ describe('text import transitions', () => {
     }
   });
 
-  it('refuses a TSV whose stray quotes hide more cells than a sheet can hold', () => {
-    const rows = 'v\n'.repeat(MAX_SHEET_CELLS);
-    for (const start of ['12" monitor\n', 'a\t12"\n', '"a\n"\t1\n', '\ufeff"a\n"\t1\n']) {
-      expect(() => enforceTextImportLimits(bytes(start + rows), 'tsv'), JSON.stringify(start)).toThrow(
+  // One scan of a full sheet per test: mutation instrumentation makes each slow.
+  it.each(['12" monitor\n', 'a\t12"\n', '"a\n"\t1\n', '\ufeff"a\n"\t1\n'])(
+    'refuses a TSV whose stray quotes hide more cells than a sheet can hold: %j',
+    (start) => {
+      expect(() => enforceTextImportLimits(bytes(start + 'v\n'.repeat(MAX_SHEET_CELLS)), 'tsv')).toThrow(
         ImportDimensionsTooLargeError,
       );
-    }
+    },
+  );
+
+  it('accepts a TSV with a stray quote that exactly fills a sheet', () => {
     expect(outcome(bytes(`12" monitor\n${'v\n'.repeat(MAX_SHEET_CELLS - 1)}`), 'tsv', DEFAULT_TEXT_IMPORT_LIMITS)).toBe('ok');
   });
 
