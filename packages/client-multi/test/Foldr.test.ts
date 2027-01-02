@@ -1228,3 +1228,10 @@ it('does not mount a 257th sheet when a refresh fills the strip during Add', asy
   expect(f.size()).toBe(MAX_MULTI_SHEETS);
   expect(added).toBe(false);
 });
+
+it('reads TOC rows without slicing the whole input', () => {
+  const body = [[], [], ['/book.1', 'old'], [], ['/book.1', 'new']];
+  const slice = vi.spyOn(body, 'slice');
+  expect(parseTocBody(body, 'book')).toEqual([{ link: '/book.1', title: 'new', row: 5 }]);
+  expect(slice).not.toHaveBeenCalled();
+});

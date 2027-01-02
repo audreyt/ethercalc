@@ -443,10 +443,11 @@ export function parseTocBody(body: unknown, workbook: string): FoldrRow[] {
   if (!Array.isArray(body)) return [];
   const rows: FoldrRow[] = [];
   const tabs = new Map<string, number>();
-  (body.slice(1) as unknown[]).forEach((raw, idx) => {
+  for (let i = 1; i < body.length; i++) {
+    const raw: unknown = body[i];
     const [cellA, cellB] = Array.isArray(raw) ? (raw as unknown[]) : [];
     const link = typeof cellA === 'string' ? cellA : '';
-    const title = (typeof cellB === 'string' && cellB) || `Sheet${idx + 1}`;
+    const title = (typeof cellB === 'string' && cellB) || `Sheet${i}`;
     const tab = tabs.get(link) ?? rows.length;
     const step = tabStripKernel.row_step(
       isWorkbookChildLink(link, workbook),
@@ -454,10 +455,10 @@ export function parseTocBody(body: unknown, workbook: string): FoldrRow[] {
       rows.length,
       MAX_MULTI_SHEETS,
     );
-    if (step.$ === 'RsSkip') return;
+    if (step.$ === 'RsSkip') continue;
     tabs.set(link, tab);
-    rows[tab] = { link, title: title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH), row: idx + 2 };
-  });
+    rows[tab] = { link, title: title.slice(0, MAX_MULTI_SHEET_TITLE_LENGTH), row: i + 1 };
+  }
   return rows;
 }
 
