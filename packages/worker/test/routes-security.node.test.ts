@@ -566,7 +566,7 @@ describe("multi-sheet import — write verdict gating", () => {
       return new Response("unexpected DO call", { status: 500 });
     });
     // 40 KB uploaded; each `a!` would become the 2,005-character `'rrr….1'!`.
-    const upload = `version:1.5\ncell:A1:t:${"a!".repeat(20_000)}\nsheet:c:1:r:1\n`;
+    const upload = `version:1.5\ncell:A1:vtf:n:1:${"a!".repeat(20_000)}\nsheet:c:1:r:1\n`;
     const post = (title: string): Promise<Response> =>
       Promise.resolve(
         buildApp().fetch(

@@ -1,4 +1,5 @@
 // not Bend: workbook and save I/O, bounds enforced through generated kernels.
+import { rewriteSave } from './save-references.ts';
 import { allocateSheetTitles, cutText } from './sheet-title.ts';
 import bounds, { type FormulaState } from './import-bounds/kernel.mjs';
 import { MAX_MULTI_SHEETS, MAX_MULTI_SHEET_TITLE_LENGTH } from '@ethercalc/shared';
@@ -210,9 +211,9 @@ function sheetReferenceRewriter(
         bang = body.lastIndexOf('!', bang - 1);
         continue;
       }
-      growth += target.length - (bang + 1 - start);
+      growth += utf8Bytes(target) - utf8Bytes(body.slice(start, bang + 1));
       if (growth > byteLimit) {
-        throw new ImportArchiveTooLargeError(body.length + growth, byteLimit);
+        throw new ImportArchiveTooLargeError(utf8Bytes(body) + growth, byteLimit);
       }
       pieces.push(body.slice(bang + 1, copied), target);
       copied = start;
@@ -234,7 +235,11 @@ export function rewriteSheetReferences(
   priorGrowth = 0,
   byteLimit = MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES,
 ): string {
-  return sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit, true)(body);
+  // The exported helper also accepts standalone formula fragments. Uploads
+  // always go through rewriteSave, including saves with no formula records.
+  const save = /^(?:cell|name|condfmt|version|sheet|chart|pivot|autofilter|autofiltercol|table):/m.test(body);
+  const rewrite = sheetReferenceRewriter(sheetNames, room, firstIndex, priorGrowth, byteLimit, !save);
+  return save ? rewriteSave(body, rewrite) : rewrite(body);
 }
 
 function workbookSheetsToSaves(
@@ -516,7 +521,7 @@ export function prepareAppendImportPlan(
       materializeSaves(room: string, firstIndex: number, isPrivate = false): readonly string[] {
         if (fmt === 'socialcalc') {
           const body = new TextDecoder('utf-8').decode(bytes);
-          const save = rewriteSheetReferences(body, referenceNames, room, firstIndex, 0, textLimit);
+          const save = rewriteSave(body, sheetReferenceRewriter(referenceNames, room, firstIndex, 0, textLimit));
           return [isPrivate ? dropSheetReferences(save, `${room}.${firstIndex}`) : save];
         }
         const text = new TextDecoder('utf-8').decode(bytes);

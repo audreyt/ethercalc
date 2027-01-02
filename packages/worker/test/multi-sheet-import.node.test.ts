@@ -989,7 +989,7 @@ describe('prepareAppendImportPlan', () => {
     const byteLimit = 500;
     const room = 'r'.repeat(60);
     const body = new TextEncoder().encode(
-      `version:1.5\ncell:A1:t:${'a!'.repeat(10)}\nsheet:c:1:r:1\n`,
+      `version:1.5\ncell:A1:vtf:n:1:${'a!'.repeat(10)}\nsheet:c:1:r:1\n`,
     );
     const over = (): readonly string[] =>
       prepareAppendImportPlan(body, 'socialcalc', 'a', undefined, byteLimit).materializeSaves(room, 1);

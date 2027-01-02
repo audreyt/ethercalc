@@ -1,0 +1,5 @@
+{"format":"b2r-mutations-v1","mutations":[
+{"name":"rewrite ordinary text","find":"case 0n: False{}","replace":"case 0n: True{}","expect":{"law":"opaque_data_disabled"}},
+{"name":"ignore vtf","find":"case 0n: True{}","replace":"case 0n: False{}","expect":{"law":"cell_formula_disabled"}},
+{"name":"ignore rule discriminator","find":"case 1n+b: enabled","replace":"case 1n+b: True{}","expect":{"law":"defined_name_disabled"}}
+]}

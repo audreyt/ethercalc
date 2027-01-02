@@ -1,0 +1,98 @@
+[
+  {
+    "fn": "rewrite",
+    "args": [
+      0,
+      false
+    ],
+    "expected": false
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      0,
+      true
+    ],
+    "expected": false
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      1,
+      false
+    ],
+    "expected": true
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      1,
+      true
+    ],
+    "expected": true
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      2,
+      false
+    ],
+    "expected": false
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      2,
+      true
+    ],
+    "expected": true
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      3,
+      false
+    ],
+    "expected": false
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      3,
+      true
+    ],
+    "expected": true
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      4,
+      false
+    ],
+    "expected": false
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      4,
+      true
+    ],
+    "expected": true
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      5,
+      false
+    ],
+    "expected": false
+  },
+  {
+    "fn": "rewrite",
+    "args": [
+      5,
+      true
+    ],
+    "expected": true
+  }
+]
