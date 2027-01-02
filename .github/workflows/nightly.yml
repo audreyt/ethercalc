@@ -44,9 +44,11 @@ jobs:
   mutation:
     name: mutation (${{ matrix.package }})
     runs-on: ubuntu-latest
-    # Matches ci.yml#mutation-gate: worker mutates ~10.8k mutants and needs
-    # headroom above 30m on ubuntu-latest so it always finishes and reports a score.
-    timeout-minutes: 45
+    # Other packages finish in minutes and keep the 45-minute budget.
+    # Worker matches ci.yml#mutation-gate: the expanded ~16.6k-mutant suite
+    # took 2h50m on Actions, so it needs the same 330-minute job budget
+    # (under GitHub's 360-minute limit) to finish and report a score.
+    timeout-minutes: ${{ matrix.package == 'worker' && 330 || 45 }}
     permissions:
       contents: read
       issues: write
