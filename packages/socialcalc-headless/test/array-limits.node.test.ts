@@ -1,3 +1,4 @@
+// not Bend: Vitest observes the actual sheet cells and recalc diagnostics.
 import { describe, expect, it } from 'vite-plus/test';
 
 import { createSpreadsheet, HeadlessSpreadsheet, newSocialCalcNamespace } from '../src/index.js';
@@ -117,7 +118,10 @@ describe('ordinary array formulas', () => {
     const { sheet } = workbook('set A2 value n 5', 'set C1 formula SORT(A1:A3)');
     expect(sheet.cells).not.toHaveProperty('A1');
     expect(sheet.cells).not.toHaveProperty('A3');
-    expect(sheet.cells.C3!.datavalue).toBe(5);
+    // 3.4 sorts blanks last and preserves their type in the spill.
+    expect(sheet.cells.C1).toMatchObject({ datavalue: 5, valuetype: 'n' });
+    expect(sheet.cells.C2).toMatchObject({ datavalue: '', valuetype: 'b' });
+    expect(sheet.cells.C3).toMatchObject({ datavalue: '', valuetype: 'b' });
   });
 
   it('spills the largest array the engine allows', () => {

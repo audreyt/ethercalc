@@ -1,3 +1,4 @@
+// not Bend: bridge the upstream JS handlers to EtherCalc's literal FIND and SUBSTITUTE.
 // Text functions new in SocialCalc 3.3: TEXT, wildcard XMATCH/XLOOKUP and REGEX*.
 //
 // REGEXMATCH, REGEXEXTRACT and REGEXREPLACE accept LITERAL patterns only. A
@@ -11,7 +12,16 @@
 // Searches go through the FIND and SUBSTITUTE handlers, which formula-limits.ts
 // replaces with linear-time, budgeted ones.
 
-const REGEX_COMPILE = `  FormulaMut.CompileRegex = function (pattern, flags) {
+const REGEX_COMPILE = String.raw`  FormulaMut.CompileRegex = function (pattern, flags, textLength = 0) {
+    if (pattern.length > 256 || /\\[1-9k]/.test(pattern)) return null;
+    const syntax = pattern.replace(/\\[\s\S]/g, '_');
+    if (/\(\?|\)[*+]|[|{}]/.test(syntax)) return null;
+    let paths = (textLength + 1) * (pattern.length + 1);
+    for (const ch of syntax) {
+      if (ch === '*' || ch === '+') paths *= textLength + 1;
+      if (ch === '?') paths *= 2;
+    }
+    if (paths > 4e6) return null;
     try {
       return new RegExp(pattern, flags);
     } catch {
@@ -108,6 +118,17 @@ const LITERAL_EXTRACT = `    if (!scf.ContainsLiteral(sheet, textOp.value, liter
     scf.PushOperand(operand, 't', literal);
 `;
 
+// Preserve the upstream product ceiling for actual replacements. Test for
+// a miss only on the over-limit path, after validating both literal arguments.
+const OVER_PRODUCT = '(textOp.value.length + 1) * (replOp.value.length + 1) > 1e6';
+const REPLACE_LIMIT = `    if (${OVER_PRODUCT}) {
+      operand.push({
+        type: 'e#VALUE!',
+        value: 0,
+      });
+      return;
+    }
+`;
 const REGEX_REPLACE = `    var jsReplacement = scf.TranslateRegexReplacement(replOp.value);
     var result = textOp.value.replace(re, jsReplacement);
     scf.PushOperand(operand, 't', result);
@@ -118,6 +139,10 @@ const LITERAL_REPLACE = `    var replacement = scf.TranslateRegexReplacement(rep
         type: 'e#VALUE!',
         value: 0,
       });
+      return;
+    }
+    if (${OVER_PRODUCT} && scf.ContainsLiteral(sheet, textOp.value, literal)) {
+      scf.PushOperand(operand, 'e#VALUE!', 0);
       return;
     }
     scf.FunctionList['SUBSTITUTE'][0](
@@ -132,7 +157,7 @@ const LITERAL_REPLACE = `    var replacement = scf.TranslateRegexReplacement(rep
     );
 `;
 
-/** Applies to 3.3 sources already patched with `FormulaMut.WildcardMatch` and escaped formats. */
+/** Applies to 3.4 sources already patched with `FormulaMut.WildcardMatch` and escaped formats. */
 export function patchText(source, { replaceOnce, replaceInSection, replaceEvery }) {
   // Formats return display HTML whose text is escaped, so every `<` left opens
   // a style span. Drop those first, then decode each entity exactly once.
@@ -153,14 +178,14 @@ export function patchText(source, { replaceOnce, replaceInSection, replaceEvery 
   result = replaceInSection(
     result,
     ...scan,
-    '      var pattern = new RegExp(scf.WildcardPatternToRegex(lookupvalue.value));\n',
+    '      const patternText = scf.WildcardPatternToRegex(lookupvalue.value);\n',
     '',
     'lookup wildcard pattern',
   );
   result = replaceInSection(
     result,
     ...scan,
-    'if (pattern.test(text)) return idx;',
+    "if (scf.CompileRegex(patternText, '', text.length)?.test(text)) return idx;",
     'if (scf.WildcardMatch(text, lookupvalue.value)) return idx;',
     'lookup wildcard match',
   );
@@ -170,6 +195,7 @@ export function patchText(source, { replaceOnce, replaceInSection, replaceEvery 
     [REGEX_REPLACEMENT, LITERAL_REPLACEMENT, 'regex replacement text'],
     ['re.test(textOp.value) ? 1 : 0', 'scf.ContainsLiteral(sheet, textOp.value, literal) ? 1 : 0', 'REGEXMATCH'],
     [REGEX_EXTRACT, LITERAL_EXTRACT, 'REGEXEXTRACT'],
+    [REPLACE_LIMIT, '', 'move replacement ceiling after literal validation'],
     [REGEX_REPLACE, LITERAL_REPLACE, 'REGEXREPLACE'],
     [
       "'Returns true if any part of text matches regular_expression. '",
@@ -192,7 +218,7 @@ export function patchText(source, { replaceOnce, replaceInSection, replaceEvery 
   // An empty literal is refused here too.
   return replaceEvery(
     result,
-    /var re = scf\.CompileRegex\(patOp\.value, 'g?'\);\n {4}if \(!re\) \{/g,
+    /var re = scf\.CompileRegex\(patOp\.value, 'g?', textOp\.value\.length\);\n {4}if \(!re\) \{/g,
     'var literal = scf.RegexLiteral(patOp.value);\n    if (!literal) {',
     3,
     'regex pattern',

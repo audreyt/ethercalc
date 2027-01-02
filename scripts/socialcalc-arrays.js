@@ -1,3 +1,4 @@
+// not Bend: match upstream JS evaluation frames and connect their existing budget hooks.
 // Dynamic arrays, spills and lambdas, new in SocialCalc 3.3.
 //
 // Upstream caps the size of one array, but a few characters of formula can
@@ -60,7 +61,7 @@ const ARRAY_BUDGET = `  FormulaMut.ArrayLimit = new Error('Formula exceeds resou
   };
   FormulaMut.EvaluateParsedFormula = function (parseinfo, sheet, allowrangereturn) {`;
 
-/** Applies to 3.3 sources already patched with contained recalculation errors. */
+/** Applies to 3.4 sources already patched with contained recalculation errors. */
 export function patchArrays(source, { replaceOnce, replaceInSection, replaceEvery }) {
   // Every `set` checks its target against spills and pivots by visiting the
   // whole sheet. A lone cell can only match its own key, unless a save spelled
@@ -210,6 +211,17 @@ export function patchArrays(source, { replaceOnce, replaceInSection, replaceEver
     'array budget',
   );
 
+  // Only the upstream work sentinel maps to the array-limit diagnostic.
+  // Keep the separate counter, unwinding and real numeric overflow unchanged.
+  result = replaceInSection(
+    result,
+    'function withLambdaBudget(',
+    'FormulaMut.evaluate_parsed_formula = function',
+    '        error: SocialCalc.Constants.s_calcerrnumericoverflow,',
+    '        error: SocialCalc.Formula.ArrayLimit.message,',
+    'lambda work diagnostic',
+  );
+
   // Lambda bodies, LET values and lazy IF branches are all evaluated here, and
   // each name in them is looked up through every frame of the scope.
   result = replaceInSection(
@@ -256,6 +268,23 @@ export function patchArrays(source, { replaceOnce, replaceInSection, replaceEver
     '        var arr = scf.SpendArray(value1.value);\n',
     'series array budget',
   );
+
+  // New in 3.4: an operator over a range or an array computes every cell before
+  // anything takes the result, so charge the size of the result first.
+  for (const [start, end, size, label] of [
+    ['function evaluateRangePair(', 'function toArrayOperand(', 'rows, cols', 'range operator size'],
+    ['function evaluateArrayUnary(', 'function evalArrayBinaryCell(', 'arr.rows, arr.cols', 'array sign size'],
+    ['function evaluateArrayBinary(', 'FormulaMut.EvaluatePolish = function', 'outR, outC', 'array operator size'],
+  ]) {
+    result = replaceInSection(
+      result,
+      start,
+      end,
+      '    const cells = [];\n',
+      `    F.SpendArraySize(${size});\n    const cells = [];\n`,
+      label,
+    );
+  }
 
   // Outputs that can be larger than the inputs.
   for (const [original, charge, label] of [

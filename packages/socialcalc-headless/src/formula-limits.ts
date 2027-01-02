@@ -1,3 +1,6 @@
+// not Bend: SocialCalc's mutable operand stack, array charges and text budgets live here.
+import concatKernel from './concat/kernel.mjs';
+
 /**
  * Resource guards for the untrusted SocialCalc formula evaluator.
  *
@@ -102,6 +105,7 @@ type RangeWalk = {
 };
 
 type FormulaApi = {
+  SpendArray: (array: unknown) => { rows: number; cols: number; cells: FormulaOperand[][] };
   SpendArraySteps?: (steps: number) => void;
   FunctionList: Record<string, FormulaEntry>;
   PushOperand: (operand: FormulaStack, type: string, value: unknown) => void;
@@ -114,7 +118,7 @@ type FormulaApi = {
     parseInfo: unknown,
     reversePolish: unknown,
     sheet: unknown,
-    allowRangeReturn?: boolean,
+    allowRangeReturn?: boolean | symbol,
   ) => FormulaOperand;
   CalculateFunction: (
     name: string,
@@ -1380,7 +1384,32 @@ export function installFormulaLimits(rawHost: unknown, lifetimeMultiplier?: numb
     while (functionOperand.length > 0) {
       const value = formula.OperandValueAndType(sheet, functionOperand);
       const kind = value.type.charAt(0);
-      if (kind === 'e' || kind === 'b') continue;
+      const action = concatKernel.concat_action(
+        value.type === 'array', value.type === 'lambda', kind === 'b', kind === 'e',
+      );
+      switch (action.$) {
+        case 'Expand': {
+          // Charge the read before expanding. The next operand is popped from
+          // the end, so push in reverse row-major order, as SeriesFunctions does.
+          const array = formula.SpendArray(value.value);
+          for (let row = array.rows - 1; row >= 0; row--) {
+            for (let col = array.cols - 1; col >= 0; col--) {
+              const cell = array.cells[row]![col]!;
+              functionOperand.push({ type: cell.type, value: cell.value });
+            }
+          }
+          continue;
+        }
+        case 'Skip':
+          continue;
+        case 'Reject':
+          formula.PushOperand(operand, 'e#VALUE!', 0);
+          return;
+        case 'Append':
+          break;
+        default:
+          throw new Error('Unknown CONCAT action');
+      }
       const next = String(value.value);
       if (
         next.length > MAX_FORMULA_TEXT_CHARS - result.length ||

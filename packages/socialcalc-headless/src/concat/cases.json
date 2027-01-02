@@ -1,0 +1,7 @@
+[
+  {"fn": "probe_action", "args": [true, false, false, false], "expected": 0},
+  {"fn": "probe_action", "args": [false, true, false, false], "expected": 1},
+  {"fn": "probe_action", "args": [false, false, true, false], "expected": 2},
+  {"fn": "probe_action", "args": [false, false, false, true], "expected": 2},
+  {"fn": "probe_action", "args": [false, false, false, false], "expected": 3}
+]

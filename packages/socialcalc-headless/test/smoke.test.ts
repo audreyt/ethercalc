@@ -1,3 +1,4 @@
+// not Bend: workerd integration through the public spreadsheet interface.
 import { describe, it, expect } from 'vite-plus/test';
 import { createSpreadsheet, csvToSave, loadSocialCalc } from '../src/index.js';
 
@@ -8,6 +9,26 @@ describe('socialcalc headless (Phase 1 spike — Plan A)', () => {
     expect(typeof SC.SpreadsheetControl).toBe('function');
     expect(typeof SC.ConvertSaveToOtherFormat).toBe('function');
     expect(typeof SC.Parse).toBe('function');
+  });
+
+  it('evaluates scoped ranges, array text and literal replacement in workerd', () => {
+    const ss = createSpreadsheet();
+    ss.executeCommand([
+      'set A1 value n 2',
+      'set A2 value n 3',
+      'set B1 formula LET(q,A1:A2,SUM(q))',
+      'set C1 formula CONCAT(A1:A2+1)',
+      'set D1 text tw hello',
+      'set D2 text tw world',
+      'set E1 formula VSTACK(D1:D2)&"!"',
+      'set F1 formula LEN(REGEXREPLACE(REPT("a",1000),"z",REPT("b",1000)))',
+      'set G1 formula CONCATENATE(LAMBDA(x,x))',
+    ].join('\n'));
+    expect(ss.exportCell('B1')).toMatchObject({ datavalue: 5, valuetype: 'n' });
+    expect(ss.exportCell('C1')).toMatchObject({ datavalue: '34', valuetype: 't' });
+    expect(ss.exportCell('E2')).toMatchObject({ datavalue: 'world!', valuetype: 'tpw' });
+    expect(ss.exportCell('F1')).toMatchObject({ datavalue: 1000, valuetype: 'n' });
+    expect(ss.exportCell('G1')).toMatchObject({ valuetype: 'e#VALUE!' });
   });
 
   it('instantiates a SpreadsheetControl with a default empty sheet', () => {

@@ -1,3 +1,4 @@
+// not Bend: splice the shared SocialCalc runtime into the browser and headless builds.
 import { patchText } from './socialcalc-text.js';
 import { patchRecords } from './socialcalc-records.js';
 import { patchArrays } from './socialcalc-arrays.js';
@@ -341,7 +342,7 @@ export function patchSocialCalc(source) {
       'trigger cell actions',
     ],
     [
-      '      var triggerTimeCellId = SocialCalc.Formula.PlainCoord(operand[0].value);',
+      "      var triggerTimeCellId =\n        typeof operand[0].value === 'string' ? SocialCalc.Formula.PlainCoord(operand[0].value) : '';",
       "      var triggerTimeCellId =\n        operand[0].type == 'coord' || operand[0].type == 'range'\n          ? SocialCalc.Formula.PlainCoord(operand[0].value)\n          : '';",
       'time trigger coordinate',
     ],
@@ -1897,7 +1898,7 @@ export function patchSocialCalc(source) {
   // clipboard first so a failed one cannot hand that paste an older, larger one.
   result = replaceEvery(
     result,
-    /^( +SocialCalc\.Clipboard\.clipboard = )SocialCalc\.CreateSheetSave\(sheet, what\);$/gm,
+    /^( +SocialCalc\.Clipboard\.clipboard = )SocialCalc\.CreateSheetSave\(sheet, what, undefined, true\);$/gm,
     "$1'';\n$&",
     2,
     'failed copy',
@@ -2163,11 +2164,10 @@ export function patchSocialCalc(source) {
     result,
     'FormulaMut.TestCriteria = function',
     'const FormulaParseMut = SocialCalc.Formula;',
-    `          try {
-            cond = value.search(new RegExp(basevalue.value)) != -1;
-          } catch {
-            cond = false;
-          }`,
+    `          cond =
+            SocialCalc.Formula.CompileRegex(String(basevalue.value), '', value.length)?.test(
+              value,
+            ) ?? false;`,
     '          cond = SocialCalc.Formula.WildcardMatch(value, criteria.toLowerCase());',
     'criteria wildcard match',
   );
@@ -2263,10 +2263,9 @@ export function patchSocialCalc(source) {
   // markup takes markup length times value length when the value almost fits everywhere.
   result = replaceOnce(
     result,
-    `          var optionRegExp = new RegExp('<option>' + operand_value[1], '');
-          parameters.html[2] = options.replace(
-            optionRegExp,
-            '<option selected>' + operand_value[1],
+    `          parameters.html[2] = options.replace(
+            '<option>' + operand_value[1],
+            () => '<option selected>' + operand_value[1],
           );`,
     `          var selectedOption = -1;
           for (var option = 0, optionStart = 0; option < optionSource.length; option++) {
@@ -2524,6 +2523,20 @@ export function patchSocialCalc(source) {
     '          resulttype = scf.JoinedTextType(value1.type, value2.type);\n          PushOperand(resulttype, String(value1.value) + value2.value);',
     'joined text',
   );
+  // Range pairs already evaluate the scalar operator. Array operands use
+  // a separate cell evaluator in 3.4; use the same type and coercion there.
+  result = replaceOnce(
+    result,
+    '      const ct = F.LookupResultType(s1.type, s2.type, F.TypeLookupTable.concat);',
+    '      const ct = F.JoinedTextType(s1.type, s2.type);',
+    'joined array text type',
+  );
+  result = replaceOnce(
+    result,
+    '            value: s1.value + s2.value,',
+    '            value: String(s1.value) + s2.value,',
+    'joined array text',
+  );
   result = replaceOnce(
     result,
     "      if (!valuesubtype) valueformat = 'text-plain';",
@@ -2632,12 +2645,31 @@ export function patchSocialCalc(source) {
 `,
     'unavailable event range',
   );
+  // A scoped result will be consumed by the evaluator again. Keep its
+  // start|end| reference rather than exporting the public start:end spelling.
+  // A private marker distinguishes this from named formulas and bare spills.
+  result = replaceOnce(
+    result,
+    '  FormulaMut.EvaluateFormulaTokens = function',
+    "  const scopeRange = Symbol('scope range');\n  FormulaMut.EvaluateFormulaTokens = function",
+    'internal range marker',
+  );
+  result = replaceOnce(
+    result,
+    '      return scf.EvaluatePolish(resolved, revpolish, sheet, allowrangereturn);',
+    '      return scf.EvaluatePolish(resolved, revpolish, sheet, allowrangereturn ? scopeRange : false);',
+    'internal range return',
+  );
+
   // The text of a defined name may hold a line break; a range result carrying
   // one has no two corners to read and refers to nothing.
   result = replaceOnce(
     result,
-    "      smatch = vmatch[1].indexOf('!');\n",
-    "      if (!vmatch) return { value: 0, type: 'e#REF!', error: '#REF!' };\n      smatch = vmatch[1].indexOf('!');\n",
+    "        smatch = vmatch[1].indexOf('!');\n",
+    `        if (!vmatch) return { value: 0, type: 'e#REF!', error: '#REF!' };
+        if (allowrangereturn === scopeRange && !errortext) return { value, type: valuetype, error: errortext };
+        smatch = vmatch[1].indexOf('!');
+`,
     'range result corners',
   );
   // Names have no cell of their own, so all of them keep their IO parameters

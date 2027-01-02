@@ -1,0 +1,35 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "stringify the array object",
+      "find": "case True{}: Expand{}",
+      "replace": "case True{}: Append{}",
+      "expect": {"law": "arrays_expand"}
+    },
+    {
+      "name": "stringify the lambda closure",
+      "find": "case True{}: Reject{}",
+      "replace": "case True{}: Append{}",
+      "expect": {"law": "lambda_is_value_error"}
+    },
+    {
+      "name": "append blank values",
+      "find": "Bool.or(blank, error)",
+      "replace": "Bool.or(False{}, error)",
+      "expect": {"law": "blank_is_ignored"}
+    },
+    {
+      "name": "append error values",
+      "find": "Bool.or(blank, error)",
+      "replace": "Bool.or(blank, False{})",
+      "expect": {"law": "error_is_ignored"}
+    },
+    {
+      "name": "drop ordinary scalars",
+      "find": "case False{}: Append{}",
+      "replace": "case False{}: Skip{}",
+      "expect": {"law": "scalar_is_appended"}
+    }
+  ]
+}

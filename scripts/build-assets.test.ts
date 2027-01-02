@@ -1,3 +1,4 @@
+// not Bend: Bun asset tests run the patched upstream JS in a VM.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -26,7 +27,7 @@ describe('workbook iframe cleanup', () => {
 });
 
 describe('patchSocialCalcRuntime', () => {
-  test('3.3: applies the guarded runtime transform', () => {
+  test('3.4: applies the guarded runtime transform', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
       'utf8',
@@ -108,6 +109,22 @@ describe('patchSocialCalcRuntime', () => {
     expect(patched).not.toContain('Math.random');
   });
 
+  test('3.4: preserves literal misses but keeps the product limit on matches', () => {
+    const input = readFileSync(
+      new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
+      'utf8',
+    );
+    const win: Record<string, any> = { navigator: { language: '', userAgent: '' } };
+    runInNewContext(patchSocialCalcRuntime(input), win);
+    const sheet = new win.SocialCalc.Sheet();
+    const f = win.SocialCalc.Formula;
+    const evaluate = (text: string) => f.evaluate_parsed_formula(f.ParseFormulaIntoTokens(text), sheet, false);
+    expect(evaluate('LEN(REGEXREPLACE(REPT("a",1000),"z",REPT("b",1000)))')).toMatchObject({
+      type: 'n', value: 1000,
+    });
+    expect(evaluate('REGEXREPLACE(REPT("a",1000),"a",REPT("b",1000))').type).toBe('e#VALUE!');
+  });
+
   test('keeps each sendemail command on one line (ANT-2026-G85KALMA)', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
@@ -140,7 +157,7 @@ describe('patchSocialCalcRuntime', () => {
     ]);
   });
 
-  test('3.3: rejects a changed render path', () => {
+  test('3.4: rejects a changed render path', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
       'utf8',
@@ -149,7 +166,7 @@ describe('patchSocialCalcRuntime', () => {
     expect(() => patchSocialCalcRuntime(changed)).toThrow(/number format literal/);
   });
 
-  test('3.3: rejects a changed hidden column scan', () => {
+  test('3.4: rejects a changed hidden column scan', () => {
     const input = readFileSync(
       new URL('../packages/socialcalc-headless/node_modules/socialcalc/dist/SocialCalc.js', import.meta.url),
       'utf8',

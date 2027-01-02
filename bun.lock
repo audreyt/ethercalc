@@ -144,7 +144,7 @@
       "name": "@ethercalc/socialcalc-headless",
       "version": "0.0.0",
       "dependencies": {
-        "socialcalc": "3.3.3",
+        "socialcalc": "3.4.0",
       },
       "devDependencies": {
         "@cloudflare/vitest-pool-workers": "^0.18.0",
@@ -2146,7 +2146,7 @@
 
     "smol-toml": ["smol-toml@1.6.1", "", {}, "sha512-dWUG8F5sIIARXih1DTaQAX4SsiTXhInKf1buxdY9DIg4ZYPZK5nGM1VRIYmEbDbsHt7USo99xSLFu5Q1IqTmsg=="],
 
-    "socialcalc": ["socialcalc@3.3.3", "", {}, "sha512-211GwWToMUoIO1pwlWHXNq5MWahc88JZkXQNBrbCy3xXIIwPoKDhplO8e/9RjyOLO0/cJPDGToLqPgEQJfKA/w=="],
+    "socialcalc": ["socialcalc@3.4.0", "", {}, "sha512-lms8jX0VJUKWoXdhOiKYAXs/2ZmlMsGY0AA5dF9/hijnL31Texl3I1WGScEJu4qfXnIDfERvewnbeQNox7aMFw=="],
 
     "socialcalc-308": ["socialcalc@3.0.8", "", {}, "sha512-2XdnQttQpNQWCJARP7cHIzzi9xo0MEAcmb3gCxM4SjmdBmia6mJZsJ4SCR5lR6kI0cb7jpq6GtaTQJEyR3ZJqw=="],
 
