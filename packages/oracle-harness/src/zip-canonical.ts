@@ -342,9 +342,8 @@ export function canonicalizeXlsxWorksheetXml(
     }
     const act = xlsxPolicyKernel.cell_type_action(kind);
     if (act.$ === 'CtaString') {
-      el.removeAttribute('t');
-      // Comparison-only marker: keep text distinct without retaining the wire type.
-      el.setAttribute('data-ec-string', '1');
+      // Canonical-only: both string forms use t=s with resolved text, never an index.
+      el.setAttribute('t', 's');
       vEl.removeAttribute('xml:space');
     } else if (act.$ === 'CtaNumeric') {
       el.removeAttribute('t');

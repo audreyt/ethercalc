@@ -270,7 +270,7 @@ describe('zip-canonical helpers', () => {
     const out = canonicalizeZipEntry('xl/worksheets/sheet1.xml', new TextEncoder().encode(xml), {});
     expect(out).toContain('<v>x</v>');
     expect(out).not.toContain('t="str"');
-    expect(out).toContain('data-ec-string="1"');
+    expect(out).toContain('t="s"');
   });
 
   it('canonicalizeXlsxWorksheetXml handles namespace-prefixed worksheet scaffolding', () => {
@@ -285,7 +285,7 @@ describe('zip-canonical helpers', () => {
     expect(out).not.toContain('ignoredErrors');
     expect(out).toContain('ref="A1"');
     expect(out).not.toContain('t="str"');
-    expect(out).toContain('data-ec-string="1"');
+    expect(out).toContain('t="s"');
     expect(out).toContain('<x:v>value</x:v>');
   });
 
@@ -631,4 +631,9 @@ describe('what the workbook comparison reads', () => {
     expect(compare('a', 'a').equal).toBe(true);
     expect(compare('a', 'b').diff).toMatch(/sharedStrings\.xml/);
   });
+});
+
+it('does not let an extra cell attribute make a number compare equal to text', () => {
+  const sheet = (attrs: string) => canonicalizeXlsxWorksheetXml(`<worksheet><c ${attrs}><v>1</v></c></worksheet>`);
+  expect(sheet('data-ec-string="1"')).not.toBe(sheet('t="str"'));
 });
